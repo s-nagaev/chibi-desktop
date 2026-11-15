@@ -1,0 +1,2 @@
+# Clippy defaults only (cargo clippy --workspace with no extra flags).
+# Individual lints may be allowed at the crate level where justified.

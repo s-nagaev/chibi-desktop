@@ -1,0 +1,3 @@
+# Formatter defaults with the workspace edition pinned.
+# All other rustfmt options use upstream defaults.
+edition = "2024"

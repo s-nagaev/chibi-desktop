@@ -1,0 +1,20 @@
+[package]
+name = "chibi-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Claude Code-like desktop app for the chibi AI assistant backend"
+
+# See design-doc section 2.3: src-tauri is the Tauri 2 shell that owns the
+# bridge, commands and app-level settings.
+[lib]
+name = "chibi_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { workspace = true }
+
+[dependencies]
+tauri = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

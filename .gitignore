@@ -1,6 +1,13 @@
 # Ignore build artifacts
 /target/
 /dist/
+app/dist/
+
+# Frontend
+node_modules/
+
+# Tauri generated files
+src-tauri/gen/
 
 # Environment and secrets
 .env
