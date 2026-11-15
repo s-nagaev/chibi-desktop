@@ -1,0 +1,13 @@
+# Ignore build artifacts
+/target/
+/dist/
+
+# Environment and secrets
+.env
+.env.*
+
+# macOS
+.DS_Store
+
+# Rust
+**/*.rs.bk
