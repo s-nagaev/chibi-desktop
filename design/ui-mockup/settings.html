@@ -1,0 +1,1997 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>chibi — Settings</title>
+<link rel="stylesheet" href="themes.css">
+<link rel="stylesheet" href="styles.css">
+<script src="theme.js"></script>
+<style>
+  .settings-page {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    height: var(--topbar-h);
+    flex: none;
+    padding: 0 var(--sp-5);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-app);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .topbar h1 { font-size: var(--fs-md); font-weight: 600; }
+  .back-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-sm);
+    color: var(--text-secondary);
+    padding: 5px 10px 5px 6px;
+    border-radius: var(--r-md);
+  }
+  .back-link:hover { background: var(--bg-elevated); color: var(--text-primary); text-decoration: none; }
+
+  .save-flash {
+    margin-left: auto;
+    font-size: var(--fs-xs);
+    color: var(--success);
+    opacity: 0;
+    transition: opacity 0.2s ease;
+  }
+  .save-flash.visible { opacity: 1; }
+
+  /* ---------- two-pane shell ---------- */
+  .settings-shell {
+    width: 100%;
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: var(--sp-6) var(--sp-5) 140px;
+    display: grid;
+    grid-template-columns: 224px minmax(0, 1fr);
+    gap: var(--sp-6);
+    align-items: start;
+  }
+  .settings-nav {
+    position: sticky;
+    top: calc(var(--topbar-h) + var(--sp-4));
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+  }
+  .nav-group-title {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    color: var(--text-faint);
+    padding: 0 10px;
+    margin-bottom: 4px;
+  }
+  .nav-link {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    padding: 5px 10px;
+    border-radius: var(--r-md);
+    font-size: var(--fs-sm);
+    color: var(--text-secondary);
+    width: 100%;
+    text-align: left;
+  }
+  .nav-link:hover { background: var(--bg-elevated); color: var(--text-primary); }
+  .nav-link.active { background: var(--bg-elevated); color: var(--text-primary); }
+  .nav-count {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-faint);
+  }
+  .nav-link.active .nav-count { color: var(--accent-text); }
+
+  .settings-content { min-width: 0; }
+
+  /* ---------- sections & cards ---------- */
+  .section { margin-bottom: var(--sp-6); scroll-margin-top: calc(var(--topbar-h) + var(--sp-4)); }
+  .section-head { margin-bottom: var(--sp-3); }
+  .section-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-3);
+    flex-wrap: wrap;
+  }
+  .section-title {
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    color: var(--text-faint);
+  }
+  .section-count {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+  }
+  .section-desc {
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+    line-height: 1.5;
+    margin-top: 3px;
+  }
+
+  .card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    overflow: hidden;
+  }
+  /* app-level cards (not backend dotenv keys) get a distinct dashed treatment */
+  .card.app-card { border-style: dashed; border-color: var(--border-strong); }
+  .lvl-tag {
+    font-size: 9.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    padding: 2px 8px;
+    border-radius: var(--r-full);
+    border: 1px solid var(--accent-ring);
+    color: var(--accent-text);
+    background: var(--accent-dim);
+    white-space: nowrap;
+  }
+  .app-note {
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+    font-style: italic;
+    padding: 10px var(--sp-4);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elevated);
+  }
+
+  /* ---------- key rows ---------- */
+  .krow {
+    display: grid;
+    grid-template-columns: minmax(200px, 5fr) minmax(220px, 6fr);
+    gap: var(--sp-4);
+    padding: var(--sp-4) var(--sp-5);
+    align-items: start;
+  }
+  .krow + .krow, .krow + .krow-full, .krow-full + .krow, .krow-full + .krow-full {
+    border-top: 1px solid var(--border);
+  }
+  .krow-full { padding: var(--sp-4) var(--sp-5); }
+  .krow-full .klabel { margin-bottom: var(--sp-2); }
+  .klabel { min-width: 0; }
+  .khead { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .kkey {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 1px 6px;
+  }
+  .kind-chip {
+    font-size: 9px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-faint);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0 5px;
+    line-height: 1.7;
+  }
+  .set-chip {
+    font-size: 9px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--accent-text);
+    border: 1px solid var(--accent-ring);
+    border-radius: 4px;
+    padding: 0 5px;
+    line-height: 1.7;
+    display: none;
+  }
+  .krow.is-set .set-chip { display: inline-block; }
+  .kdesc {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.5;
+    margin-top: 3px;
+  }
+  .kdesc code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .kcontrol { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .kcontrol .inline-control { display: flex; gap: 6px; align-items: center; min-width: 0; }
+
+  .num-input { width: 110px; flex: none; text-align: right; }
+  .w-wide { width: 100%; }
+
+  .err-msg {
+    font-size: 11px;
+    color: var(--danger);
+    display: none;
+  }
+  .krow.invalid .err-msg, .krow-full.invalid .err-msg { display: block; }
+  .krow.invalid .text-input, .krow-full.invalid .text-input {
+    border-color: var(--danger);
+    box-shadow: 0 0 0 3px var(--danger-bg);
+  }
+
+  /* secret input group */
+  .secret-wrap { display: flex; gap: 6px; align-items: center; min-width: 0; flex: 1; }
+  .secret-wrap .text-input { flex: 1; min-width: 0; letter-spacing: 0.04em; }
+  .mini-btn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: var(--fs-xs);
+  }
+  .mini-btn:hover { color: var(--text-primary); border-color: var(--text-faint); }
+  .mini-btn svg { flex: none; }
+
+  /* csv / path hints */
+  .field-hint {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-faint);
+  }
+
+  /* section search (Providers) */
+  .search-wrap { position: relative; margin-top: var(--sp-2); max-width: 420px; }
+  .search-wrap svg {
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-faint);
+    pointer-events: none;
+  }
+  .search-wrap .text-input { padding-left: 30px; }
+  .no-match {
+    padding: var(--sp-4) var(--sp-5);
+    font-size: var(--fs-sm);
+    color: var(--text-muted);
+    display: none;
+  }
+  .no-match.visible { display: block; }
+
+  /* provider grouping (configured-first ordering) */
+  .group-divider {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px var(--sp-5);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elevated);
+  }
+  .card > .group-divider:first-child { border-top: none; }
+  .group-divider.off { display: none; }
+  .group-divider.off + .krow, .group-divider.off + .krow-full { border-top: 1px solid var(--border); }
+  .group-label {
+    font-size: 9.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    color: var(--text-faint);
+  }
+  .group-count {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-faint);
+  }
+
+  /* theme picker */
+  .theme-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: var(--sp-2);
+  }
+  .theme-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    padding: var(--sp-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--bg-input);
+    text-align: left;
+    transition: border-color 0.12s ease;
+  }
+  .theme-card:hover { border-color: var(--border-strong); }
+  .theme-card.selected { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
+  .theme-card .strip {
+    height: 34px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    position: relative;
+    overflow: hidden;
+  }
+  .theme-card .strip::before {
+    content: "";
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    width: 34%;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--strip-fg);
+    opacity: 0.85;
+  }
+  .theme-card .strip::after {
+    content: "";
+    position: absolute;
+    top: 14px;
+    left: 6px;
+    width: 55%;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--strip-fg);
+    opacity: 0.4;
+  }
+  .theme-card .strip .dot-accent {
+    position: absolute;
+    right: 7px;
+    bottom: 6px;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--strip-accent);
+  }
+  .theme-card .t-name {
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-align: center;
+  }
+  .theme-card.selected .t-name { color: var(--accent-text); }
+
+  .path-display {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    padding: 8px 12px;
+  }
+  .path-display .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .copy-btn {
+    margin-left: auto;
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+    padding: 3px 9px;
+    border-radius: var(--r-sm);
+    flex: none;
+  }
+  .copy-btn:hover { background: var(--bg-elevated); color: var(--text-primary); }
+
+  .status-line {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+  }
+
+  .install-state { margin-top: var(--sp-3); display: none; }
+  .install-state.visible { display: block; }
+  .install-state .progress { margin: var(--sp-2) 0; }
+  .install-state .note {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+  }
+  .install-state .note .ok { color: var(--success); }
+
+  .stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    overflow: hidden;
+  }
+  .stepper button {
+    padding: 6px 12px;
+    font-size: var(--fs-md);
+    color: var(--text-secondary);
+    line-height: 1;
+  }
+  .stepper button:hover { background: var(--bg-elevated); color: var(--text-primary); }
+  .stepper .value {
+    font-family: var(--font-mono);
+    font-size: var(--fs-sm);
+    color: var(--text-primary);
+    padding: 0 8px;
+    min-width: 52px;
+    text-align: center;
+    border-left: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    align-self: stretch;
+    display: grid;
+    place-items: center;
+  }
+
+  select.select {
+    appearance: none;
+    -webkit-appearance: none;
+    padding: 7px 30px 7px 12px;
+    background: var(--bg-input)
+      url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23857d70' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E")
+      no-repeat right 10px center;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    font-family: var(--font-sans);
+    font-size: var(--fs-sm);
+    color: var(--text-primary);
+    cursor: pointer;
+    max-width: 100%;
+  }
+  select.select:hover { border-color: var(--text-faint); }
+
+  .font-preview {
+    padding: var(--sp-4);
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    font-size: var(--preview-size, var(--fs-md));
+    color: var(--text-secondary);
+  }
+  .font-preview .m { font-family: var(--font-mono); color: var(--inline-code-fg); }
+  .font-preview.serif { font-family: Georgia, "Times New Roman", serif; }
+  .font-preview.mono { font-family: var(--font-mono); }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-4);
+    padding: var(--sp-4);
+  }
+  .row + .row, .row + .row-full, .row-full + .row { border-top: 1px solid var(--border); }
+  .row .label { min-width: 0; }
+  .row .label h3 { font-size: var(--fs-md); font-weight: 550; margin-bottom: 2px; }
+  .row .label p {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+  .row .label p code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .row .control { margin-left: auto; flex: none; display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
+  .row-full { padding: var(--sp-4); }
+
+  .about-rows .row h3 { font-family: var(--font-mono); font-weight: 500; }
+  .links-row { display: flex; gap: var(--sp-4); font-size: var(--fs-sm); flex-wrap: wrap; }
+
+  .provenance {
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+    text-align: center;
+    margin-top: var(--sp-6);
+  }
+
+  /* ---------- disk-conflict banner ---------- */
+  .disk-banner {
+    display: none;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: 12px 16px;
+    border: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    border-radius: var(--r-lg);
+    font-size: var(--fs-sm);
+    color: var(--text-primary);
+    margin-bottom: var(--sp-5);
+  }
+  .disk-banner.visible { display: flex; }
+  .disk-banner .txt { flex: 1; min-width: 0; }
+  .disk-banner .txt code {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+  }
+
+  /* ---------- unsaved-changes bar ---------- */
+  .save-bar {
+    position: fixed;
+    left: 50%;
+    bottom: var(--sp-4);
+    transform: translateX(-50%) translateY(80px);
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: 10px 12px 10px 16px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-lg);
+    box-shadow: var(--shadow-pop);
+    font-size: var(--fs-sm);
+    color: var(--text-secondary);
+    z-index: 40;
+    transition: transform 0.2s ease;
+  }
+  .save-bar.visible { transform: translateX(-50%) translateY(0); }
+  .save-bar .dirty-count { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-muted); }
+
+  /* ---------- restart modal ---------- */
+  .modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: var(--scrim);
+    display: none;
+    place-items: center;
+    z-index: 60;
+  }
+  .modal-overlay.visible { display: grid; }
+  .modal {
+    width: min(460px, calc(100vw - 48px));
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-lg);
+    box-shadow: var(--shadow-pop);
+    padding: var(--sp-5);
+  }
+  .modal h2 { font-size: var(--fs-lg); font-weight: 600; margin-bottom: var(--sp-2); }
+  .modal p { font-size: var(--fs-sm); color: var(--text-secondary); line-height: 1.55; margin-bottom: var(--sp-2); }
+  .modal p code { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-secondary); }
+  .modal-actions { display: flex; justify-content: flex-end; gap: var(--sp-2); margin-top: var(--sp-4); }
+
+  textarea.text-input { resize: vertical; min-height: 72px; font-family: var(--font-sans); line-height: 1.5; }
+
+  @media (max-width: 900px) {
+    .settings-shell { grid-template-columns: 1fr; }
+    .settings-nav { display: none; }
+    .krow { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="settings-page">
+
+  <header class="topbar">
+    <a class="back-link" href="index.html">
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M7.5 2L3.5 6l4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Back to chat
+    </a>
+    <h1>Settings</h1>
+    <span class="save-flash" id="saveFlash">✓ Saved</span>
+  </header>
+
+  <div class="settings-shell">
+
+    <!-- ================= sidebar nav ================= -->
+    <nav class="settings-nav" aria-label="Settings sections">
+      <div>
+        <div class="nav-group-title">Application</div>
+        <button class="nav-link" data-target="sec-backend">Backend runtime</button>
+        <button class="nav-link" data-target="sec-appearance">Appearance</button>
+        <button class="nav-link" data-target="sec-about">About</button>
+      </div>
+      <div>
+        <div class="nav-group-title">Backend settings</div>
+        <div id="navSections"></div>
+      </div>
+    </nav>
+
+    <!-- ================= content ================= -->
+    <main class="settings-content">
+
+      <!-- disk-conflict banner (mock trigger lives in the Backend runtime card) -->
+      <div class="disk-banner" id="diskBanner" role="alert">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" style="flex:none;color:var(--warning)"><path d="M8 1.5l6.5 12h-13L8 1.5z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M8 6v3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="8" cy="11.4" r="0.9" fill="currentColor"/></svg>
+        <span class="txt"><strong>settings changed on disk.</strong>
+        <code>~/chibi-bot/settings</code> was modified by another process while you were editing.</span>
+        <button class="btn" id="reloadDiskBtn">Reload from disk</button>
+        <button class="btn btn-ghost" id="keepMineBtn">Keep my changes</button>
+      </div>
+
+      <!-- ============ Backend runtime (app-level) ============ -->
+      <section class="section" id="sec-backend" data-navtarget>
+        <div class="section-head">
+          <div class="section-title-row">
+            <span class="section-title">Backend runtime</span>
+            <span class="lvl-tag">app-level</span>
+          </div>
+          <p class="section-desc">The desktop app supervises chibi-bot as a child process over local stdio. These options belong to the app, not the dotenv file.</p>
+        </div>
+        <div class="card app-card">
+          <div class="app-note">Application preference — stored by the desktop app itself, never written to <code>~/chibi-bot/settings</code>.</div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Backend binary</h3>
+              <p>Path to the <code>chibi-bot</code> executable. Also settable via the
+              <code>CHIBI_BACKEND_BIN</code> environment variable, which wins if present.</p>
+            </div>
+            <div class="control">
+              <input class="text-input" style="width:280px" type="text"
+                     id="backendBin" data-appkey="backendBin" aria-label="Backend binary path">
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Status</h3>
+              <p>Child process spawned and supervised by the desktop app over local stdio.</p>
+            </div>
+            <div class="control">
+              <span class="status-line" id="statusLine">
+                <span class="dot dot-ok" id="statusDot"></span>
+                <span id="statusText">running · pid 48213 · protocol v1</span>
+              </span>
+              <button class="btn" id="restartBtn">Restart</button>
+              <button class="btn btn-danger" id="stopBtn">Stop</button>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Install</h3>
+              <p>Installs the backend agent into an isolated environment with pipx.
+              Equivalent to running <code>pipx install chibi-bot</code>.</p>
+            </div>
+            <div class="control">
+              <button class="btn btn-primary" id="installBtn">
+                <svg width="13" height="13" viewBox="0 0 14 14" fill="none"><path d="M7 1.5v8M7 9.5L3.5 6M7 9.5L10.5 6M2 12.5h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                Install chibi-bot
+              </button>
+            </div>
+          </div>
+          <div class="install-state" id="installState">
+            <div class="progress" id="installProgress"><div class="bar"></div></div>
+            <div class="note" id="installNote">$ pipx install chibi-bot</div>
+          </div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Settings file</h3>
+              <p>All backend dotenv keys below are saved here on <strong>Save</strong>.
+              Writes are atomic with an mtime guard against external edits.</p>
+            </div>
+          </div>
+          <div class="row" style="padding-top:0">
+            <div class="path-display" style="flex:1">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" style="flex:none"><path d="M2 1.5h5L9.5 4v6.5a.5.5 0 01-.5.5H2a.5.5 0 01-.5-.5V2a.5.5 0 01.5-.5z" stroke="currentColor" stroke-width="1.1"/><path d="M7 1.5V4h2.5" stroke="currentColor" stroke-width="1.1"/></svg>
+              <span class="path">/Users/sergio/chibi-bot/settings</span>
+              <button class="copy-btn" id="copyPathBtn">Copy</button>
+            </div>
+            <button class="mini-btn" id="mockDiskEditBtn" title="Mock: simulate another process rewriting the file to preview the mtime-conflict banner">
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M8.5 1.5l2 2L4 10l-2.5.5L2 8l6.5-6.5z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>
+              Simulate external edit
+            </button>
+          </div>
+
+        </div>
+      </section>
+
+      <!-- ============ Appearance (app-level) ============ -->
+      <section class="section" id="sec-appearance" data-navtarget>
+        <div class="section-head">
+          <div class="section-title-row">
+            <span class="section-title">Appearance</span>
+            <span class="lvl-tag">app-level</span>
+          </div>
+          <p class="section-desc">App preferences: they apply immediately and are never part of the backend configuration.</p>
+        </div>
+        <div class="card app-card">
+          <div class="app-note">Application preference — persisted to <code>localStorage</code>, same <code>chibi-theme</code> key as the chat quick-switcher.</div>
+
+          <div class="row-full">
+            <div class="label" style="margin-bottom:var(--sp-3)">
+              <h3>Theme</h3>
+              <p>Applies immediately and persists across screens.</p>
+            </div>
+            <div class="theme-grid" id="themeGrid" role="radiogroup" aria-label="Theme"></div>
+          </div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Font size</h3>
+              <p>Base size for conversation text.</p>
+            </div>
+            <div class="control">
+              <div class="stepper">
+                <button id="fontMinus" aria-label="Decrease font size">−</button>
+                <span class="value" id="fontValue">14 px</span>
+                <button id="fontPlus" aria-label="Increase font size">+</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Font family</h3>
+              <p>Interface and conversation typeface.</p>
+            </div>
+            <div class="control">
+              <select class="select" id="fontFamily" aria-label="Font family">
+                <option value="system">System</option>
+                <option value="serif">Serif</option>
+                <option value="mono">Monospace</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="row-full">
+            <div class="font-preview" id="fontPreview">
+              The quick brown fox jumps over the lazy dog. <span class="m">cargo build --release</span>
+            </div>
+          </div>
+
+        </div>
+      </section>
+
+      <!-- ============ backend dotenv sections (rendered from data) ============ -->
+      <div id="sectionsRoot"></div>
+
+      <!-- ============ About (app-level) ============ -->
+      <section class="section" id="sec-about" data-navtarget>
+        <div class="section-head">
+          <div class="section-title-row">
+            <span class="section-title">About</span>
+            <span class="lvl-tag">app-level</span>
+          </div>
+        </div>
+        <div class="card app-card about-rows">
+          <div class="row">
+            <div class="label"><h3>Version</h3></div>
+            <div class="control"><span class="status-line">chibi desktop 0.4.1</span></div>
+          </div>
+          <div class="row">
+            <div class="label"><h3>Protocol</h3></div>
+            <div class="control"><span class="status-line">v1</span></div>
+          </div>
+          <div class="row">
+            <div class="label"><h3>Backend</h3></div>
+            <div class="control"><span class="status-line" id="aboutBackend">chibi-bot 0.9.2</span></div>
+          </div>
+          <div class="row">
+            <div class="label"><h3>Links</h3>
+              <p>Placeholder links — the mockup never opens a network page.</p>
+            </div>
+            <div class="control links-row">
+              <a href="#" title="Placeholder">Repository</a>
+              <a href="#" title="Placeholder">Documentation</a>
+              <a href="#" title="Placeholder">Report an issue</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <p class="provenance" id="provenanceLine"></p>
+    </main>
+  </div>
+
+  <!-- unsaved-changes bar -->
+  <div class="save-bar" id="saveBar" role="status">
+    <span>Unsaved changes</span>
+    <span class="dirty-count" id="dirtyCount"></span>
+    <button class="btn btn-ghost" id="resetBtn">Reset</button>
+    <button class="btn btn-primary" id="saveBtn">Save</button>
+  </div>
+
+  <!-- restart prompt (after save) -->
+  <div class="modal-overlay" id="restartModal" role="dialog" aria-modal="true" aria-labelledby="restartTitle">
+    <div class="modal">
+      <h2 id="restartTitle">Restart the backend?</h2>
+      <p>Settings were saved to <code>/Users/sergio/chibi-bot/settings</code>. The backend
+      reads this file at startup, so most changes only take effect after a restart.</p>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="restartLaterBtn">Later</button>
+        <button class="btn btn-primary" id="restartNowBtn">Restart now</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ============================================================
+     Settings mock, iteration 3.
+     The 10 "Backend settings" sections mirror the real backend
+     dotenv template key-for-key; key semantics, types and example
+     values follow design/backend-settings-inventory.md.
+     App-level cards (Backend runtime, Appearance, About) are
+     desktop-app preferences and never touch the dotenv file.
+     ============================================================ */
+
+  var SETTINGS_PATH = "/Users/sergio/chibi-bot/settings";
+  var STORE_KEY = "chibi-settings";
+  var STATE_VERSION = 4;
+
+  /* ---------- section/key registry (ground truth: backend-settings-inventory.md) ---------- */
+  /* kind: secret | str | bool | enum | enum-failover | int | float | path | csv | text
+     def: shipped default value; ex: example value surfaced in placeholder/desc        */
+
+  var SECTIONS = [
+    {
+      id: "providers", title: "Providers",
+      desc: "API keys for LLM providers, media generation and self-hosted OpenAI-compatible backends. Secrets stay masked and are written only to the local file. Configured providers are pinned to the top of the list; ordering refreshes on Save.",
+      searchable: true,
+      keys: [
+        { k: "OPENAI_API_KEY", kind: "secret", def: "", ex: "sk-proj-…", desc: "OpenAI platform API key." },
+        { k: "ANTHROPIC_API_KEY", kind: "secret", def: "", ex: "sk-ant-api03-…", desc: "Anthropic API key." },
+        { k: "GEMINI_API_KEY", kind: "secret", def: "", ex: "AIzaSy…", desc: "Google Gemini API key." },
+        { k: "GROK_API_KEY", kind: "secret", def: "", ex: "xai-…", desc: "xAI Grok API key." },
+        { k: "MISTRALAI_API_KEY", kind: "secret", def: "", desc: "Mistral AI API key." },
+        { k: "ALIBABA_API_KEY", kind: "secret", def: "", desc: "Alibaba Cloud (DashScope) API key." },
+        { k: "DEEPSEEK_API_KEY", kind: "secret", def: "", desc: "DeepSeek API key." },
+        { k: "MINIMAX_API_KEY", kind: "secret", def: "", desc: "MiniMax API key." },
+        { k: "MOONSHOTAI_API_KEY", kind: "secret", def: "", desc: "Moonshot AI (Kimi) API key." },
+        { k: "ZHIPUAI_API_KEY", kind: "secret", def: "", desc: "Zhipu AI (GLM) API key." },
+        { k: "OPENROUTER_API_KEY", kind: "secret", def: "", desc: "OpenRouter API key." },
+        { k: "MELIOUS_API_KEY", kind: "secret", def: "", desc: "Melious API key." },
+        { k: "LYCEUM_API_KEY", kind: "secret", def: "", desc: "Lyceum API key." },
+        { k: "GREENPT_API_KEY", kind: "secret", def: "", desc: "GreenPT API key." },
+        { k: "NOVITA_AI_API_KEY", kind: "secret", def: "", desc: "Novita AI API key." },
+        { k: "MIMO_API_KEY", kind: "secret", def: "", desc: "Mimo API key." },
+        { k: "CHEAPERINFERENCE_API_KEY", kind: "secret", def: "", desc: "CheaperInference API key." },
+        { k: "DEEPINFRA_API_KEY", kind: "secret", def: "", desc: "DeepInfra API key." },
+        { k: "TOGETHER_API_KEY", kind: "secret", def: "", desc: "Together AI API key." },
+        { k: "FIREWORKS_API_KEY", kind: "secret", def: "", desc: "Fireworks AI API key." },
+        { k: "NEBIUS_API_KEY", kind: "secret", def: "", desc: "Nebius AI API key." },
+        { k: "BASETEN_API_KEY", kind: "secret", def: "", desc: "Baseten API key." },
+        { k: "SAMBANOVA_API_KEY", kind: "secret", def: "", desc: "SambaNova API key." },
+        { k: "SILICONFLOW_API_KEY", kind: "secret", def: "", desc: "SiliconFlow API key." },
+        { k: "PARASAIL_API_KEY", kind: "secret", def: "", desc: "Parasail API key." },
+        { k: "FEATHERLESS_API_KEY", kind: "secret", def: "", desc: "Featherless API key." },
+        { k: "ENTRIM_API_KEY", kind: "secret", def: "", desc: "Entrim API key." },
+        { k: "CLOUDFLARE_API_KEY", kind: "secret", def: "", desc: "Cloudflare Workers AI key. Setting it requires CLOUDFLARE_ACCOUNT_ID." },
+        { k: "CLOUDFLARE_ACCOUNT_ID", kind: "str", def: "", ex: "a1b2c3d4…", desc: "Cloudflare account ID, required when the API key is set." },
+        { k: "CUSTOMOPENAI_API_KEY", kind: "secret", def: "", desc: "API key for the self-hosted OpenAI-compatible endpoint below." },
+        { k: "CUSTOMOPENAI_URL", kind: "str", def: "", ex: "http://localhost:1234/v1", desc: "Base URL of the OpenAI-compatible backend (LM Studio, vLLM, llama.cpp server…)." },
+        { k: "SUNO_API_ORG_API_KEY", kind: "secret", def: "", desc: "Suno music generation via sunoapi.org (unofficial API)." },
+        { k: "ELEVEN_LABS_API_KEY", kind: "secret", def: "", desc: "ElevenLabs text-to-speech." }
+      ]
+    },
+    {
+      id: "routing", title: "Model Routing",
+      desc: "Which provider and model serve each capability, and how requests fail over when a provider is unavailable.",
+      keys: [
+        { k: "DEFAULT_PROVIDER", kind: "str", def: "", ex: "Melious", desc: "Provider used when a request doesn't specify one." },
+        { k: "DEFAULT_MODEL", kind: "str", def: "", ex: "glm-5.3", desc: "Model used when a request doesn't specify one." },
+        { k: "FAILOVER_CHAIN_MASTER", kind: "enum-failover", def: "auto", desc: "Fallback chain for the master agent.", opts: ["auto", "disabled"], ex: "melious/glm-5.3, deepseek/deepseek-chat" },
+        { k: "FAILOVER_CHAIN_SUBAGENT", kind: "enum-failover", def: "auto", desc: "Fallback chain for sub-agents.", opts: ["auto", "disabled"], ex: "deepseek/deepseek-chat" },
+        { k: "STT_PROVIDER", kind: "str", def: "", ex: "OpenAI", desc: "Provider for speech-to-text." },
+        { k: "STT_MODEL", kind: "str", def: "", ex: "whisper-1", desc: "Model for speech-to-text." },
+        { k: "TTS_PROVIDER", kind: "str", def: "", ex: "elevenlabs", desc: "Provider for text-to-speech." },
+        { k: "TTS_MODEL", kind: "str", def: "", ex: "eleven_multilingual_v2", desc: "Model for text-to-speech." },
+        { k: "TTS_VOICE", kind: "str", def: "", ex: "Rachel", desc: "Voice used for text-to-speech." },
+        { k: "VISION_PROVIDER", kind: "str", def: "", ex: "OpenAI", desc: "Provider for image understanding." },
+        { k: "VISION_MODEL", kind: "str", def: "", ex: "gpt-5-mini", desc: "Model for image understanding." },
+        { k: "OCR_PROVIDER", kind: "str", def: "", ex: "Gemini", desc: "Provider for OCR." },
+        { k: "MODERATION_PROVIDER", kind: "str", def: "", ex: "Gemini", desc: "Provider for content moderation." },
+        { k: "MODERATION_MODEL", kind: "str", def: "", ex: "models/gemini-2.5-flash", desc: "Model for content moderation." }
+      ]
+    },
+    {
+      id: "behavior", title: "Behavior",
+      desc: "Sampling, retry and persona knobs applied to every LLM call.",
+      keys: [
+        { k: "TEMPERATURE", kind: "float", def: "1.0", min: 0, max: 2, desc: "Sampling temperature; higher is more random." },
+        { k: "MAX_TOKENS", kind: "int", def: "32000", min: 1, desc: "Maximum response tokens." },
+        { k: "FREQUENCY_PENALTY", kind: "float", def: "0.0", min: 0, max: 2, desc: "Frequency penalty." },
+        { k: "PRESENCE_PENALTY", kind: "float", def: "0.0", min: 0, max: 2, desc: "Presence penalty." },
+        { k: "RETRIES", kind: "int", def: "3", min: 0, max: 10, desc: "API retry attempts." },
+        { k: "TIMEOUT", kind: "int", def: "180", min: 1, desc: "API call timeout, seconds." },
+        { k: "BACKOFF_FACTOR", kind: "float", def: "0.5", min: 0, desc: "Exponential backoff factor between API retries." },
+        { k: "LLM_ROLE", kind: "text", def: "", ex: "You are a precise senior Rust engineer…", desc: "Persona text injected into the master agent prompt." },
+        { k: "SHOW_LLM_THOUGHTS", kind: "bool", def: false, desc: "Render the model's reasoning stream in the chat." },
+        { k: "LOG_PROMPT_DATA", kind: "bool", def: false, desc: "Log full prompts and responses to disk (debugging)." },
+        { k: "PROXY", kind: "str", def: "", ex: "http://127.0.0.1:7890", desc: "HTTP(S) proxy for all API calls." }
+      ]
+    },
+    {
+      id: "capabilities", title: "Capabilities",
+      desc: "What the agent may do on this machine and which MCP transports are enabled.",
+      keys: [
+        { k: "FILESYSTEM_ACCESS", kind: "bool", def: true, desc: "Let the agent read and write the filesystem. Forced ON by desktop onboarding (mirrors TUI generation)." },
+        { k: "ALLOW_DELEGATION", kind: "bool", def: true, desc: "Allow the master agent to spawn sub-agents." },
+        { k: "DELEGATE_TASK_TIMEOUT", kind: "int", def: "600", min: 1, desc: "Sub-agent task timeout, seconds." },
+        { k: "ENABLE_MCP_SSE", kind: "bool", def: true, desc: "Enable MCP servers over SSE." },
+        { k: "ENABLE_MCP_STDIO", kind: "bool", def: true, desc: "Enable MCP servers over stdio (local tool servers)." },
+        { k: "ENABLE_MCP_REST", kind: "bool", def: true, desc: "Enable MCP servers over REST / streamable HTTP." },
+        { k: "HOME_DIR", kind: "path", def: "~/chibi-bot/home", desc: "Agent home directory." },
+        { k: "WORKING_DIR", kind: "path", def: "~/chibi-bot/home", desc: "Default working directory for tool calls." },
+        { k: "SKILLS_DIR", kind: "path", def: "~/chibi-bot/skills", desc: "Directory of user-defined skills." },
+        { k: "SHOW_USAGE", kind: "bool", def: false, desc: "Report token usage in the UI (usage-reporting path)." }
+      ]
+    },
+    {
+      id: "memory", title: "Memory & Context",
+      desc: "Long-term vector memory and conversation-context management. ChromaDB runs embedded (local) by default; switch its location to remote to expose the server connection fields.",
+      keys: [
+        { k: "MAX_HISTORY_TOKENS", kind: "int", def: "200000", min: 1, desc: "Prompt-size threshold that triggers proactive summarization." },
+        { k: "ENABLE_INFINITE_CONTEXT", kind: "bool", def: true, desc: "ChromaDB-backed long-term memory. Forced ON by desktop onboarding (mirrors TUI generation)." },
+        { k: "CHROMA_LOCATION", kind: "app-enum", app: true, appKey: "chromaLocation", def: "local", opts: ["local", "remote"],
+          desc: "Where ChromaDB runs. local = embedded instance, no connection settings. remote reveals the server fields below; switching back to local clears CHROMA_HOST.",
+          conditional: ["CHROMA_HOST", "CHROMA_PORT"] },
+        { k: "CHROMA_HOST", kind: "str", def: "", ex: "http://localhost:8000", desc: "Chroma server URL. Empty means the embedded local instance." },
+        { k: "CHROMA_PORT", kind: "int", def: "8000", min: 1, max: 65535, desc: "Chroma server port." },
+        { k: "CHROMA_HISTORY_RETENTION_DAYS", kind: "int", def: "180", min: 1, desc: "Days to keep vectorized history." },
+        { k: "MEMORY_SEARCH_LIMIT", kind: "int", def: "5", min: 1, desc: "Memories retrieved per search." },
+        { k: "EMBEDDING_FUNCTION", kind: "enum", def: "LOCAL", opts: ["LOCAL", "OPENAI", "GEMINI", "MISTRALAI", "JINA"], desc: "Embedding provider for vector memory." },
+        { k: "EMBEDDING_MODEL", kind: "str", def: "", ex: "text-embedding-3-small", desc: "Embedding model; depends on the embedding provider." },
+        { k: "BATCH_TOKEN_LIMIT", kind: "int", def: "30000", min: 1, desc: "Batch token limit for context retrieval." },
+        { k: "REACTIVE_CONTEXT_RECOVERY", kind: "bool", def: true, desc: "Auto-summarize and retry when the context overflows." }
+      ]
+    },
+    {
+      id: "storage", title: "Storage",
+      desc: "Where conversations, uploaded files and vector data live. Pick local file storage or Redis; DynamoDB support is being removed from the backend.",
+      keys: [
+        { k: "STORAGE_MODE", kind: "app-enum", app: true, appKey: "storageMode", def: "local", opts: ["local", "redis"],
+          desc: "Backend storage engine. local = files under LOCAL_DATA_PATH. redis reveals the connection fields below; switching back to local clears them.",
+          conditional: ["REDIS", "REDIS_PASSWORD"] },
+        { k: "LOCAL_DATA_PATH", kind: "path", def: "~/chibi-bot/data", desc: "Local storage root." },
+        { k: "FILE_STORAGE", kind: "enum", def: "telegram", opts: ["local", "telegram"], desc: "Where uploaded files are stored." },
+        { k: "REDIS", kind: "str", def: "", ex: "redis://localhost:6379/0", desc: "Redis URL; used as the storage backend when Storage mode is redis." },
+        { k: "REDIS_PASSWORD", kind: "secret", def: "", desc: "Redis auth password." }
+      ]
+    },
+    {
+      id: "search", title: "Search & Web",
+      desc: "Credentials for tool-backed web search and reader access.",
+      keys: [
+        { k: "JINA_API_KEY", kind: "secret", def: "", desc: "Jina Reader/search; enables Jina-first hybrid web routing (500 RPM free tier)." }
+      ]
+    },
+    {
+      id: "imagegen", title: "Image Generation",
+      desc: "Defaults for the image-generation tools and per-provider sizing.",
+      keys: [
+        { k: "IMAGE_GENERATIONS_LIMIT", kind: "int", def: "0", min: 0, desc: "Monthly image limit per user; 0 = unlimited." },
+        { k: "IMAGE_N_CHOICES", kind: "int", def: "1", min: 1, max: 4, desc: "Number of image choices per generation (1–4)." },
+        { k: "IMAGE_QUALITY", kind: "enum", def: "auto", opts: ["auto", "standard", "hd", "low", "medium", "high"], desc: "Requested image quality." },
+        { k: "IMAGE_ASPECT_RATIO", kind: "enum", def: "16:9", opts: ["1:1", "4:3", "3:2", "16:9", "9:16", "21:9"], desc: "Default aspect ratio." },
+        { k: "IMAGE_SIZE_OPENAI", kind: "str", def: "1536x1024", ex: "1536x1024", desc: "OpenAI image size (WxH)." },
+        { k: "IMAGE_SIZE_NANO_BANANA", kind: "enum", def: "2K", opts: ["1K", "2K", "4K"], desc: "Nano Banana Pro (Gemini) output resolution." },
+        { k: "IMAGE_SIZE_IMAGEN", kind: "enum", def: "2K", opts: ["1K", "2K"], desc: "Google Imagen output resolution." },
+        { k: "IMAGE_SIZE_ALIBABA", kind: "str", def: "1664*928", ex: "1664*928", desc: "Alibaba (Wan) image size (W*H, asterisk-separated)." }
+      ]
+    },
+    {
+      id: "scheduler", title: "Scheduler",
+      desc: "Background scheduled tasks: what they may do and how failures are reported.",
+      keys: [
+        { k: "SCHEDULER_TOOL_ENABLED", kind: "bool", def: true, desc: "Expose the scheduler tool to the agent." },
+        { k: "SCHEDULER_NOTIFY_ENABLED", kind: "bool", def: false, desc: "Allow scheduled tasks to send notifications." },
+        { k: "SCHEDULER_AGENT_COMMANDS_ENABLED", kind: "bool", def: false, desc: "Allow scheduled tasks to run agent commands." },
+        { k: "SCHEDULER_COMMAND_TIMEOUT_MAX", kind: "int", def: "900", min: 1, desc: "Max runtime for a scheduled command, seconds." },
+        { k: "SCHEDULER_MISFIRE_GRACE_TIME", kind: "int", def: "3600", min: 0, desc: "Grace period for missed runs, seconds." },
+        { k: "SCHEDULER_FAILURE_NOTIFY", kind: "bool", def: true, desc: "Notify the user when a scheduled task fails." }
+      ]
+    },
+    {
+      id: "advanced", title: "Advanced",
+      desc: "Model and tool restrictions. Leave empty to allow everything.",
+      keys: [
+        { k: "MODELS_WHITELIST", kind: "csv", def: "", ex: "glm-5.3, deepseek-chat", desc: "Allowed models; when set, the blacklist is ignored." },
+        { k: "MODELS_BLACKLIST", kind: "csv", def: "", ex: "some-experimental-model", desc: "Disallowed models." },
+        { k: "TOOLS_WHITELIST", kind: "csv", def: "", ex: "web_search, run_command", desc: "Allowed tools; empty = all tools." }
+      ]
+    }
+  ];
+
+  var TOTAL_KEYS = SECTIONS.reduce(function (n, s) { return n + s.keys.length; }, 0);
+  var APP_ROWS = SECTIONS.reduce(function (n, s) { return n + s.keys.filter(function (d) { return d.app; }).length; }, 0);
+  var BACKEND_KEYS = TOTAL_KEYS - APP_ROWS;
+
+  /* Backend keys retired from the UI but still written to the file:
+     MAX_CONVERSATION_AGE_MINUTES is being removed from the backend soon;
+     until then the desktop app pins it to its neutral default (99999 ≈ never). */
+  var HIDDEN_BACKEND_DEFAULTS = {
+    MAX_CONVERSATION_AGE_MINUTES: "99999"
+  };
+
+  var APP_DEFAULTS = {
+    fontSize: 14,
+    fontFamily: "system",
+    backendBin: "/Users/sergio/.local/bin/chibi-bot",
+    chromaLocation: "local",
+    storageMode: "local"
+  };
+
+  /* mock "on disk" seed: a few keys the user has already set */
+  var SEED_BACKEND = {
+    OPENAI_API_KEY: "sk-proj-9f3Kx82mQeLx7c21bVnT",
+    ANTHROPIC_API_KEY: "sk-ant-api03-xT4mPqLd8sWv2nRzJ5hG",
+    GEMINI_API_KEY: "AIzaSyD9mQxL7cK2vBnTp4wHsE6uY",
+    DEEPSEEK_API_KEY: "sk-deep-2mQxL7cK9vBnT4wHe83rVz",
+    MELIOUS_API_KEY: "mel-sk-7Hq2fY9wKcN4bJxT3rVz"
+  };
+
+  function defaultBackend() {
+    var o = {};
+    SECTIONS.forEach(function (s) {
+      s.keys.forEach(function (d) {
+        if (d.app) return;
+        if (SEED_BACKEND.hasOwnProperty(d.k)) o[d.k] = SEED_BACKEND[d.k];
+        else o[d.k] = (typeof d.def === "boolean") ? d.def : String(d.def);
+      });
+    });
+    for (var hk in HIDDEN_BACKEND_DEFAULTS) o[hk] = HIDDEN_BACKEND_DEFAULTS[hk];
+    return o;
+  }
+
+  function loadState() {
+    try {
+      var raw = localStorage.getItem(STORE_KEY);
+      if (raw) {
+        var o = JSON.parse(raw);
+        if (o && o.v === STATE_VERSION && o.backend && o.app) return o;
+        if (o && o.v === 3 && o.backend && o.app) {
+          /* migrate v3 → v4: drop removed keys, inject retired defaults,
+             derive the two new app-level location/mode controls from values */
+          var backend = defaultBackend();
+          for (var k in o.backend) {
+            if (backend.hasOwnProperty(k)) backend[k] = o.backend[k];
+          }
+          backend.MAX_CONVERSATION_AGE_MINUTES = HIDDEN_BACKEND_DEFAULTS.MAX_CONVERSATION_AGE_MINUTES;
+          return {
+            v: STATE_VERSION,
+            backend: backend,
+            app: {
+              fontSize: o.app.fontSize || APP_DEFAULTS.fontSize,
+              fontFamily: o.app.fontFamily || APP_DEFAULTS.fontFamily,
+              backendBin: o.app.backendBin || APP_DEFAULTS.backendBin,
+              chromaLocation: o.backend.CHROMA_HOST ? "remote" : "local",
+              storageMode: o.backend.REDIS ? "redis" : "local"
+            }
+          };
+        }
+        /* migrate iteration-2 flat shape: keep app prefs, reseed backend */
+        if (o && typeof o === "object") {
+          return {
+            v: STATE_VERSION,
+            backend: defaultBackend(),
+            app: {
+              fontSize: o.fontSize || APP_DEFAULTS.fontSize,
+              fontFamily: o.fontFamily || APP_DEFAULTS.fontFamily,
+              backendBin: o.backendBin || APP_DEFAULTS.backendBin,
+              chromaLocation: APP_DEFAULTS.chromaLocation,
+              storageMode: APP_DEFAULTS.storageMode
+            }
+          };
+        }
+      }
+    } catch (e) { /* corrupted storage: fall through to defaults */ }
+    return { v: STATE_VERSION, backend: defaultBackend(), app: Object.assign({}, APP_DEFAULTS) };
+  }
+
+  var saved = loadState();
+  var draft = JSON.parse(JSON.stringify(saved));
+
+  function persist() {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(saved)); } catch (e) {}
+  }
+
+  function defOf(key) {
+    for (var i = 0; i < SECTIONS.length; i++) {
+      var keys = SECTIONS[i].keys;
+      for (var j = 0; j < keys.length; j++) {
+        if (keys[j].k === key) return keys[j];
+      }
+    }
+    return null;
+  }
+  function isSet(key) {
+    var d = defOf(key);
+    if (!d) return false;
+    if (d.app) {
+      return String(draft.app[d.appKey]) !== String(d.def);
+    }
+    var v = draft.backend[key];
+    var dv = (typeof d.def === "boolean") ? d.def : String(d.def);
+    if (typeof v === "boolean") return v !== dv;
+    return String(v).trim() !== String(dv).trim();
+  }
+  function normalize(v) { return typeof v === "string" ? v.trim() : v; }
+
+  /* ============================================================
+     validation (TUI-typed-editor semantics)
+     ============================================================ */
+  var INT_RE = /^-?\d+$/;
+  var FLOAT_RE = /^-?\d+(\.\d+)?$/;
+
+  function validateKey(key) {
+    var d = defOf(key);
+    if (!d) return null;
+    var v = normalize(draft.backend[key]);
+    if (typeof v === "boolean") return null;
+    if (d.kind === "enum-failover") {
+      if (v !== "auto" && v !== "disabled" && String(v).trim() === "") {
+        return "Custom chain is empty — enter an ordered provider/model list";
+      }
+      return null;
+    }
+    if (String(v) === "") return null; /* empty = key not written to the file */
+    if (d.kind === "int") {
+      if (!INT_RE.test(v)) return "Must be an integer";
+      if (d.min !== undefined && parseInt(v, 10) < d.min) return "Minimum is " + d.min;
+      if (d.max !== undefined && parseInt(v, 10) > d.max) return "Maximum is " + d.max;
+    }
+    if (d.kind === "float") {
+      if (!FLOAT_RE.test(v)) return "Must be a number";
+      var f = parseFloat(v);
+      if (d.min !== undefined && f < d.min) return "Minimum is " + d.min;
+      if (d.max !== undefined && f > d.max) return "Maximum is " + d.max;
+    }
+    return null;
+  }
+
+  function rangeHint(d) {
+    if (d.kind !== "int" && d.kind !== "float") return "";
+    var parts = [];
+    if (d.min !== undefined && d.max !== undefined) parts.push(d.min + "–" + d.max);
+    else if (d.min !== undefined) parts.push("≥ " + d.min);
+    else if (d.max !== undefined) parts.push("≤ " + d.max);
+    if (!parts.length) return "";
+    return " (" + parts[0] + (d.def !== "" ? ", default " + d.def : "") + ")";
+  }
+
+  /* ============================================================
+     rendering
+     ============================================================ */
+  var root = document.getElementById("sectionsRoot");
+  var navRoot = document.getElementById("navSections");
+
+  var KIND_LABEL = {
+    secret: "secret", str: "string", bool: "", enum: "enum",
+    "enum-failover": "enum", int: "int", float: "float",
+    path: "path", csv: "csv", text: "text", "app-enum": ""
+  };
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  function buildLabel(d) {
+    var wrap = el("div", "klabel");
+    var head = el("div", "khead");
+    head.appendChild(el("code", "kkey", d.k));
+    if (d.app) {
+      head.appendChild(el("span", "lvl-tag", "app-level"));
+    } else {
+      var kl = KIND_LABEL[d.kind];
+      if (kl) head.appendChild(el("span", "kind-chip", kl));
+    }
+    head.appendChild(el("span", "set-chip", "set"));
+    wrap.appendChild(head);
+    var p = el("p", "kdesc");
+    p.textContent = d.desc;
+    var hint = rangeHint(d);
+    if (hint) {
+      var h = el("span", "field-hint", hint);
+      p.appendChild(document.createTextNode(" "));
+      p.appendChild(h);
+    }
+    wrap.appendChild(p);
+    return wrap;
+  }
+
+  function eyeSvg(open) {
+    return open
+      ? '<svg width="13" height="13" viewBox="0 0 14 14" fill="none"><path d="M1.5 7s2-3.8 5.5-3.8S12.5 7 12.5 7s-2 3.8-5.5 3.8S1.5 7 1.5 7z" stroke="currentColor" stroke-width="1.1"/><circle cx="7" cy="7" r="1.6" stroke="currentColor" stroke-width="1.1"/></svg>'
+      : '<svg width="13" height="13" viewBox="0 0 14 14" fill="none"><path d="M1.5 7s2-3.8 5.5-3.8c.9 0 1.7.2 2.4.5M12.5 7s-2 3.8-5.5 3.8c-.9 0-1.7-.2-2.4-.5" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/><path d="M2.5 11.5l9-9" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>';
+  }
+
+  function buildControl(d) {
+    var c = el("div", "kcontrol");
+    var inline = el("div", "inline-control");
+
+    if (d.kind === "app-enum") {
+      var asel = document.createElement("select");
+      asel.className = "select"; asel.dataset.appEnum = "1"; asel.dataset.appkey = d.appKey;
+      asel.style.minWidth = "160px";
+      d.opts.forEach(function (o) {
+        var opt = document.createElement("option");
+        opt.value = o; opt.textContent = o;
+        asel.appendChild(opt);
+      });
+      asel.value = draft.app[d.appKey] || d.def;
+      inline.appendChild(asel);
+      c.appendChild(inline);
+      return c;
+    }
+
+    if (d.kind === "bool") {
+      var lab = el("label", "switch");
+      var input = document.createElement("input");
+      input.type = "checkbox"; input.dataset.key = d.k;
+      input.checked = draft.backend[d.k] === true;
+      lab.appendChild(input);
+      lab.appendChild(el("span", "track"));
+      lab.appendChild(el("span", "thumb"));
+      inline.appendChild(lab);
+      c.appendChild(inline);
+      return c;
+    }
+
+    if (d.kind === "secret") {
+      var inp = document.createElement("input");
+      inp.type = "password"; inp.className = "text-input"; inp.autocomplete = "off";
+      inp.spellcheck = false; inp.dataset.key = d.k; inp.dataset.secret = "1";
+      inp.placeholder = "not set";
+      inp.value = draft.backend[d.k] || "";
+      inline.appendChild(inp);
+      var reveal = el("button", "mini-btn");
+      reveal.type = "button"; reveal.dataset.act = "reveal"; reveal.title = "Reveal / hide";
+      reveal.innerHTML = eyeSvg(true);
+      inline.appendChild(reveal);
+      var paste = el("button", "mini-btn");
+      paste.type = "button"; paste.dataset.act = "paste"; paste.title = "Paste from clipboard";
+      paste.textContent = "Paste";
+      inline.appendChild(paste);
+      c.appendChild(inline);
+      c.appendChild(el("div", "err-msg"));
+      return c;
+    }
+
+    if (d.kind === "enum") {
+      var sel = document.createElement("select");
+      sel.className = "select"; sel.dataset.key = d.k;
+      d.opts.forEach(function (o) {
+        var opt = document.createElement("option");
+        opt.value = o; opt.textContent = o;
+        sel.appendChild(opt);
+      });
+      sel.value = draft.backend[d.k] || d.def;
+      inline.appendChild(sel);
+      c.appendChild(inline);
+      c.appendChild(el("div", "err-msg"));
+      return c;
+    }
+
+    if (d.kind === "enum-failover") {
+      var fsel = document.createElement("select");
+      fsel.className = "select"; fsel.dataset.key = d.k; fsel.dataset.failover = "1";
+      ["auto", "disabled", "custom"].forEach(function (o) {
+        var opt = document.createElement("option");
+        opt.value = o;
+        opt.textContent = o === "custom" ? "custom (chain)" : o;
+        fsel.appendChild(opt);
+      });
+      var v = draft.backend[d.k] || "auto";
+      fsel.value = (v === "auto" || v === "disabled") ? v : "custom";
+      inline.appendChild(fsel);
+      c.appendChild(inline);
+
+      var fin = document.createElement("input");
+      fin.type = "text"; fin.className = "text-input w-wide"; fin.spellcheck = false;
+      fin.dataset.key = d.k; fin.dataset.failoverCustom = "1";
+      fin.placeholder = "e.g. " + d.ex;
+      fin.value = (fsel.value === "custom") ? String(draft.backend[d.k]) : "";
+      fin.style.display = (fsel.value === "custom") ? "" : "none";
+      c.appendChild(fin);
+      c.appendChild(el("div", "err-msg"));
+      return c;
+    }
+
+    if (d.kind === "int" || d.kind === "float") {
+      var nin = document.createElement("input");
+      nin.type = "text"; nin.className = "text-input num-input";
+      nin.inputMode = d.kind === "int" ? "numeric" : "decimal";
+      nin.spellcheck = false; nin.dataset.key = d.k;
+      nin.placeholder = d.def;
+      nin.value = draft.backend[d.k] || "";
+      inline.appendChild(nin);
+      c.appendChild(inline);
+      c.appendChild(el("div", "err-msg"));
+      return c;
+    }
+
+    if (d.kind === "path") {
+      var pin = document.createElement("input");
+      pin.type = "text"; pin.className = "text-input w-wide"; pin.spellcheck = false;
+      pin.dataset.key = d.k; pin.dataset.path = "1";
+      pin.placeholder = d.def;
+      pin.setAttribute("list", "paths-dl-" + d.k);
+      pin.value = draft.backend[d.k] || "";
+      var dl = document.createElement("datalist");
+      dl.id = "paths-dl-" + d.k;
+      ["~/chibi-bot", "~/chibi-bot/data", "~/chibi-bot/home", "~/chibi-bot/skills"].forEach(function (p) {
+        var o = document.createElement("option"); o.value = p; dl.appendChild(o);
+      });
+      inline.appendChild(pin);
+      c.appendChild(inline);
+      c.appendChild(dl);
+      c.appendChild(el("div", "err-msg"));
+      return c;
+    }
+
+    if (d.kind === "csv") {
+      var cin = document.createElement("input");
+      cin.type = "text"; cin.className = "text-input w-wide"; cin.spellcheck = false;
+      cin.dataset.key = d.k; cin.dataset.csv = "1";
+      cin.placeholder = d.ex ? "e.g. " + d.ex : "comma,separated,values";
+      cin.value = draft.backend[d.k] || "";
+      c.appendChild(cin);
+      c.appendChild(el("div", "field-hint", "comma-separated list"));
+      c.appendChild(el("div", "err-msg"));
+      return c;
+    }
+
+    if (d.kind === "text") {
+      var ta = document.createElement("textarea");
+      ta.className = "text-input w-wide"; ta.rows = 3; ta.spellcheck = false;
+      ta.dataset.key = d.k; ta.dataset.multiline = "1";
+      ta.placeholder = d.ex || "";
+      ta.value = draft.backend[d.k] || "";
+      c.appendChild(ta);
+      c.appendChild(el("div", "err-msg"));
+      return c;
+    }
+
+    /* plain str (incl. URLs) */
+    var sin = document.createElement("input");
+    sin.type = "text"; sin.className = "text-input w-wide"; sin.spellcheck = false;
+    sin.dataset.key = d.k;
+    sin.placeholder = d.ex || "";
+    sin.value = draft.backend[d.k] || "";
+    inline.appendChild(sin);
+    c.appendChild(inline);
+    c.appendChild(el("div", "err-msg"));
+    return c;
+  }
+
+  function buildRow(d) {
+    var full = d.kind === "csv" || d.kind === "text";
+    var row = el("div", full ? "krow-full" : "krow");
+    row.dataset.rowkey = d.k;
+    row.dataset.search = (d.k + " " + d.desc).toLowerCase();
+    row.appendChild(buildLabel(d));
+    row.appendChild(buildControl(d));
+    return row;
+  }
+
+  /* ---------- iteration 5: Providers configured-first ordering ----------
+     Documented choice: group membership is recomputed on Save and on full
+     rebuilds (initial load, Reset, Reload from disk) — NOT on every
+     keystroke. Reordering live during typing would yank the row out from
+     under the caret mid-edit. The search filter always respects the
+     current DOM order, so a filtered view keeps the same grouping. */
+  function sectionById(id) {
+    for (var i = 0; i < SECTIONS.length; i++) if (SECTIONS[i].id === id) return SECTIONS[i];
+    return null;
+  }
+
+  function orderedProviderKeys() {
+    var s = sectionById("providers");
+    var setKeys = [], defKeys = [];
+    s.keys.forEach(function (d) { (isSet(d.k) ? setKeys : defKeys).push(d); });
+    var byName = function (a, b) { return a.k < b.k ? -1 : (a.k > b.k ? 1 : 0); };
+    setKeys.sort(byName);
+    defKeys.sort(byName);
+    return setKeys.concat(defKeys);
+  }
+
+  function buildGroupDivider(group) {
+    var dv = el("div", "group-divider");
+    dv.dataset.groupDivider = group;
+    dv.appendChild(el("span", "group-label", group === "set" ? "Configured" : "Available"));
+    var cnt = el("span", "group-count");
+    cnt.dataset.groupCount = group;
+    dv.appendChild(cnt);
+    return dv;
+  }
+
+  /* divider visibility + counts. Dividers render only while BOTH groups
+     have rows (state) AND both still have visible rows (filter); a single
+     homogeneous list needs no labels. */
+  function updateProviderGrouping(cardOverride) {
+    var sec = root.querySelector('[data-section="providers"]');
+    var card = cardOverride || (sec && sec.querySelector(".card"));
+    if (!card) return;
+    var setN = 0, defN = 0;
+    sectionById("providers").keys.forEach(function (d) {
+      if (isSet(d.k)) setN++; else defN++;
+    });
+    card.querySelector('[data-group-count="set"]').textContent = String(setN);
+    card.querySelector('[data-group-count="default"]').textContent = String(defN);
+    var setVis = 0, defVis = 0;
+    var rows = card.querySelectorAll(".krow, .krow-full");
+    Array.prototype.forEach.call(rows, function (r) {
+      if (r.style.display === "none") return;
+      /* membership from state, not the (possibly stale) is-set class:
+         this runs during the initial build, before refreshRow marks rows */
+      if (isSet(r.dataset.rowkey)) setVis++; else defVis++;
+    });
+    var show = setN > 0 && defN > 0 && setVis > 0 && defVis > 0;
+    card.querySelector('[data-group-divider="set"]').classList.toggle("off", !show);
+    card.querySelector('[data-group-divider="default"]').classList.toggle("off", !show);
+  }
+
+  /* reorder the already-rendered provider rows (configured first, then
+     alphabetical inside each group). Rows are moved, not rebuilt, so
+     input focus, reveal state and filter visibility survive. */
+  function reorderProviders() {
+    var sec = root.querySelector('[data-section="providers"]');
+    if (!sec) return;
+    var card = sec.querySelector(".card");
+    var dvDef = card.querySelector('[data-group-divider="default"]');
+    var ordered = orderedProviderKeys();
+    ordered.forEach(function (d) {
+      var row = card.querySelector('[data-rowkey="' + d.k + '"]');
+      if (isSet(d.k)) card.insertBefore(row, dvDef);
+      else card.appendChild(row);
+    });
+    updateProviderGrouping();
+  }
+
+  function buildSection(s) {
+    var sec = el("section", "section");
+    sec.id = "sec-" + s.id;
+    sec.dataset.navtarget = "";
+    sec.dataset.section = s.id;
+
+    var head = el("div", "section-head");
+    var trow = el("div", "section-title-row");
+    trow.appendChild(el("span", "section-title", s.title));
+    var count = el("span", "section-count");
+    count.dataset.countFor = s.id;
+    trow.appendChild(count);
+    head.appendChild(trow);
+    head.appendChild(el("p", "section-desc", s.desc));
+
+    if (s.searchable) {
+      var sw = el("div", "search-wrap");
+      sw.innerHTML = '<svg width="12" height="12" viewBox="0 0 14 14" fill="none"><circle cx="6" cy="6" r="4.2" stroke="currentColor" stroke-width="1.3"/><path d="M9.2 9.2l3 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
+      var si = document.createElement("input");
+      si.type = "text"; si.className = "text-input"; si.spellcheck = false;
+      si.placeholder = "Filter keys… (" + s.keys.length + ")";
+      si.setAttribute("aria-label", "Filter provider keys");
+      si.dataset.searchFor = s.id;
+      sw.appendChild(si);
+      head.appendChild(sw);
+    }
+
+    sec.appendChild(head);
+
+    var card = el("div", "card");
+    if (s.id === "providers") {
+      card.appendChild(buildGroupDivider("set"));
+      card.appendChild(buildGroupDivider("default"));
+      orderedProviderKeys().forEach(function (d) { card.appendChild(buildRow(d)); });
+    } else {
+      s.keys.forEach(function (d) { card.appendChild(buildRow(d)); });
+    }
+    sec.appendChild(card);
+    if (s.id === "providers") updateProviderGrouping(card);
+
+    var nm = el("div", "no-match", "No keys match the filter.");
+    nm.dataset.nomatchFor = s.id;
+    sec.appendChild(nm);
+    return sec;
+  }
+
+  SECTIONS.forEach(function (s) { root.appendChild(buildSection(s)); });
+
+  /* sidebar nav for the dotenv sections */
+  SECTIONS.forEach(function (s) {
+    var b = el("button", "nav-link");
+    b.dataset.target = "sec-" + s.id;
+    var t = el("span", "", s.title);
+    var c = el("span", "nav-count");
+    c.dataset.navcountFor = s.id;
+    b.appendChild(t); b.appendChild(c);
+    navRoot.appendChild(b);
+  });
+
+  document.getElementById("provenanceLine").textContent =
+    BACKEND_KEYS + " backend keys + " + APP_ROWS + " app-level controls (" + TOTAL_KEYS + " rows) · mirrors chibi config_generator.py DEFAULT_CONFIG · DynamoDB removed · provenance: design/backend-settings-inventory.md";
+
+  /* ---------- draft → UI ---------- */
+  function refreshRow(key) {
+    var d = defOf(key);
+    var row = root.querySelector('[data-rowkey="' + key + '"]');
+    if (!d || !row) return;
+    row.classList.toggle("is-set", isSet(key));
+    var err = validateKey(key);
+    row.classList.toggle("invalid", !!err);
+    var msg = row.querySelector(".err-msg");
+    if (msg) msg.textContent = err || "";
+  }
+
+  function refreshCounts() {
+    SECTIONS.forEach(function (s) {
+      var set = 0;
+      s.keys.forEach(function (d) { if (isSet(d.k)) set++; });
+      var total = s.keys.length;
+      var txt = total + " keys · " + set + " set · " + (total - set) + " default";
+      var c = root.querySelector('[data-count-for="' + s.id + '"]');
+      if (c) c.textContent = txt;
+      var n = navRoot.querySelector('[data-navcount-for="' + s.id + '"]');
+      if (n) n.textContent = String(total);
+    });
+    updateProviderGrouping();
+  }
+
+  function refreshFailoverVis(key) {
+    var d = defOf(key);
+    if (!d) return;
+    var row = root.querySelector('[data-rowkey="' + key + '"]');
+    if (!row) return;
+    var sel = row.querySelector("select[data-key]");
+    var cust = row.querySelector("input[data-failover-custom]");
+    if (!sel || !cust) return;
+    var show = sel.value === "custom";
+    cust.style.display = show ? "" : "none";
+  }
+
+  /* conditional reveal for app-level location/mode dropdowns:
+     remote fields are fully hidden (display:none), never just disabled */
+  function applyConditionalVis() {
+    SECTIONS.forEach(function (s) {
+      s.keys.forEach(function (d) {
+        if (!d.conditional) return;
+        var active = draft.app[d.appKey] !== "local";
+        d.conditional.forEach(function (ck) {
+          var row = root.querySelector('[data-rowkey="' + ck + '"]');
+          if (!row) return;
+          row.classList.toggle("cond-hidden", !active);
+          row.style.display = active ? "" : "none";
+        });
+      });
+    });
+  }
+
+  /* side effects of switching an app-level location/mode control:
+     local modes clear the now-irrelevant connection fields; remote modes
+     prefill an example host so the fields are not dead-ends */
+  function onAppEnumChanged(d) {
+    if (d.appKey === "chromaLocation") {
+      if (draft.app.chromaLocation === "local") {
+        draft.backend.CHROMA_HOST = "";
+      } else if (!draft.backend.CHROMA_HOST) {
+        draft.backend.CHROMA_HOST = "http://localhost:8000";
+      }
+      syncBackendInput("CHROMA_HOST");
+      /* the row's own "set" chip must track the prefill/clear too */
+      refreshRow("CHROMA_HOST");
+    } else if (d.appKey === "storageMode") {
+      if (draft.app.storageMode === "local") {
+        draft.backend.REDIS = "";
+        draft.backend.REDIS_PASSWORD = "";
+        syncBackendInput("REDIS");
+        syncBackendInput("REDIS_PASSWORD");
+      }
+      refreshRow("REDIS");
+      refreshRow("REDIS_PASSWORD");
+    }
+  }
+
+  function syncBackendInput(key) {
+    var row = root.querySelector('[data-rowkey="' + key + '"]');
+    if (!row) return;
+    var inp = row.querySelector("input[data-key]");
+    if (inp) inp.value = draft.backend[key] || "";
+  }
+
+  /* ---------- app-level controls ↔ draft.app ---------- */
+  var els = {
+    fontSize: document.getElementById("fontValue"),
+    fontFamily: document.getElementById("fontFamily"),
+    backendBin: document.getElementById("backendBin")
+  };
+  var preview = document.getElementById("fontPreview");
+
+  function appToUi() {
+    els.fontSize.textContent = draft.app.fontSize + " px";
+    preview.style.setProperty("--preview-size", draft.app.fontSize + "px");
+    preview.className = "font-preview" + (draft.app.fontFamily !== "system" ? " " + draft.app.fontFamily : "");
+    els.fontFamily.value = draft.app.fontFamily;
+    els.backendBin.value = draft.app.backendBin;
+  }
+
+  /* ---------- dirty tracking + save bar ---------- */
+  var saveBar = document.getElementById("saveBar");
+  var saveFlash = document.getElementById("saveFlash");
+  var dirtyCount = document.getElementById("dirtyCount");
+  var flashTimer = null;
+
+  function countChanged() {
+    var n = 0, k;
+    for (k in draft.backend) {
+      if (JSON.stringify(draft.backend[k]) !== JSON.stringify(saved.backend[k])) n++;
+    }
+    for (k in draft.app) {
+      if (JSON.stringify(draft.app[k]) !== JSON.stringify(saved.app[k])) n++;
+    }
+    return n;
+  }
+  function isDirty() { return countChanged() > 0; }
+  function syncBar() {
+    saveBar.classList.toggle("visible", isDirty());
+    dirtyCount.textContent = isDirty() ? countChanged() + " changed" : "";
+  }
+  function touch() { refreshCounts(); syncBar(); }
+  function flashSaved() {
+    saveFlash.classList.add("visible");
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(function () { saveFlash.classList.remove("visible"); }, 1600);
+  }
+
+  /* delegated events for the dotenv rows */
+  root.addEventListener("input", function (e) {
+    var t = e.target;
+    var key = t.dataset && t.dataset.key;
+    if (!key) return;
+    var d = defOf(key);
+    if (!d) return;
+    if (t.dataset.failoverCustom) {
+      var sel = root.querySelector('select[data-key="' + key + '"]');
+      if (sel && sel.value === "custom") draft.backend[key] = t.value;
+      refreshRow(key); touch();
+      return;
+    }
+    if (typeof draft.backend[key] === "boolean") return;
+    draft.backend[key] = t.value;
+    refreshRow(key); touch();
+  });
+
+  function appDefOf(appKey) {
+    for (var i = 0; i < SECTIONS.length; i++) {
+      var keys = SECTIONS[i].keys;
+      for (var j = 0; j < keys.length; j++) {
+        if (keys[j].app && keys[j].appKey === appKey) return keys[j];
+      }
+    }
+    return null;
+  }
+
+  root.addEventListener("change", function (e) {
+    var t = e.target;
+    if (t.dataset && t.dataset.appEnum) {
+      var adef = appDefOf(t.dataset.appkey);
+      if (!adef) return;
+      draft.app[t.dataset.appkey] = t.value;
+      onAppEnumChanged(adef);
+      applyConditionalVis();
+      refreshRow(adef.k);
+      refreshCounts(); syncBar();
+      return;
+    }
+    var key = t.dataset && t.dataset.key;
+    if (!key) return;
+    var d = defOf(key);
+    if (!d) return;
+    if (t.tagName === "INPUT" && t.type === "checkbox") {
+      draft.backend[key] = t.checked;
+      refreshRow(key); touch();
+      return;
+    }
+    if (t.tagName === "SELECT" && t.dataset.failover) {
+      if (t.value === "custom") {
+        var prev = draft.backend[key];
+        draft.backend[key] = (prev && prev !== "auto" && prev !== "disabled") ? prev : d.ex;
+      } else {
+        draft.backend[key] = t.value;
+      }
+      refreshFailoverVis(key);
+      var cust = root.querySelector('input[data-failover-custom][data-key="' + key + '"]');
+      if (cust && t.value === "custom") cust.value = draft.backend[key];
+      refreshRow(key); touch();
+      return;
+    }
+    if (t.tagName === "SELECT") {
+      draft.backend[key] = t.value;
+      refreshRow(key); touch();
+    }
+  });
+
+  root.addEventListener("click", function (e) {
+    var btn = e.target.closest ? e.target.closest("button[data-act]") : null;
+    if (!btn) return;
+    var wrap = btn.closest(".inline-control");
+    var inp = wrap ? wrap.querySelector("input[data-secret]") : null;
+    if (!inp) return;
+    if (btn.dataset.act === "reveal") {
+      var show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      btn.innerHTML = eyeSvg(!show);
+      if (!show) inp.focus();
+    } else if (btn.dataset.act === "paste") {
+      var done = function (txt) {
+        inp.value = txt || "";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+        inp.focus();
+      };
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText().then(done).catch(function () {
+          done("sk-paste-3fKq9mXz2Lw8vT5c"); /* clipboard unavailable on file:// — mock */
+        });
+      } else {
+        done("sk-paste-3fKq9mXz2Lw8vT5c");
+      }
+    }
+  });
+
+  /* secret fields re-mask on blur (reveal-on-edit) */
+  root.addEventListener("focusout", function (e) {
+    var t = e.target;
+    if (t.dataset && t.dataset.secret && t.type === "text") {
+      t.type = "password";
+      var btn = t.parentElement.querySelector('button[data-act="reveal"]');
+      if (btn) btn.innerHTML = eyeSvg(true);
+    }
+  });
+
+  /* ---------- Providers search ---------- */
+  root.addEventListener("input", function (e) {
+    var t = e.target;
+    if (!t.dataset || !t.dataset.searchFor) return;
+    var q = t.value.trim().toLowerCase();
+    var sec = root.querySelector('[data-section="' + t.dataset.searchFor + '"]');
+    if (!sec) return;
+    var rows = sec.querySelectorAll(".krow, .krow-full");
+    var shown = 0;
+    Array.prototype.forEach.call(rows, function (r) {
+      if (r.classList.contains("cond-hidden")) { r.style.display = "none"; return; }
+      var hit = !q || r.dataset.search.indexOf(q) !== -1;
+      r.style.display = hit ? "" : "none";
+      if (hit) shown++;
+    });
+    var nm = sec.querySelector("[data-nomatch-for]");
+    if (nm) nm.classList.toggle("visible", shown === 0);
+    /* filtered Providers view must keep the grouping affordance consistent:
+       a group whose rows are all filtered out loses its divider */
+    if (t.dataset.searchFor === "providers") updateProviderGrouping();
+  });
+
+  /* ============================================================
+     Save / Reset / restart prompt / disk conflict
+     ============================================================ */
+  var restartModal = document.getElementById("restartModal");
+
+  document.getElementById("saveBtn").addEventListener("click", function () {
+    /* validate everything first */
+    var firstInvalid = null;
+    SECTIONS.forEach(function (s) {
+      s.keys.forEach(function (d) {
+        refreshRow(d.k);
+        var row = root.querySelector('[data-rowkey="' + d.k + '"]');
+        if (row && row.classList.contains("invalid") && !firstInvalid) firstInvalid = row;
+      });
+    });
+    if (firstInvalid) {
+      firstInvalid.scrollIntoView({ behavior: "smooth", block: "center" });
+      var bad = firstInvalid.querySelector(".text-input");
+      if (bad) bad.focus();
+      return;
+    }
+    saved = JSON.parse(JSON.stringify(draft));
+    persist();
+    reorderProviders();
+    refreshCounts(); syncBar(); flashSaved();
+    restartModal.classList.add("visible");
+    document.getElementById("restartLaterBtn").focus();
+  });
+
+  document.getElementById("resetBtn").addEventListener("click", function () {
+    draft = JSON.parse(JSON.stringify(saved));
+    rebuildAll();
+  });
+
+  document.getElementById("restartLaterBtn").addEventListener("click", function () {
+    restartModal.classList.remove("visible");
+  });
+  document.getElementById("restartNowBtn").addEventListener("click", function () {
+    restartModal.classList.remove("visible");
+    setStatus(false);
+    setTimeout(function () { setStatus(true); }, 900);
+  });
+  restartModal.addEventListener("click", function (e) {
+    if (e.target === restartModal) restartModal.classList.remove("visible");
+  });
+
+  /* full re-render from draft (reset / reload-from-disk) */
+  function rebuildAll() {
+    root.innerHTML = "";
+    SECTIONS.forEach(function (s) { root.appendChild(buildSection(s)); });
+    appToUi();
+    refreshCounts();
+    applyConditionalVis();
+    SECTIONS.forEach(function (s) {
+      s.keys.forEach(function (d) {
+        refreshRow(d.k);
+        if (d.kind === "enum-failover") refreshFailoverVis(d.k);
+      });
+    });
+    syncBar();
+  }
+
+  /* disk-conflict banner */
+  var diskBanner = document.getElementById("diskBanner");
+  document.getElementById("mockDiskEditBtn").addEventListener("click", function () {
+    diskBanner.classList.add("visible");
+  });
+  document.getElementById("reloadDiskBtn").addEventListener("click", function () {
+    /* mock: pretend the on-disk file changed TEMPERATURE under us */
+    saved = JSON.parse(JSON.stringify(draft));
+    saved.backend.TEMPERATURE = "0.7";
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(saved)); } catch (e) {}
+    draft = JSON.parse(JSON.stringify(saved));
+    rebuildAll();
+    diskBanner.classList.remove("visible");
+    flashSaved();
+  });
+  document.getElementById("keepMineBtn").addEventListener("click", function () {
+    diskBanner.classList.remove("visible");
+  });
+
+  /* Cmd/Ctrl+S saves when dirty; Esc closes the modal */
+  document.addEventListener("keydown", function (e) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (isDirty()) document.getElementById("saveBtn").click();
+    }
+    if (e.key === "Escape" && restartModal.classList.contains("visible")) {
+      restartModal.classList.remove("visible");
+    }
+  });
+
+  /* ---------- app-level: appearance ---------- */
+  var SIZE_MIN = 12, SIZE_MAX = 18;
+  document.getElementById("fontMinus").addEventListener("click", function () {
+    if (draft.app.fontSize > SIZE_MIN) { draft.app.fontSize--; appToUi(); touch(); }
+  });
+  document.getElementById("fontPlus").addEventListener("click", function () {
+    if (draft.app.fontSize < SIZE_MAX) { draft.app.fontSize++; appToUi(); touch(); }
+  });
+  els.fontFamily.addEventListener("change", function () { draft.app.fontFamily = this.value; appToUi(); touch(); });
+  els.backendBin.addEventListener("input", function () { draft.app.backendBin = this.value; touch(); });
+
+  /* theme picker — applies immediately via theme.js */
+  var THEME_LABELS = {
+    "claude": "Claude", "light": "Light", "tokyo-night": "Tokyo Night",
+    "github-dark": "GitHub Dark", "dracula": "Dracula", "monokai": "Monokai"
+  };
+  var THEME_STRIP = {
+    "claude":       ["#211e1b", "#d97757", "#ede8df"],
+    "light":        ["#faf9f5", "#bd5d3a", "#3d3a33"],
+    "tokyo-night":  ["#1f2335", "#7aa2f7", "#c0caf5"],
+    "github-dark":  ["#161b22", "#58a6ff", "#e6edf3"],
+    "dracula":      ["#343746", "#bd93f9", "#f8f8f2"],
+    "monokai":      ["#30312a", "#fd971f", "#f8f8f2"]
+  };
+  var grid = document.getElementById("themeGrid");
+
+  function renderThemeGrid() {
+    var current = window.chibiTheme.get();
+    grid.innerHTML = "";
+    window.chibiTheme.THEMES.forEach(function (t) {
+      var card = document.createElement("button");
+      card.className = "theme-card" + (t === current ? " selected" : "");
+      card.setAttribute("role", "radio");
+      card.setAttribute("aria-checked", t === current ? "true" : "false");
+      var strip = document.createElement("span");
+      strip.className = "strip";
+      strip.style.background = THEME_STRIP[t][0];
+      strip.style.setProperty("--strip-accent", THEME_STRIP[t][1]);
+      strip.style.setProperty("--strip-fg", THEME_STRIP[t][2]);
+      var name = document.createElement("span");
+      name.className = "t-name";
+      name.textContent = THEME_LABELS[t];
+      card.appendChild(strip); card.appendChild(name);
+      card.addEventListener("click", function () {
+        window.chibiTheme.apply(t);
+        renderThemeGrid();
+      });
+      grid.appendChild(card);
+    });
+  }
+  renderThemeGrid();
+
+  /* ---------- app-level: backend runtime mock ---------- */
+  var statusDot = document.getElementById("statusDot");
+  var statusText = document.getElementById("statusText");
+
+  function setStatus(on) {
+    statusDot.className = "dot " + (on ? "dot-ok" : "dot-err");
+    statusText.textContent = on
+      ? "running · pid 48213 · protocol v1"
+      : "stopped · no child process";
+  }
+  document.getElementById("stopBtn").addEventListener("click", function () { setStatus(false); });
+  document.getElementById("restartBtn").addEventListener("click", function () {
+    setStatus(false);
+    setTimeout(function () { setStatus(true); }, 900);
+  });
+
+  var installBtn = document.getElementById("installBtn");
+  var installState = document.getElementById("installState");
+  var installProgress = document.getElementById("installProgress");
+  var installBar = installProgress.querySelector(".bar");
+  var installNote = document.getElementById("installNote");
+
+  installBtn.addEventListener("click", function () {
+    if (installBtn.disabled) return;
+    installBtn.disabled = true;
+    installState.classList.add("visible");
+    installProgress.classList.add("indeterminate");
+    installNote.textContent = "$ pipx install chibi-bot — resolving…";
+
+    setTimeout(function () {
+      installNote.textContent = "$ pipx install chibi-bot — downloading wheel…";
+      installProgress.classList.remove("indeterminate");
+      installBar.style.width = "55%";
+    }, 900);
+
+    setTimeout(function () {
+      installBar.style.width = "100%";
+      installNote.innerHTML = '<span class="ok">✓</span> installed: chibi-bot 0.9.2 → ~/.local/bin/chibi-bot';
+      document.getElementById("aboutBackend").textContent = "chibi-bot 0.9.2";
+      setStatus(true);
+      installBtn.disabled = false;
+      installBtn.innerHTML = "Reinstall / Update";
+    }, 2000);
+  });
+
+  document.getElementById("copyPathBtn").addEventListener("click", function (e) {
+    var btn = e.currentTarget;
+    if (navigator.clipboard) navigator.clipboard.writeText(SETTINGS_PATH).catch(function () {});
+    btn.textContent = "Copied";
+    setTimeout(function () { btn.textContent = "Copy"; }, 1200);
+  });
+
+  /* ---------- sidebar nav: scroll + scroll-spy ---------- */
+  document.querySelector(".settings-nav").addEventListener("click", function (e) {
+    var btn = e.target.closest ? e.target.closest(".nav-link") : null;
+    if (!btn) return;
+    var target = document.getElementById(btn.dataset.target);
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  if ("IntersectionObserver" in window) {
+    var spy = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (!en.isIntersecting) return;
+        var id = en.target.id;
+        Array.prototype.forEach.call(document.querySelectorAll(".nav-link"), function (n) {
+          n.classList.toggle("active", n.dataset.target === id);
+        });
+      });
+    }, { rootMargin: "-20% 0px -70% 0px" });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-navtarget]"), function (s) { spy.observe(s); });
+  }
+
+  /* ---------- init ---------- */
+  rebuildAll();
+})();
+</script>
+</body>
+</html>

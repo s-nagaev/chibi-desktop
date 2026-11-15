@@ -1,0 +1,42 @@
+# Review: ui-mockup-settings5
+
+## Model
+Reviewer sub-agent (provider/model not disclosed to the sub-agent). Independent witness harness written from scratch: `/tmp/review-iter5/` (`verify.js`, `probe2..probe7.js`, pixel scans via PIL). The executor's own harness was re-run only as a cross-check of its reported count, never as the primary evidence.
+
+## Verdict
+APPROVED
+
+## Summary
+All seven Definition-of-Done items hold under independent live verification: the configured-first partition, per-group alphabetical order, the documented Save-time recompute (chips live, order on Save), filter/divider consistency, the 33/5/28 counters, an unchanged `v:4` storage schema with an identical 101-key backend set, the CHROMA_HOST set-chip fix (plus its REDIS/REDIS_PASSWORD twin), the README/report updates, zero external references, and clean non-regression on index/onboarding across all 6 themes. One cosmetic nit remains, outside the letter of the DoD and non-blocking: when the grouping dividers are hidden, the Providers card's top hairline renders 2 CSS px instead of 1.
+
+## Independent verification (what was actually checked, and how)
+
+**Harness 1 — `/tmp/review-iter5/verify.js` (puppeteer-core + system Chrome, headless, dsf 1/2): 67 assertions, 67 PASS, 0 FAIL.**
+Phases: fresh state, live typing, Save, Save→reload, clear+Save, filter, chip nits, 6-theme matrix, index/onboarding regression. Initial run had 7 reds; I diagnosed all 7 as defects in my own harness (two used inline `style.display` instead of computed display, one compared a live `is-set` flag against a DOM position, six read the first-child divider where `border-top: none` is the intended rule) and fixed the harness, not the component. Statement corrected for the record: no component assertion ever went red in the final run.
+
+**Ordering / partition.** Fresh load: `33` provider rows, partition verified `[5 configured][28 available]`, both groups byte-sorted, configured group exactly `ANTHROPIC/DEEPSEEK/GEMINI/MELIOUS/OPENAI_API_KEY`. After typing `ZHIPUAI_API_KEY` and clicking Save: it lands at its alphabetical slot inside the configured group (6/27), both groups stay sorted. Clearing `GEMINI_API_KEY` + Save: it drops to the available group, 5/28 both sorted. Save→reload reproduces the grouped order from persisted state (asserted, not inferred).
+
+**Documented reactivity choice (Save-time recompute).** Verified as documented, not as claimed: while typing, the row chip flips live, the header counter and both divider counts update live (5/28 → 6/27), the focused input keeps focus (`document.activeElement`), and the DOM key order is byte-identical before and after typing. The move happens on Save. README line 193 and the report state this choice; the section description in the UI states it too.
+
+**Filter consistency.** Filter rows are moved, never rebuilt, so a filtered view keeps the same configured-above-default order (asserted with `key`, `gemini`, `cloudflare`, `anthropic`, empty). Dividers drop when the filter empties either group and return when it clears; the `no-match` state is unaffected. Divider counts are data counts (5/28) that stay valid in filtered views, and the section header counter stays `33 keys · 5 set · 28 default` — consistent with pre-existing section-level counter semantics, and stated in the README.
+
+**Schema.** Persisted JSON after Save is exactly `{v: 4, backend: {...101 keys...}, app: {...5 keys...}}`: version unchanged, top-level keys unchanged, app keys unchanged, and the persisted backend set is exactly the 100 rendered backend row keys plus the pinned `MAX_CONVERSATION_AGE_MINUTES`. No migration path was altered; v3 and iteration-2 migration branches are untouched.
+
+**CHROMA_HOST nit.** `CHROMA_LOCATION → remote` now yields chip ON + prefill `http://localhost:8000`; back to `local` yields chip OFF + cleared value. The same refresh was correctly applied to the identical latent bug on `REDIS`/`REDIS_PASSWORD` (typing a Redis URL then switching Storage mode back to local previously left the chip stale) — verified both directions. Conditional visibility of the four remote-only rows is unchanged (`display: none` in local mode).
+
+**Tokens / themes.** 6/6 themes: divider background, top/bottom borders, label and count colours all resolve from `var(--…)` tokens, divider border colour equals the card border colour, label colour differs per theme (≥3 distinct values — proving real token resolution, not a hardcoded literal), `scrollWidth - innerWidth === 0` in every theme. The new CSS block contains no hex literal; the only hex in the file is the pre-existing theme swatch map. `node --check` passes on all three inline scripts.
+
+**Regression / hygiene.** `index.html` and `onboarding.html` render full DOM (they were not touched this iteration: mtimes 20:58 and 20:35 vs task file 21:48); settings keeps 13 nav links, 10 dotenv sections, 6 theme cards, all three app-level cards, and the provenance line. Zero page errors, zero console errors, and zero `file://`-external requests across all three pages (the only `http` strings in the source are the inline SVG namespace and localhost values in placeholder text).
+
+**Extra paths (beyond DoD).** Reset rebuilds from saved state and keeps the grouping; Reload-from-disk rebuild keeps divider/state consistency and the filter control resets with the rebuild; Keep-my-changes leaves the grouping untouched; reveal state and typed value survive the Save-time reorder with no data loss.
+
+**Cross-check of the report's evidence.** Re-ran the executor's `/tmp/chibi-mock-test/iter5.js`: `43 assertions, 43 PASS, 0 FAIL`, matching the report. Its "Files Created / Modified" list is accurate: only `design/ui-mockup/settings.html` and `design/ui-mockup/README.md` changed after the task file was written; the verification harness lives outside the design tree. The report's caveat that a pre-existing `chibi-settings` v4 state keeps its own values (so the new `DEEPSEEK_API_KEY` seed shows only on a fresh profile) matches `loadState()` semantics and is honestly surfaced.
+
+## Issues
+- **[Non-blocking cosmetic nit] Doubled top hairline on the Providers card whenever the dividers are hidden.** `.group-divider.off + .krow { border-top: 1px solid var(--border); }` gives the first *visible* row its own top border, which sits flush against the card's own 1px border, so the card's top edge becomes 2 CSS px of the same colour. Pixel-verified at dsf 2 by scanning the card's top edge: default state = 2 device px (1 CSS px, first visible child is the `Configured` divider, `border-top: none`); filtered single-group view (`"cloudflare"`) = 4 device px (2 CSS px). DOM-verified in the other two reachable states: nothing configured (first visible child = row, `border-top: 1px`, gap from the card's inner edge = 0) and everything configured. Reachable in ordinary use while filtering, and in the all-default profile. 1 CSS px, same colour, theme-independent; not visible in the default state with both dividers showing. Suggested one-line fix: give the first row after the two hidden dividers no top border (e.g. `.card > .krow:nth-child(3), .card > .krow-full:nth-child(3) { border-top: none; }`) or drop the `.off + .krow` rule and restore the separator from state instead of CSS.
+- **[Documentation precision, no action required] Report Notes claim "input focus, secret reveal state ... survive the reorder".** The secret-reveal part is not observable through the Save path at all: the Save handler moves focus to the modal's `Later` button, so the existing blur handler re-masks the secret regardless of the reorder (control run in a non-reordering section re-masks identically). Behaviour is correct and no data is lost; only the claim is untestable as written.
+- **[Observation, no action required] "Alphabetical by display name" is implemented as alphabetical by env-key.** The registry has no display-name field and the env key is the row's only visible identifier, so this is the only sensible reading; the report documents it.
+- **[Pre-existing, out of scope] README line 128 still mentions the Google Custom Search key/cx removal.** Carried over from the previous iteration's non-blocking nit; not part of this task's DoD.
+
+## Recommendations
+None required for approval. If the owner wants the top hairline pixel-identical to every other card, apply the one-line fix above in a later polish pass; nothing else in this iteration needs rework.

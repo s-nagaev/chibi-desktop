@@ -1,0 +1,1235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>chibi — Refactor stdio transport</title>
+<link rel="stylesheet" href="themes.css">
+<link rel="stylesheet" href="styles.css">
+<script src="theme.js"></script>
+<style>
+  /* ---------- App layout ---------- */
+  .app {
+    display: flex;
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  /* ---------- Sidebar ---------- */
+  .sidebar {
+    width: var(--sidebar-w);
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border);
+    transition: margin-left 0.2s ease;
+  }
+  body.sidebar-collapsed .sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
+
+  .sidebar-header {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-4);
+    padding-bottom: var(--sp-3);
+  }
+  .logo {
+    width: 26px;
+    height: 26px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    border-radius: 8px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 700;
+    font-size: 15px;
+  }
+  .app-title {
+    font-size: var(--fs-lg);
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .app-title small {
+    display: block;
+    font-size: var(--fs-xs);
+    font-weight: 400;
+    color: var(--text-faint);
+    letter-spacing: 0;
+  }
+  .collapse-btn {
+    margin-left: auto;
+    color: var(--text-faint);
+    padding: 6px;
+    border-radius: var(--r-sm);
+    line-height: 0;
+  }
+  .collapse-btn:hover { color: var(--text-primary); background: var(--bg-elevated); }
+
+  .new-chat {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin: 0 var(--sp-3) var(--sp-3);
+    padding: 9px 12px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-md);
+    color: var(--text-secondary);
+    font-size: var(--fs-sm);
+    font-weight: 500;
+    transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+  }
+  .new-chat:hover { border-color: var(--accent); color: var(--accent-text); background: var(--accent-dim); }
+
+  .thread-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 0 var(--sp-3);
+  }
+  .thread-group {
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    color: var(--text-faint);
+    padding: var(--sp-3) var(--sp-2) var(--sp-1);
+  }
+  .thread {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 8px 10px;
+    border-radius: var(--r-md);
+    color: var(--text-secondary);
+    transition: background 0.1s ease;
+  }
+  .thread:hover { background: var(--bg-panel); color: var(--text-primary); }
+  .thread.active { background: var(--bg-elevated); color: var(--text-primary); }
+  .thread .t-title {
+    display: block;
+    font-size: var(--fs-sm);
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .thread.active .t-title { color: var(--accent-text); }
+  .thread .t-meta {
+    display: block;
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+    margin-top: 1px;
+  }
+
+  .sidebar-footer {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-3) var(--sp-4);
+    border-top: 1px solid var(--border);
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+  }
+  .sidebar-footer .spacer { flex: 1; }
+  .icon-btn {
+    padding: 6px;
+    border-radius: var(--r-sm);
+    color: var(--text-muted);
+    line-height: 0;
+  }
+  .icon-btn:hover { color: var(--text-primary); background: var(--bg-elevated); }
+
+  .expand-fab {
+    position: fixed;
+    top: 10px;
+    left: 10px;
+    z-index: 50;
+    display: none;
+    padding: 8px;
+    border-radius: var(--r-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--text-secondary);
+    line-height: 0;
+    box-shadow: var(--shadow-pop);
+  }
+  body.sidebar-collapsed .expand-fab { display: block; }
+
+  /* ---------- Main column ---------- */
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    height: var(--topbar-h);
+    flex: none;
+    padding: 0 var(--sp-5);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-app);
+  }
+  .topbar h1 {
+    font-size: var(--fs-md);
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: var(--r-full);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .topbar .spacer { flex: 1; }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+  }
+
+  /* ---------- Conversation ---------- */
+  .conversation {
+    flex: 1;
+    overflow-y: auto;
+    scroll-behavior: smooth;
+  }
+  .conv {
+    max-width: 780px;
+    margin: 0 auto;
+    padding: var(--sp-6) var(--sp-5) var(--sp-7);
+    display: none;
+  }
+  .conv.visible { display: block; }
+
+  .msg { margin-bottom: var(--sp-6); }
+  .msg-meta {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-2);
+    margin-bottom: var(--sp-2);
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+  }
+  .msg-meta .who { font-weight: 600; color: var(--text-muted); }
+  .msg-meta .sep::before { content: "·"; }
+  .msg-meta .stream-tag { color: var(--accent-text); animation: pulse 1.6s ease-in-out infinite; }
+
+  /* user message */
+  .msg.user .bubble {
+    background: var(--bg-user-msg);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    padding: var(--sp-3) var(--sp-4);
+    color: var(--text-primary);
+  }
+  .msg.user { max-width: 88%; }
+  .msg.user .msg-meta { justify-content: flex-end; }
+
+  /* assistant message */
+  .msg.assistant .bubble { color: var(--text-primary); }
+
+  /* streaming caret */
+  .caret {
+    display: inline-block;
+    width: 8px;
+    height: 1.05em;
+    margin-left: 2px;
+    vertical-align: text-bottom;
+    background: var(--accent);
+    animation: blink 0.9s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .generating-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: var(--sp-3);
+    padding: 4px 12px;
+    border-radius: var(--r-full);
+    background: var(--accent-dim);
+    border: 1px solid var(--accent-ring);
+    color: var(--accent-text);
+    font-size: var(--fs-xs);
+  }
+
+  /* tool call affordance */
+  .tool-call {
+    margin: var(--sp-3) 0;
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--bg-panel);
+    overflow: hidden;
+  }
+  .tool-call summary {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: 8px 12px;
+    cursor: pointer;
+    list-style: none;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+    user-select: none;
+  }
+  .tool-call summary::-webkit-details-marker { display: none; }
+  .tool-call summary:hover { background: var(--bg-elevated); }
+  .tool-call summary .chev { transition: transform 0.15s ease; color: var(--text-faint); line-height: 0; }
+  .tool-call[open] summary .chev { transform: rotate(90deg); }
+  .tool-call .tool-name { color: var(--accent-text); font-weight: 600; }
+  .tool-call .tool-args { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tool-call .tool-out {
+    padding: var(--sp-3) var(--sp-4);
+    border-top: 1px solid var(--border);
+    background: var(--bg-code);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    line-height: 1.6;
+    color: var(--text-muted);
+    max-height: 200px;
+    overflow-y: auto;
+  }
+  .tool-call .tool-out .ok { color: var(--success); }
+
+  /* ---------- Composer ---------- */
+  .composer-wrap {
+    flex: none;
+    padding: 0 var(--sp-5) var(--sp-4);
+    background: linear-gradient(to top, var(--bg-app) 78%, transparent);
+  }
+  .composer {
+    max-width: 780px;
+    margin: 0 auto;
+    position: relative;
+  }
+
+  /* slash command popup */
+  .slash-popup {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 0;
+    width: 340px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    box-shadow: var(--shadow-pop);
+    padding: 6px;
+    display: none;
+    z-index: 20;
+  }
+  .slash-popup.open { display: block; }
+  .slash-popup .cmd {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-3);
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: var(--r-sm);
+    text-align: left;
+  }
+  .slash-popup .cmd:hover, .slash-popup .cmd.hl { background: var(--accent-dim); }
+  .slash-popup .cmd .name {
+    font-family: var(--font-mono);
+    font-size: var(--fs-sm);
+    color: var(--accent-text);
+    flex: none;
+  }
+  .slash-popup .cmd .desc { font-size: var(--fs-xs); color: var(--text-muted); }
+
+  .composer-box {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-lg);
+    background: var(--bg-input);
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  }
+  .composer-box:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-dim);
+  }
+  .composer-box textarea {
+    display: block;
+    width: 100%;
+    resize: none;
+    border: none;
+    background: transparent;
+    padding: var(--sp-3) var(--sp-4) var(--sp-2);
+    font-family: var(--font-sans);
+    font-size: var(--fs-md);
+    line-height: 1.5;
+    color: var(--text-primary);
+    max-height: 200px;
+    min-height: 24px;
+  }
+  .composer-box textarea:focus { outline: none; }
+  .composer-box textarea::placeholder { color: var(--text-faint); }
+
+  .composer-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: 0 var(--sp-2) var(--sp-2) var(--sp-3);
+  }
+  .model-select {
+    appearance: none;
+    -webkit-appearance: none;
+    padding: 4px 26px 4px 10px;
+    background: var(--bg-panel)
+      url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23857d70' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E")
+      no-repeat right 9px center;
+    border: 1px solid var(--border);
+    border-radius: var(--r-full);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .model-select:hover { border-color: var(--text-faint); color: var(--text-primary); }
+
+  .context-meter {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+  }
+  .context-meter b { color: var(--text-muted); font-weight: 500; }
+
+  .send-btn {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    flex: none;
+    border-radius: var(--r-md);
+    background: var(--accent);
+    color: var(--accent-ink);
+    transition: background 0.12s ease, opacity 0.12s ease;
+  }
+  .send-btn:hover { background: var(--accent-hover); }
+  .send-btn:disabled { opacity: 0.4; cursor: default; }
+
+
+  /* ---------- Master-agent activity line ----------
+     PROTOCOL NOTE: rendering this live needs a BackendEvent
+     status-frame enrichment ("current activity" field on the
+     main agent). Protocol extension — designed elsewhere. */
+  .activity-line {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    max-width: 780px;
+    margin: 0 auto var(--sp-2);
+    padding: 5px 12px;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .activity-line .activity-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex: none;
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  .activity-line b { color: var(--accent-text); font-weight: 600; }
+  .activity-line .activity-arg {
+    color: var(--text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ---------- Subagent status panel ---------- */
+  .subagents {
+    flex: none;
+    width: min(780px, 100% - 48px);
+    margin: 0 auto var(--sp-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    background: var(--bg-panel);
+    overflow: hidden;
+  }
+  .subagents-toggle {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+    padding: 8px 12px;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-align: left;
+    user-select: none;
+  }
+  .subagents-toggle:hover { background: var(--bg-elevated); }
+  .subagents-toggle .chev {
+    transition: transform 0.15s ease;
+    color: var(--text-faint);
+    line-height: 0;
+  }
+  .subagents.collapsed .subagents-toggle .chev { transform: rotate(-90deg); }
+  .subagents-toggle .sub-summary {
+    font-weight: 400;
+    color: var(--text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .subagents-toggle .sub-summary b { color: var(--text-muted); font-weight: 500; }
+  .subagents-body { display: flex; flex-direction: column; }
+  .subagents.collapsed .subagents-body { display: none; }
+
+  .sub-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: 7px 12px;
+    border-top: 1px solid var(--border);
+    font-size: var(--fs-xs);
+  }
+  .sub-row .sub-name {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    color: var(--text-primary);
+    flex: none;
+  }
+  .sub-row .sub-role {
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sub-row .sub-spacer { flex: 1; }
+
+  .sub-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    padding: 2px 9px;
+    border-radius: var(--r-full);
+    border: 1px solid var(--border-strong);
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+  }
+  .sub-state.running { color: var(--accent-text); border-color: var(--accent-ring); background: var(--accent-dim); }
+  .sub-state.done    { color: var(--success); border-color: var(--success-border); }
+  .sub-state.queued  { color: var(--text-faint); }
+  .sub-state.error   { color: var(--danger); border-color: var(--danger-border); background: var(--danger-bg); }
+
+  .sub-row .sub-time {
+    font-family: var(--font-mono);
+    color: var(--text-faint);
+    flex: none;
+    min-width: 34px;
+    text-align: right;
+  }
+  .sub-row.is-queued { opacity: 0.65; }
+  .sub-row.is-done, .sub-row.is-error { opacity: 0.85; }
+  .sub-row .sub-retry { color: var(--accent-text); font-size: var(--fs-xs); padding: 1px 6px; border-radius: var(--r-sm); }
+  .sub-row .sub-retry:hover { background: var(--accent-dim); }
+
+  .mini-progress {
+    width: 72px;
+    height: 4px;
+    flex: none;
+    border-radius: var(--r-full);
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+  .mini-progress .bar { height: 100%; background: var(--accent); border-radius: var(--r-full); }
+
+  .spinner {
+    width: 11px;
+    height: 11px;
+    flex: none;
+    border-radius: 50%;
+    border: 2px solid var(--accent-dim);
+    border-top-color: var(--accent);
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ---------- Theme quick switcher (sidebar footer) ---------- */
+  .theme-pop {
+    position: absolute;
+    bottom: 44px;
+    left: var(--sp-3);
+    width: 200px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    box-shadow: var(--shadow-pop);
+    padding: 5px;
+    display: none;
+    z-index: 30;
+  }
+  .theme-pop.open { display: block; }
+  .sidebar-footer { position: relative; }
+  .theme-pop .theme-opt {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+    padding: 6px 9px;
+    border-radius: var(--r-sm);
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+    text-align: left;
+  }
+  .theme-pop .theme-opt:hover { background: var(--accent-dim); color: var(--text-primary); }
+  .theme-pop .theme-opt .sw {
+    width: 22px;
+    height: 14px;
+    flex: none;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    position: relative;
+    overflow: hidden;
+  }
+  .theme-pop .theme-opt .sw::after {
+    content: "";
+    position: absolute;
+    right: 3px;
+    top: 3px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--sw-accent, var(--accent));
+  }
+  .theme-pop .theme-opt .tick { margin-left: auto; color: var(--accent-text); visibility: hidden; }
+  .theme-pop .theme-opt.active .tick { visibility: visible; }
+  .theme-pop .theme-opt.active { color: var(--text-primary); font-weight: 600; }
+
+  .composer-hint {
+    max-width: 780px;
+    margin: var(--sp-2) auto 0;
+    text-align: center;
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+  }
+</style>
+</head>
+<body>
+
+<button class="expand-fab" id="expandFab" title="Show sidebar" aria-label="Show sidebar">
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M6 3l5 5-5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+</button>
+
+<div class="app">
+
+  <!-- ============ Sidebar ============ -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-header">
+      <div class="logo">c</div>
+      <div class="app-title">chibi<small>desktop · v0.4.1</small></div>
+      <button class="collapse-btn" id="collapseBtn" title="Collapse sidebar" aria-label="Collapse sidebar">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M10 3L5 8l5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+
+    <button class="new-chat" id="newChatBtn">
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      New chat
+    </button>
+
+    <nav class="thread-scroll" aria-label="Threads">
+      <div class="thread-group">Today</div>
+      <button class="thread active" data-thread="t1" data-title="Refactor stdio transport">
+        <span class="t-title">Refactor stdio transport</span>
+        <span class="t-meta">4 messages · claude-opus-4-6</span>
+      </button>
+      <button class="thread" data-thread="t2" data-title="Design tokens for desktop UI">
+        <span class="t-title">Design tokens for desktop UI</span>
+        <span class="t-meta">2 messages · claude-sonnet-4-5</span>
+      </button>
+      <div class="thread-group">Yesterday</div>
+      <button class="thread" data-thread="t3" data-title="Cargo workspace split plan">
+        <span class="t-title">Cargo workspace split plan</span>
+        <span class="t-meta">2 messages · claude-opus-4-6</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-footer">
+      <span class="dot dot-ok" title="Backend running"></span>
+      <span>chibi-bot running</span>
+      <span class="spacer"></span>
+      <button class="icon-btn" id="themeBtn" title="Theme" aria-label="Switch theme" aria-haspopup="menu">
+        <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><circle cx="7.5" cy="7.5" r="5.8" stroke="currentColor" stroke-width="1.3"/><path d="M7.5 1.7a5.8 5.8 0 000 11.6c.9 0 1.3-.6 1.3-1.2 0-.9-.7-1.1-.7-1.9 0-.6.5-1.1 1.2-1.1h1.1c1.4 0 2.4-1 2.4-2.5 0-2.9-2.5-4.9-5.3-4.9z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="5" cy="6.2" r="0.8" fill="currentColor"/><circle cx="8.1" cy="4.9" r="0.8" fill="currentColor"/><circle cx="10.3" cy="7" r="0.8" fill="currentColor"/></svg>
+      </button>
+      <a class="icon-btn" href="onboarding.html" title="Onboarding" aria-label="Onboarding">
+        <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><circle cx="7.5" cy="7.5" r="6" stroke="currentColor" stroke-width="1.3"/><path d="M7.5 7v3.4M7.5 4.6v.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      </a>
+      <a class="icon-btn" href="settings.html" title="Settings" aria-label="Settings">
+        <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><circle cx="7.5" cy="7.5" r="2.2" stroke="currentColor" stroke-width="1.3"/><path d="M7.5 1.6v1.8M7.5 11.6v1.8M1.6 7.5h1.8M11.6 7.5h1.8M3.3 3.3l1.3 1.3M10.4 10.4l1.3 1.3M11.7 3.3l-1.3 1.3M4.6 10.4l-1.3 1.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+      </a>
+
+      <!-- quick theme switcher (full editor lives in Settings) -->
+      <div class="theme-pop" id="themePop" role="menu" aria-label="Theme"></div>
+    </div>
+  </aside>
+
+  <!-- ============ Main ============ -->
+  <main class="main">
+    <header class="topbar">
+      <h1 id="threadTitle">Refactor stdio transport</h1>
+      <span class="chip" title="Working directory sent with every request">
+        <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M1.5 3.5A1 1 0 012.5 2.5h2.2l1.2 1.4h4.1a1 1 0 011 1v4.6a1 1 0 01-1 1h-7.5a1 1 0 01-1-1v-6z" stroke="currentColor" stroke-width="1.1"/></svg>
+        ~/Develop/chibi-tui
+      </span>
+      <span class="spacer"></span>
+      <span class="status-pill">
+        <span class="dot dot-ok dot-pulse"></span>
+        <span id="connState">connected · stdio</span>
+      </span>
+    </header>
+
+    <div class="conversation" id="conversation">
+
+      <!-- ======== Thread 1: Refactor stdio transport ======== -->
+      <div class="conv visible" id="conv-t1">
+
+        <div class="msg user">
+          <div class="msg-meta"><span class="who">you</span><span class="sep"></span><span>14:28</span></div>
+          <div class="bubble">
+            Can you split the stdio runner out of chibi-tui into a reusable client crate?
+            Show me what the module layout would look like.
+          </div>
+        </div>
+
+        <div class="msg assistant">
+          <div class="msg-meta">
+            <span class="who">chibi</span><span class="sep"></span>
+            <span>claude-opus-4-6</span><span class="sep"></span><span>14:29</span>
+          </div>
+          <div class="bubble md">
+            <p>Yes. The transport logic is already framework-agnostic, so the split is mostly
+            mechanical. I pulled the dependency graph first:</p>
+
+            <details class="tool-call">
+              <summary>
+                <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                <span class="tool-name">Bash</span>
+                <span class="tool-args">cargo tree -p chibi-tui --depth 1</span>
+                <span style="margin-left:auto" class="dot dot-ok" title="exit 0"></span>
+              </summary>
+              <div class="tool-out">
+<pre style="background:none;border:none;padding:0;color:inherit">chibi-tui v0.4.1
+├── ratatui v0.29
+├── crossterm v0.28
+├── tokio v1.41 <span class="ok">(features: full)</span>
+├── serde_json v1.0
+└── anyhow v1.0</pre>
+              </div>
+            </details>
+
+            <h3>What moves where</h3>
+            <ul>
+              <li><code>chibi-protocol</code> — JSONL framing, frame schemas and the
+                <code>protocol v1</code> version gate. No I/O, fully serializable.</li>
+              <li><code>chibi-client</code> — spawn, request pipeline and event fan-out.
+                Owns the child process handle.</li>
+              <li><code>chibi-tui</code> — keeps rendering only; depends on the two crates above.</li>
+            </ul>
+
+            <div class="code-head"><span class="code-lang">rust</span><button class="code-copy">Copy</button></div>
+            <pre><code><span class="tk-com">// chibi-client/src/lib.rs</span>
+<span class="tk-kw">pub mod</span> <span class="tk-fn">backend_client</span>;
+<span class="tk-kw">pub mod</span> <span class="tk-fn">backend_event</span>;
+<span class="tk-kw">pub mod</span> <span class="tk-fn">request_pipeline</span>;
+
+<span class="tk-kw">pub use</span> <span class="tk-var">backend_event</span><span class="tk-pn">::</span><span class="tk-pn">{</span><span class="tk-type">BackendEvent</span><span class="tk-pn">,</span> <span class="tk-type">Delta</span><span class="tk-pn">}</span>;
+
+<span class="tk-kw">impl</span> <span class="tk-type">BackendClient</span> <span class="tk-pn">{</span>
+    <span class="tk-com">/// Spawn the backend child process and expose its event stream.</span>
+    <span class="tk-kw">pub async fn</span> <span class="tk-fn">spawn</span><span class="tk-pn">(</span>bin<span class="tk-pn">:</span> <span class="tk-pn">&amp;</span><span class="tk-type">Path</span><span class="tk-pn">)</span> <span class="tk-pn">-&gt;</span> <span class="tk-type">Result</span><span class="tk-pn">&lt;</span><span class="tk-pn">(</span><span class="tk-type">Self</span><span class="tk-pn">,</span> <span class="tk-type">EventStream</span><span class="tk-pn">)</span><span class="tk-pn">&gt;</span> <span class="tk-pn">{</span>
+        <span class="tk-kw">let</span> child <span class="tk-pn">=</span> <span class="tk-type">Command</span><span class="tk-pn">::</span><span class="tk-fn">new</span><span class="tk-pn">(</span>bin<span class="tk-pn">)</span>
+            <span class="tk-pn">.</span><span class="tk-fn">arg</span><span class="tk-pn">(</span><span class="tk-str">"stdio"</span><span class="tk-pn">)</span>
+            <span class="tk-pn">.</span><span class="tk-fn">arg</span><span class="tk-pn">(</span><span class="tk-str">"--tui"</span><span class="tk-pn">)</span>
+            <span class="tk-pn">.</span><span class="tk-fn">stdin</span><span class="tk-pn">(</span><span class="tk-type">Stdio</span><span class="tk-pn">::</span><span class="tk-fn">piped</span><span class="tk-pn">())</span>
+            <span class="tk-pn">.</span><span class="tk-fn">stdout</span><span class="tk-pn">(</span><span class="tk-type">Stdio</span><span class="tk-pn">::</span><span class="tk-fn">piped</span><span class="tk-pn">())</span>
+            <span class="tk-pn">.</span><span class="tk-fn">spawn</span><span class="tk-pn">()?;</span>
+        <span class="tk-kw">let</span> client <span class="tk-pn">=</span> <span class="tk-type">Self</span><span class="tk-pn">::</span><span class="tk-fn">from_child</span><span class="tk-pn">(</span>child<span class="tk-pn">);</span>
+        <span class="tk-kw">let</span> stream <span class="tk-pn">=</span> client<span class="tk-pn">.</span><span class="tk-fn">events</span><span class="tk-pn">();</span>
+        <span class="tk-type">Ok</span><span class="tk-pn">((</span>client<span class="tk-pn">,</span> stream<span class="tk-pn">))</span>
+    <span class="tk-pn">}</span>
+<span class="tk-pn">}</span></code></pre>
+
+            <p>The important constraint survives the move: <strong>the UI never talks to
+            processes</strong> — it consumes a <code>BackendEvent</code> stream, which keeps
+            the desktop shell testable against a mock backend.</p>
+          </div>
+        </div>
+
+        <div class="msg user">
+          <div class="msg-meta"><span class="who">you</span><span class="sep"></span><span>14:31</span></div>
+          <div class="bubble">
+            What about the event stream side? I don't want the webview layer touching
+            processes directly either.
+          </div>
+        </div>
+
+        <div class="msg assistant" id="streamingMsg">
+          <div class="msg-meta">
+            <span class="who">chibi</span><span class="sep"></span>
+            <span>claude-opus-4-6</span><span class="sep"></span><span>14:31</span>
+            <span class="stream-tag">● streaming</span>
+          </div>
+          <div class="bubble md">
+            <p>Right — the same rule holds one layer up. The webview receives
+            <strong>events, not handles</strong>: deltas arrive pre-coalesced
+            (~<code>512 chars / 200 ms</code>), so the renderer only has to append text
+            and throttle repaints. A typical sequence looks like:</p>
+            <p><code>BackendEvent::Status</code> →
+            <code>BackendEvent::Delta(_)</code>×N →
+            <code>BackendEvent::Result</code>, with the whole stream mockable — the desktop
+            app runs against a <code>MockBackend</code> even when no backend is</p>
+            <span class="caret" aria-hidden="true"></span>
+            <div>
+              <span class="generating-pill">
+                <span class="dot dot-ok dot-pulse" style="background:var(--accent);box-shadow:none"></span>
+                Generating · 482 tokens · esc to interrupt
+              </span>
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- ======== Thread 2: Design tokens ======== -->
+      <div class="conv" id="conv-t2">
+
+        <div class="msg user">
+          <div class="msg-meta"><span class="who">you</span><span class="sep"></span><span>11:02</span></div>
+          <div class="bubble">Give me the core palette for the desktop app as CSS custom properties.</div>
+        </div>
+
+        <div class="msg assistant">
+          <div class="msg-meta">
+            <span class="who">chibi</span><span class="sep"></span>
+            <span>claude-sonnet-4-5</span><span class="sep"></span><span>11:02</span>
+          </div>
+          <div class="bubble md">
+            <p>Warm dark, single clay accent, no gradients. Everything else is derived
+            from these:</p>
+
+            <div class="code-head"><span class="code-lang">css</span><button class="code-copy">Copy</button></div>
+            <pre><code><span class="tk-type">:root</span> <span class="tk-pn">{</span>
+  <span class="tk-kw">--bg-app</span><span class="tk-pn">:</span>        <span class="tk-str">#1b1917</span><span class="tk-pn">;</span>  <span class="tk-com">/* app surface  */</span>
+  <span class="tk-kw">--bg-sidebar</span><span class="tk-pn">:</span>    <span class="tk-str">#14120f</span><span class="tk-pn">;</span>  <span class="tk-com">/* chrome       */</span>
+  <span class="tk-kw">--bg-code</span><span class="tk-pn">:</span>       <span class="tk-str">#131110</span><span class="tk-pn">;</span>  <span class="tk-com">/* code blocks  */</span>
+  <span class="tk-kw">--border</span><span class="tk-pn">:</span>        <span class="tk-str">#2e2a25</span><span class="tk-pn">;</span>
+  <span class="tk-kw">--text-primary</span><span class="tk-pn">:</span>  <span class="tk-str">#ede8df</span><span class="tk-pn">;</span>
+  <span class="tk-kw">--text-muted</span><span class="tk-pn">:</span>    <span class="tk-str">#857d70</span><span class="tk-pn">;</span>
+  <span class="tk-kw">--accent</span><span class="tk-pn">:</span>        <span class="tk-str">#d97757</span><span class="tk-pn">;</span>  <span class="tk-com">/* clay — the only hue */</span>
+  <span class="tk-kw">--success</span><span class="tk-pn">:</span>       <span class="tk-str">#8fb573</span><span class="tk-pn">;</span>
+<span class="tk-pn">}</span></code></pre>
+
+            <p>Full inventory lives in <code>README.md</code> next to this mockup.</p>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- ======== Thread 3: Workspace split ======== -->
+      <div class="conv" id="conv-t3">
+
+        <div class="msg user">
+          <div class="msg-meta"><span class="who">you</span><span class="sep"></span><span>16:45</span></div>
+          <div class="bubble">Draft the workspace split plan for the three crates. Keep it short.</div>
+        </div>
+
+        <div class="msg assistant">
+          <div class="msg-meta">
+            <span class="who">chibi</span><span class="sep"></span>
+            <span>claude-opus-4-6</span><span class="sep"></span><span>16:46</span>
+          </div>
+          <div class="bubble md">
+            <h3>Plan</h3>
+            <ol>
+              <li>Extract <code>chibi-protocol</code> (frames, schemas, version gate) — no I/O.</li>
+              <li>Extract <code>chibi-client</code> on top: spawn, pipeline, event fan-out.</li>
+              <li>Point <code>chibi-tui</code> at both; delete the moved code.</li>
+              <li>Desktop shell starts consuming <code>chibi-client</code> directly.</li>
+            </ol>
+            <p>Each step compiles and tests green on its own — no big-bang cutover.</p>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- ============ Subagent status panel ============ -->
+    <section class="subagents" id="subagentsPanel" aria-label="Subagent activity">
+      <button class="subagents-toggle" id="subagentsToggle" aria-expanded="true" aria-controls="subagentsBody">
+        <span class="chev"><svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 3.5l3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        Subagents
+        <span class="sub-summary" id="subSummary"></span>
+        <span class="sub-spacer"></span>
+      </button>
+      <div class="subagents-body" id="subagentsBody">
+
+        <div class="sub-row is-running" data-state="running">
+          <span class="spinner" aria-hidden="true"></span>
+          <span class="sub-name">explore-transport</span>
+          <span class="sub-role">maps stdio module boundaries in chibi-tui</span>
+          <span class="sub-spacer"></span>
+          <span class="mini-progress" aria-hidden="true"><span class="bar" style="width:64%"></span></span>
+          <span class="sub-time">0:42</span>
+          <span class="sub-state running"><span class="dot" style="background:var(--accent);width:6px;height:6px"></span>running</span>
+        </div>
+
+        <div class="sub-row is-running" data-state="running">
+          <span class="spinner" aria-hidden="true"></span>
+          <span class="sub-name">run-tests</span>
+          <span class="sub-role">cargo test across extracted crates</span>
+          <span class="sub-spacer"></span>
+          <span class="mini-progress" aria-hidden="true"><span class="bar" style="width:81%"></span></span>
+          <span class="sub-time">1:07</span>
+          <span class="sub-state running"><span class="dot" style="background:var(--accent);width:6px;height:6px"></span>running</span>
+        </div>
+
+        <div class="sub-row is-done" data-state="done">
+          <span class="dot dot-ok" title="done"></span>
+          <span class="sub-name">update-docs</span>
+          <span class="sub-role">drafts README sections for chibi-client</span>
+          <span class="sub-spacer"></span>
+          <span class="mini-progress" aria-hidden="true"><span class="bar" style="width:100%;background:var(--success)"></span></span>
+          <span class="sub-time">0:58</span>
+          <span class="sub-state done">done</span>
+        </div>
+
+        <div class="sub-row is-queued" data-state="queued">
+          <span class="dot" style="background:var(--text-faint)" title="queued"></span>
+          <span class="sub-name">style-audit</span>
+          <span class="sub-role">waiting for a free slot · max 2 parallel</span>
+          <span class="sub-spacer"></span>
+          <span class="mini-progress" aria-hidden="true"><span class="bar" style="width:0%"></span></span>
+          <span class="sub-time">—</span>
+          <span class="sub-state queued">queued</span>
+        </div>
+
+        <div class="sub-row is-error" data-state="error">
+          <span class="dot dot-err" title="error"></span>
+          <span class="sub-name">fix-lint</span>
+          <span class="sub-role">clippy -D warnings failed · exit 1</span>
+          <span class="sub-spacer"></span>
+          <span class="mini-progress" aria-hidden="true"><span class="bar" style="width:35%;background:var(--danger)"></span></span>
+          <span class="sub-time">0:12</span>
+          <span class="sub-state error">error</span>
+          <button class="sub-retry" id="subRetryBtn" title="Retry subagent">Retry</button>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- ============ Composer ============ -->
+    <div class="composer-wrap">
+      <div class="composer">
+        <div class="slash-popup" id="slashPopup" role="listbox" aria-label="Slash commands"></div>
+
+        <!-- Master-agent activity line (mock field).
+             PROTOCOL NOTE: rendering this live requires a BackendEvent
+             status-frame enrichment (a "current activity" field for the
+             main agent). That is a protocol extension — do not design it
+             here; the line is mock data only. -->
+        <div class="activity-line" id="activityLine" aria-live="polite">
+          <span class="activity-dot" aria-hidden="true"></span>
+          <span>Running tool:</span>
+          <b>Grep</b>
+          <span class="activity-arg">"request_pipeline" · src/chibi-client · 12 files</span>
+        </div>
+
+        <div class="composer-box">
+          <textarea id="input" rows="1" placeholder="Message chibi…  ( / for commands )"
+            aria-label="Message input"></textarea>
+          <div class="composer-row">
+            <select class="model-select" id="modelSelect" aria-label="Model">
+              <option>claude-opus-4-6</option>
+              <option>claude-sonnet-4-5</option>
+              <option>claude-haiku-4-5</option>
+              <option>glm-5.3 (melious)</option>
+            </select>
+            <span class="context-meter"><b>23k</b> / 200k context</span>
+            <button class="send-btn" id="sendBtn" title="Send (Enter)" aria-label="Send" disabled>
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 12V2M7 2L2.5 6.5M7 2l4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+        </div>
+        <p class="composer-hint">
+          <span class="kbd">Enter</span> send &nbsp;·&nbsp;
+          <span class="kbd">Shift ⇧</span>+<span class="kbd">Enter</span> newline &nbsp;·&nbsp;
+          <span class="kbd">Esc</span> interrupt
+        </p>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ---------- Sidebar collapse ---------- */
+  var collapseBtn = document.getElementById("collapseBtn");
+  var expandFab = document.getElementById("expandFab");
+  collapseBtn.addEventListener("click", function () {
+    document.body.classList.add("sidebar-collapsed");
+  });
+  expandFab.addEventListener("click", function () {
+    document.body.classList.remove("sidebar-collapsed");
+  });
+
+  /* ---------- Thread switching (3 mock threads) ---------- */
+  var threads = document.querySelectorAll(".thread");
+  var convs = document.querySelectorAll(".conv");
+  var title = document.getElementById("threadTitle");
+
+  function activate(btn) {
+    threads.forEach(function (t) { t.classList.remove("active"); });
+    btn.classList.add("active");
+    var id = btn.dataset.thread;
+    convs.forEach(function (c) {
+      c.classList.toggle("visible", c.id === "conv-" + id);
+    });
+    title.textContent = btn.dataset.title;
+    document.title = "chibi — " + btn.dataset.title;
+    document.getElementById("conversation").scrollTop = 0;
+  }
+  threads.forEach(function (t) {
+    t.addEventListener("click", function () { activate(t); });
+  });
+
+  document.getElementById("newChatBtn").addEventListener("click", function () {
+    /* mock only: flashes the composer focus */
+    var input = document.getElementById("input");
+    input.focus();
+    input.placeholder = "New chat — say something…";
+  });
+
+  /* ---------- Auto-growing textarea ---------- */
+  var input = document.getElementById("input");
+  var sendBtn = document.getElementById("sendBtn");
+
+  function autoGrow() {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 200) + "px";
+  }
+  function syncSend() {
+    sendBtn.disabled = input.value.trim().length === 0;
+  }
+  input.addEventListener("input", function () {
+    autoGrow();
+    syncSend();
+    slash.onInput();
+  });
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (!sendBtn.disabled) {
+        /* mock only: clears input, no backend behind the mockup */
+        input.value = "";
+        autoGrow(); syncSend(); slash.hide();
+      }
+    }
+    if (e.key === "Escape") slash.hide();
+    slash.onKeydown(e);
+  });
+  sendBtn.addEventListener("click", function () {
+    input.value = ""; autoGrow(); syncSend(); slash.hide(); input.focus();
+  });
+
+  /* ---------- Slash-command hint ---------- */
+  var COMMANDS = [
+    { name: "/model",  desc: "Switch the active model for this thread" },
+    { name: "/cwd",    desc: "Change the working directory sent with requests" },
+    { name: "/clear",  desc: "Clear the current conversation" },
+    { name: "/status", desc: "Show backend status, pid and protocol version" },
+    { name: "/install",desc: "Install or update chibi-bot via pipx" },
+    { name: "/help",   desc: "List all available commands" }
+  ];
+
+  var popup = document.getElementById("slashPopup");
+  var slash = {
+    hl: -1,
+    hide: function () { popup.classList.remove("open"); popup.innerHTML = ""; this.hl = -1; },
+    onInput: function () {
+      var v = input.value;
+      if (!v.startsWith("/")) { this.hide(); return; }
+      var q = v.slice(1).toLowerCase();
+      var matches = COMMANDS.filter(function (c) {
+        return c.name.slice(1).startsWith(q);
+      });
+      if (!matches.length) { this.hide(); return; }
+      this.render(matches);
+    },
+    render: function (matches) {
+      var self = this;
+      popup.innerHTML = "";
+      matches.forEach(function (c, i) {
+        var b = document.createElement("button");
+        b.className = "cmd" + (i === self.hl ? " hl" : "");
+        b.setAttribute("role", "option");
+        b.innerHTML = '<span class="name"></span><span class="desc"></span>';
+        b.querySelector(".name").textContent = c.name;
+        b.querySelector(".desc").textContent = c.desc;
+        b.addEventListener("mousedown", function (e) {
+          e.preventDefault();
+          input.value = c.name + " ";
+          input.focus();
+          autoGrow(); syncSend();
+          self.hide();
+        });
+        popup.appendChild(b);
+      });
+      popup.classList.add("open");
+    },
+    onKeydown: function (e) {
+      if (!popup.classList.contains("open")) return;
+      var items = popup.querySelectorAll(".cmd");
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        this.hl = e.key === "ArrowDown"
+          ? (this.hl + 1) % items.length
+          : (this.hl - 1 + items.length) % items.length;
+        items.forEach(function (el, i) { el.classList.toggle("hl", i === slash.hl); });
+      } else if (e.key === "Tab" && items.length) {
+        e.preventDefault();
+        var pick = items[Math.max(this.hl, 0)].querySelector(".name").textContent;
+        input.value = pick + " ";
+        input.focus();
+        this.hide();
+      }
+    }
+  };
+
+  /* ---------- Code copy buttons (mock) ---------- */
+  document.querySelectorAll(".code-copy").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var pre = btn.closest(".md, .bubble").querySelector("pre code");
+      var text = pre ? pre.textContent : "";
+      if (navigator.clipboard && text) {
+        navigator.clipboard.writeText(text).catch(function () {});
+      }
+      btn.textContent = "Copied";
+      setTimeout(function () { btn.textContent = "Copy"; }, 1200);
+    });
+  });
+
+  /* ---------- Theme quick switcher (persisted via theme.js) ---------- */
+  var THEME_LABELS = {
+    "claude":       "Claude",
+    "light":        "Light",
+    "tokyo-night":  "Tokyo Night",
+    "github-dark":  "GitHub Dark",
+    "dracula":      "Dracula",
+    "monokai":      "Monokai"
+  };
+  /* swatch preview colors per theme (bg + accent) for the popover chips */
+  var THEME_SWATCH = {
+    "claude":       ["#1b1917", "#d97757"],
+    "light":        ["#faf9f5", "#bd5d3a"],
+    "tokyo-night":  ["#1a1b26", "#7aa2f7"],
+    "github-dark":  ["#0d1117", "#58a6ff"],
+    "dracula":      ["#282a36", "#bd93f9"],
+    "monokai":      ["#272822", "#fd971f"]
+  };
+
+  var themePop = document.getElementById("themePop");
+
+  function renderThemePop() {
+    var current = window.chibiTheme.get();
+    themePop.innerHTML = "";
+    window.chibiTheme.THEMES.forEach(function (t) {
+      var b = document.createElement("button");
+      b.className = "theme-opt" + (t === current ? " active" : "");
+      b.setAttribute("role", "menuitemradio");
+      b.setAttribute("aria-checked", t === current ? "true" : "false");
+      var sw = document.createElement("span");
+      sw.className = "sw";
+      sw.style.background = THEME_SWATCH[t][0];
+      sw.style.setProperty("--sw-accent", THEME_SWATCH[t][1]);
+      var name = document.createElement("span");
+      name.textContent = THEME_LABELS[t];
+      var tick = document.createElement("span");
+      tick.className = "tick";
+      tick.textContent = "✓";
+      b.appendChild(sw); b.appendChild(name); b.appendChild(tick);
+      b.addEventListener("click", function () {
+        window.chibiTheme.apply(t);
+        renderThemePop();
+      });
+      themePop.appendChild(b);
+    });
+  }
+
+  document.getElementById("themeBtn").addEventListener("click", function (e) {
+    e.stopPropagation();
+    renderThemePop();
+    themePop.classList.toggle("open");
+  });
+  document.addEventListener("click", function (e) {
+    if (themePop.classList.contains("open") && !themePop.contains(e.target)) {
+      themePop.classList.remove("open");
+    }
+  });
+
+  /* ---------- Subagent status panel (mock data) ---------- */
+  var subPanel = document.getElementById("subagentsPanel");
+  var subToggle = document.getElementById("subagentsToggle");
+  var subSummary = document.getElementById("subSummary");
+
+  function renderSubSummary() {
+    var counts = { running: 0, queued: 0, done: 0, error: 0 };
+    subPanel.querySelectorAll(".sub-row").forEach(function (r) {
+      counts[r.dataset.state]++;
+    });
+    subSummary.innerHTML =
+      "<b>" + counts.running + " running</b> · " +
+      counts.queued + " queued · " +
+      counts.done + " done · " +
+      counts.error + " error";
+  }
+  renderSubSummary();
+
+  subToggle.addEventListener("click", function () {
+    var collapsed = subPanel.classList.toggle("collapsed");
+    subToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  });
+
+  /* mock retry: flips the error row back to running */
+  document.getElementById("subRetryBtn").addEventListener("click", function () {
+    var row = this.closest(".sub-row");
+    row.dataset.state = "running";
+    row.classList.remove("is-error");
+    row.classList.add("is-running");
+    var state = row.querySelector(".sub-state");
+    state.className = "sub-state running";
+    state.innerHTML = '<span class="dot" style="background:var(--accent);width:6px;height:6px"></span>running';
+    var spinner = document.createElement("span");
+    spinner.className = "spinner";
+    row.replaceChild(spinner, row.querySelector(".dot"));
+    renderSubSummary();
+  });
+})();
+</script>
+</body>
+</html>
