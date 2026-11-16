@@ -1,5 +1,12 @@
-html,
-body {
-  margin: 0;
-  padding: 0;
+/* App-specific tweaks on top of the lifted mockup styles (styles.css + themes.css). */
+
+#app {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+/* Custom font-size knob the settings store applies (§6.1). */
+html {
+  font-size: var(--chibi-font-size, var(--fs-md));
 }

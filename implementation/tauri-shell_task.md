@@ -1,7 +1,7 @@
 # Task: Tauri Shell (Task 4)
 
 ## Status
-IN_PROGRESS
+COMPLETED
 
 ## Description
 Implement the Tauri shell (`src-tauri`) over the extracted `chibi-client` crate: the full v1 command surface, the event bridge, the thread persistence store, and backend lifecycle (spawn/shutdown/reconnect). This is the bridge layer of design-doc.md §3; the frontend (task 5+) consumes ONLY Tauri events — it never touches processes directly.
