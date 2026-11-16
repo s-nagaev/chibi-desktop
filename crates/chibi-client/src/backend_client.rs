@@ -103,6 +103,16 @@ pub enum BackendError {
         code: ErrorCode,
         message: String,
     },
+
+    /// The opt-in per-request hard deadline (design-doc section 9.1) expired
+    /// before the request's terminal frame arrived. Only ever produced by
+    /// [`crate::request_pipeline::await_terminal_with_deadline`]; with the
+    /// default (no deadline) it cannot occur.
+    #[error("request `{request_id}` exceeded its hard deadline of {timeout:?}")]
+    DeadlineExceeded {
+        request_id: String,
+        timeout: Duration,
+    },
 }
 
 /// `std::process::ExitStatus` has no stable `Display` across platforms, so we

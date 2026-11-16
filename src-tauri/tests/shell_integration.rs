@@ -68,14 +68,50 @@ struct Live {
 }
 
 impl Live {
-    /// Launch a live bridge with extra fake-backend flags and a stall threshold.
+    /// Launch a live bridge with extra fake-backend flags and a stall
+    /// threshold, at the production auto-retry defaults (section 9.3).
     async fn launch(tag: &str, extra_args: &[&str], stall: Duration) -> Self {
-        fake_backend_env();
+        Self::launch_with_retry(
+            tag,
+            extra_args,
+            stall,
+            BridgeConfig::DEFAULT_MAX_AUTO_RETRIES,
+            BridgeConfig::DEFAULT_RETRY_BACKOFF,
+        )
+        .await
+    }
+
+    /// [`Live::launch`] with an explicit auto-retry budget and backoff base
+    /// (section 9.3). `0` attempts disables auto-retry, which is what a test
+    /// about the link-loss surface itself wants; small budgets and delays keep
+    /// the retry tests fast.
+    async fn launch_with_retry(
+        tag: &str,
+        extra_args: &[&str],
+        stall: Duration,
+        max_auto_retries: u32,
+        retry_backoff: Duration,
+    ) -> Self {
         let root = temp_dir(tag);
+        let extra_args: Vec<String> = extra_args.iter().map(|a| (*a).to_owned()).collect();
+        Self::launch_in(root, &extra_args, stall, max_auto_retries, retry_backoff)
+    }
+
+    /// [`Live::launch_with_retry`] inside an existing root: a test that has to
+    /// name files in the root (a fake-backend marker path) creates it first.
+    fn launch_in(
+        root: PathBuf,
+        extra_args: &[String],
+        stall: Duration,
+        max_auto_retries: u32,
+        retry_backoff: Duration,
+    ) -> Self {
+        fake_backend_env();
         let sink = RecordingSink::new();
         let config = BridgeConfig::new(BridgeMode::Live, root.clone())
             .with_stall_timeout(stall)
-            .with_extra_args(extra_args.iter().map(|a| (*a).to_owned()).collect());
+            .with_extra_args(extra_args.to_vec())
+            .with_auto_retry(max_auto_retries, retry_backoff);
         let bridge = Bridge::launch(config, Arc::new(sink.clone()));
         Self { bridge, sink, root }
     }
@@ -107,12 +143,39 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// Poll the recording sink until an event with `name` shows up, and return its
+/// Poll the recording sink until the FIRST event named `name` (or, when a
+/// predicate is given, the first one it accepts) shows up, and return its
 /// payload. Panics with the recorded event names on timeout.
 async fn wait_for(sink: &RecordingSink, name: &str, timeout: Duration) -> (String, Value) {
+    let (event, payload) = wait_for_optional(sink, name, |_| true, timeout).await;
+    (event, payload)
+}
+
+async fn wait_for_matching(
+    sink: &RecordingSink,
+    name: &str,
+    predicate: impl Fn(&Value) -> bool,
+    timeout: Duration,
+) -> Value {
+    wait_for_optional(sink, name, predicate, timeout).await.1
+}
+
+/// [`wait_for`] with a payload filter: tests that issue more than one request
+/// must select the event of the request they are waiting for, never the first
+/// one that happens to be recorded.
+async fn wait_for_optional(
+    sink: &RecordingSink,
+    name: &str,
+    predicate: impl Fn(&Value) -> bool,
+    timeout: Duration,
+) -> (String, Value) {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if let Some(hit) = sink.events().into_iter().find(|(event, _)| event == name) {
+        if let Some(hit) = sink
+            .events()
+            .into_iter()
+            .find(|(event, payload)| event == name && predicate(payload))
+        {
             return hit;
         }
         if std::time::Instant::now() >= deadline {
@@ -121,6 +184,12 @@ async fn wait_for(sink: &RecordingSink, name: &str, timeout: Duration) -> (Strin
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Poll until a `backend://error` with the given `code` shows up (a test with
+/// several requests cannot use the first-error-wins helper).
+async fn wait_for_error_code(sink: &RecordingSink, code: &str, timeout: Duration) -> Value {
+    wait_for_matching(sink, EVENT_ERROR, |p| p["code"] == json!(code), timeout).await
 }
 
 /// Poll until a `backend://connection` event with the given state shows up.
@@ -358,11 +427,15 @@ async fn live_shutdown_disconnects_and_reconnect_restores_the_session() {
 #[tokio::test]
 async fn live_backend_death_emits_disconnected_and_fails_the_in_flight_request() {
     let _serial = SERIAL.lock().await;
-    // The child hard-exits right after `status running` (exit 69).
-    let live = Live::launch(
+    // The child hard-exits right after `status running` (exit 69). Auto-retry
+    // is disabled here on purpose: this test pins the link-loss surface itself
+    // (section 9.4), not the retry behaviour that follows it.
+    let live = Live::launch_with_retry(
         "link-lost",
         &["--crash-after-running"],
         BridgeConfig::DEFAULT_STALL_TIMEOUT,
+        0,
+        Duration::from_millis(50),
     )
     .await;
     live.ready().await;
@@ -388,6 +461,291 @@ async fn live_backend_death_emits_disconnected_and_fails_the_in_flight_request()
         connection::DISCONNECTED
     );
     let _ = std::fs::remove_dir_all(&live.root);
+}
+
+#[tokio::test]
+async fn live_auto_retry_recovers_the_session_after_an_unexpected_death() {
+    let _serial = SERIAL.lock().await;
+    // The child dies only for a prompt containing DIE, so the retried child is
+    // healthy: the retry must therefore end in a usable session, not just in a
+    // new process.
+    let live = Live::launch_with_retry(
+        "auto-retry",
+        &[
+            "--crash-on-prompt",
+            "DIE",
+            "--with-deltas",
+            "--with-global-error",
+        ],
+        BridgeConfig::DEFAULT_STALL_TIMEOUT,
+        2,
+        Duration::from_millis(50),
+    )
+    .await;
+    live.ready().await;
+
+    let dying_thread = "11111111-1111-4222-8333-444444444444";
+    live.bridge
+        .send_request(spec(dying_thread, "DIE now"))
+        .await
+        .expect("request accepted");
+    let lost = wait_for_error_code(&live.sink, "connection_lost", TIMEOUT).await;
+    assert_eq!(lost["threadId"], json!(dying_thread));
+
+    // Retry progress is a connection event whose string detail names the
+    // attempt and the delay, and the budget bounds it at 2.
+    wait_for_connection_state(&live.sink, connection::RECONNECTING, TIMEOUT).await;
+    let progress = live
+        .sink
+        .payloads(EVENT_CONNECTION)
+        .into_iter()
+        .find(|p| p["state"] == json!(connection::RECONNECTING) && p["detail"].is_string())
+        .expect("reconnecting payload with a detail");
+    let detail = progress["detail"].as_str().expect("detail is a string");
+    assert!(detail.contains("auto-retry 1/2"), "got {detail}");
+    assert!(
+        detail.contains("50 ms"),
+        "the delay is reported too: {detail}"
+    );
+
+    // The retry lands on a FULL session: connected again, a fresh handshake
+    // (new ready event, commands re-advertised), handshake info available.
+    let ready_before = live.sink.payloads(EVENT_READY).len();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let connected = live.bridge.connection_state().state == connection::CONNECTED;
+        let re_announced = live.sink.payloads(EVENT_READY).len() > ready_before;
+        if connected && re_announced {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the auto-retry never restored the session; connection={:?} events={:?}",
+            live.bridge.connection_state(),
+            live.sink.payloads(EVENT_CONNECTION)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ready = live
+        .bridge
+        .ready_info()
+        .expect("handshake info after the auto-retry");
+    assert!(
+        ready.commands.iter().any(|c| c == "/help"),
+        "the fresh handshake re-announced the commands, got {:?}",
+        ready.commands
+    );
+
+    // Session pumps of the NEW connection must be subscribed: the session's
+    // global error broadcast fired for request 1 (it dies before that frame)
+    // and must fire again for request 2 on the fresh pipeline.
+    assert!(
+        live.sink.payloads(EVENT_BACKEND_ERROR).is_empty(),
+        "the dying session never got as far as its global error frame"
+    );
+
+    let healthy_thread = "22222222-1111-4222-8333-444444444444";
+    let request_id = live
+        .bridge
+        .send_request(spec(healthy_thread, "healthy prompt"))
+        .await
+        .expect("request accepted on the retried session");
+    let running = wait_for_matching(
+        &live.sink,
+        EVENT_STATUS,
+        |p| p["requestId"] == json!(request_id) && p["state"] == json!("running"),
+        TIMEOUT,
+    )
+    .await;
+    assert_eq!(running["threadId"], json!(healthy_thread));
+    let delta = wait_for_matching(
+        &live.sink,
+        EVENT_DELTA,
+        |p| p["requestId"] == json!(request_id),
+        TIMEOUT,
+    )
+    .await;
+    assert_eq!(delta["threadId"], json!(healthy_thread));
+    let result = wait_for_matching(
+        &live.sink,
+        EVENT_RESULT,
+        |p| p["requestId"] == json!(request_id),
+        TIMEOUT,
+    )
+    .await;
+    assert!(
+        result["content"].as_str().is_some_and(|c| !c.is_empty()),
+        "the retried session answered with content"
+    );
+    let backend_error = wait_for_matching(&live.sink, EVENT_BACKEND_ERROR, |_| true, TIMEOUT).await;
+    assert!(
+        backend_error.get("requestId").is_none(),
+        "the global error stays request-less: {backend_error}"
+    );
+
+    live.teardown().await;
+}
+
+#[tokio::test]
+async fn live_auto_retry_budget_is_bounded_and_exhaustion_is_reported() {
+    let _serial = SERIAL.lock().await;
+    // First start runs (and dies on its first request); every later start
+    // exits before the handshake, so both attempts of the budget fail.
+    let root = temp_dir("retry-exhaustion");
+    let marker = root.join("start-marker");
+    let live = Live::launch_in(
+        root,
+        &[
+            "--crash-after-running".to_owned(),
+            "--fail-start-once-marker".to_owned(),
+            marker.display().to_string(),
+        ],
+        BridgeConfig::DEFAULT_STALL_TIMEOUT,
+        2,
+        Duration::from_millis(50),
+    );
+    live.ready().await;
+
+    let thread_id = "33333333-1111-4222-8333-444444444444";
+    live.bridge
+        .send_request(spec(thread_id, "kill the child"))
+        .await
+        .expect("request accepted");
+    let lost = wait_for_error_code(&live.sink, "connection_lost", TIMEOUT).await;
+    assert_eq!(lost["threadId"], json!(thread_id));
+
+    // Bounded: exactly the budget is spent, then the bridge settles on the
+    // terminal `disconnected` naming the exhaustion.
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let exhausted = live.sink.payloads(EVENT_CONNECTION).iter().any(|p| {
+            p["state"] == json!(connection::DISCONNECTED)
+                && p["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("auto-retry exhausted after 2"))
+        });
+        if exhausted {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no exhaustion report; connection events: {:?}",
+            live.sink.payloads(EVENT_CONNECTION)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let attempts: Vec<String> = live
+        .sink
+        .payloads(EVENT_CONNECTION)
+        .into_iter()
+        .filter(|p| p["state"] == json!(connection::RECONNECTING))
+        .filter_map(|p| p["detail"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        attempts.len(),
+        2,
+        "exactly the budget is spent: {attempts:?}"
+    );
+    assert!(
+        attempts[0].contains("auto-retry 1/2"),
+        "got {}",
+        attempts[0]
+    );
+    assert!(
+        attempts[1].contains("auto-retry 2/2"),
+        "got {}",
+        attempts[1]
+    );
+    assert_eq!(
+        live.bridge.connection_state().state,
+        connection::DISCONNECTED
+    );
+    assert!(
+        live.bridge.ready_info().is_none(),
+        "an exhausted bridge has no live handshake"
+    );
+    let refused = live
+        .bridge
+        .send_request(spec(thread_id, "too late"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("backend not connected"), "got {refused}");
+    let _ = std::fs::remove_dir_all(&live.root);
+}
+
+#[tokio::test]
+async fn live_opt_in_deadline_errors_only_that_request_and_keeps_the_connection() {
+    let _serial = SERIAL.lock().await;
+    let live = Live::launch(
+        "deadline",
+        &["--result-delay", "1"],
+        BridgeConfig::DEFAULT_STALL_TIMEOUT,
+    )
+    .await;
+    live.ready().await;
+
+    let thread_id = "44444444-1111-4222-8333-444444444444";
+    let started = std::time::Instant::now();
+    let request_id = live
+        .bridge
+        .send_request_with_deadline(
+            spec(thread_id, "slow one"),
+            Some(Duration::from_millis(100)),
+        )
+        .await
+        .expect("request accepted");
+    let (_, error) = wait_for(&live.sink, EVENT_ERROR, TIMEOUT).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "the 100 ms deadline must fire before the 1 s answer, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(error["requestId"], json!(request_id));
+    assert_eq!(error["code"], json!("deadline_exceeded"));
+    assert_eq!(error["threadId"], json!(thread_id));
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("100 ms")),
+        "the message names the deadline: {error}"
+    );
+    assert_eq!(
+        live.bridge.connection_state().state,
+        connection::CONNECTED,
+        "an expired deadline is not a transport failure"
+    );
+
+    // No deadline on the next request: the same slow backend keeps its full
+    // second, so the deadline is per request and strictly opt-in.
+    let started = std::time::Instant::now();
+    let patient = live
+        .bridge
+        .send_request(spec(thread_id, "patient one"))
+        .await
+        .expect("request accepted");
+    let result = wait_for_matching(
+        &live.sink,
+        EVENT_RESULT,
+        |p| p["requestId"] == json!(patient),
+        TIMEOUT,
+    )
+    .await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "no deadline must wait for the real answer, returned after {:?}",
+        started.elapsed()
+    );
+    assert!(result["content"].as_str().is_some_and(|c| !c.is_empty()));
+
+    // A zero deadline is a caller bug, refused before anything is sent.
+    let refused = live
+        .bridge
+        .send_request_with_deadline(spec(thread_id, "now"), Some(Duration::ZERO))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("deadline"), "got {refused}");
+    live.teardown().await;
 }
 
 #[tokio::test]

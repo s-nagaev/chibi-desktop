@@ -24,12 +24,20 @@
 //! * the link-lost signal (section 9.4): the pipeline's death broadcast
 //!   flips the connection state machine to `disconnected` and clears the
 //!   session (in-flight requests resolve as lost through the same
-//!   broken-pipe path that fails their oneshots).
+//!   broken-pipe path that fails their oneshots), then a bounded auto-retry
+//!   (section 9.3) reconnects with exponential backoff, reporting every
+//!   attempt as a `backend://connection` event whose string `detail` carries
+//!   the attempt number and the delay;
+//! * the per-request deadline (section 9.1) stays opt-in per request
+//!   ([`Bridge::send_request_with_deadline`]): with no deadline a slow
+//!   request is never cut off.
 //!
 //! Reconnects always go through a fresh `RequestPipeline::connect_with_bin_dir`
 //! (section 9.3: app-level fresh connect, not the pipeline-level actor
-//! respawn), which preserves the §5.2 PATH prepend on every connect — the
-//! fix over the TUI's reconnect path.
+//! respawn), which preserves the §5.2 PATH prepend and re-establishes the
+//! whole session — re-handshake, refreshed advertised commands, fresh pumps
+//! subscribed to the new pipeline's broadcasts — on every connect, the fix
+//! over the TUI's reconnect path.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -282,11 +290,24 @@ pub struct BridgeConfig {
     /// integration tests drive the vendored `fake_backend.py`'s behavior flags
     /// (`--with-deltas`, `--result-delay`, …) through the real bridge.
     pub extra_args: Vec<String>,
+    /// Bounded auto-retry budget on unexpected backend death (section 9.3):
+    /// how many reconnect attempts the bridge makes before it settles on
+    /// `disconnected`. `0` disables auto-retry (manual reconnect only).
+    pub max_auto_retries: u32,
+    /// Exponential-backoff base of the auto-retry: attempt N waits
+    /// `retry_backoff * 2^(N-1)`.
+    pub retry_backoff: Duration,
 }
 
 impl BridgeConfig {
     /// Section 9.1 default: 30 s of silence before the stalled advisory.
     pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Section 9.3 default: a few attempts, then settle on `disconnected`.
+    pub const DEFAULT_MAX_AUTO_RETRIES: u32 = 3;
+    /// Section 9.3 default backoff base: 0.5 s, 1 s, 2 s for the three
+    /// default attempts. Long enough not to hammer a crashing child, short
+    /// enough that an adapter restart heals within a couple of seconds.
+    pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
     pub fn new(mode: BridgeMode, workspace_root: impl Into<PathBuf>) -> Self {
         Self {
@@ -294,12 +315,22 @@ impl BridgeConfig {
             workspace_root: workspace_root.into(),
             stall_timeout: Self::DEFAULT_STALL_TIMEOUT,
             extra_args: Vec::new(),
+            max_auto_retries: Self::DEFAULT_MAX_AUTO_RETRIES,
+            retry_backoff: Self::DEFAULT_RETRY_BACKOFF,
         }
     }
 
     /// [`BridgeConfig::new`] with a stall threshold (section 9.1: configurable).
     pub fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
         self.stall_timeout = stall_timeout;
+        self
+    }
+
+    /// [`BridgeConfig::new`] with an auto-retry budget and backoff base
+    /// (section 9.3: bounded, and small values keep the tests fast).
+    pub fn with_auto_retry(mut self, max_auto_retries: u32, retry_backoff: Duration) -> Self {
+        self.max_auto_retries = max_auto_retries;
+        self.retry_backoff = retry_backoff;
         self
     }
 
@@ -404,6 +435,8 @@ pub struct Bridge {
 enum BridgeCommand {
     Send {
         spec: SendRequestSpec,
+        /// Opt-in per-request hard deadline (section 9.1); `None` = no deadline.
+        deadline: Option<Duration>,
         reply: oneshot::Sender<Result<String, String>>,
     },
     Cancel {
@@ -420,8 +453,16 @@ enum BridgeCommand {
     Reconnect {
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// Internal: the live reader died (sent by the disconnect pump).
-    LinkLost { reason: String },
+    /// Internal: the live reader died (sent by the disconnect pump). `session`
+    /// names the session whose pump saw the death, so a notice that was
+    /// already in flight while the bridge re-established a newer session
+    /// cannot tear that newer session down.
+    LinkLost { reason: String, session: u64 },
+    /// Internal: one scheduled auto-retry tick (section 9.3). `generation`
+    /// makes a stale timer harmless: teardown and manual actions bump the
+    /// actor's generation, so a tick from a connection that is already gone
+    /// is ignored instead of resurrecting a backend behind the user's back.
+    AutoRetry { attempt: u32, generation: u64 },
 }
 
 impl Bridge {
@@ -445,6 +486,12 @@ impl Bridge {
             stall_timeout: config.stall_timeout,
             workspace_root: config.workspace_root,
             extra_args: config.extra_args,
+            max_auto_retries: config.max_auto_retries,
+            retry_backoff: config.retry_backoff,
+            auto_retry_attempt: 0,
+            generation: 0,
+            session_seq: 0,
+            retry_timer: None,
             sink,
             public: Arc::clone(&state),
             tables,
@@ -458,9 +505,29 @@ impl Bridge {
 
     /// Submit a prompt; returns the minted request UUID immediately. The
     /// outcome arrives as `backend://result` / `backend://error` events.
+    /// No deadline (section 9.1 default): a slow request is never cut off.
     pub async fn send_request(&self, spec: SendRequestSpec) -> Result<String, String> {
-        self.roundtrip(|reply| BridgeCommand::Send { spec, reply })
-            .await
+        self.send_request_with_deadline(spec, None).await
+    }
+
+    /// [`Bridge::send_request`] with an opt-in per-request hard deadline
+    /// (section 9.1). `None` is the default and identical to
+    /// [`Bridge::send_request`]; `Some(limit)` bounds the wait for the
+    /// terminal frame, and an expired deadline arrives as a
+    /// `backend://error` with code `deadline_exceeded` while the request is
+    /// best-effort cancelled. The connection itself stays up: a deadline is
+    /// not a transport failure.
+    pub async fn send_request_with_deadline(
+        &self,
+        spec: SendRequestSpec,
+        deadline: Option<Duration>,
+    ) -> Result<String, String> {
+        self.roundtrip(|reply| BridgeCommand::Send {
+            spec,
+            deadline,
+            reply,
+        })
+        .await
     }
 
     /// Cancel one in-flight request by id (unknown ids fail fast).
@@ -550,6 +617,22 @@ struct Actor {
     workspace_root: PathBuf,
     /// Extra backend argv (test seam, see [`BridgeConfig::extra_args`]).
     extra_args: Vec<String>,
+    /// Auto-retry budget and backoff base (section 9.3).
+    max_auto_retries: u32,
+    retry_backoff: Duration,
+    /// Auto-retry attempts already spent since the current session was
+    /// established; reset by every successful connect.
+    auto_retry_attempt: u32,
+    /// Session generation, bumped whenever the session is torn down or a
+    /// retry armed, so a stale retry timer can never touch a newer session.
+    generation: u64,
+    /// Identity of the CURRENT live session (bumped by every successful
+    /// connect), carried by its pumps so a death notice can be attributed to
+    /// the session it came from.
+    session_seq: u64,
+    /// Pending auto-retry timer; aborted on shutdown and on a manual
+    /// reconnect so neither leaves a resurrection scheduled behind it.
+    retry_timer: Option<JoinHandle<()>>,
     sink: Arc<dyn EventSink>,
     public: Arc<RwLock<PublicState>>,
     tables: Arc<Tables>,
@@ -615,7 +698,11 @@ impl Actor {
     /// Fresh live connect (used by launch and by every reconnect, section
     /// 9.3). The resolved backend binary's parent directory is prepended
     /// to the child's PATH (§5.2) — also on reconnect, the fix the TUI's
-    /// reconnect path lacked.
+    /// reconnect path lacked. Re-establishing the session is the whole point
+    /// of this path: a fresh handshake, the freshly advertised command set
+    /// (`publish_ready`) and a complete set of pumps subscribed to the NEW
+    /// pipeline's broadcasts — including the global-error and disconnect
+    /// broadcasts, whose subscriptions die with the old session.
     async fn connect_live(&mut self, connecting_state: &str) -> Result<ReadyInfo, String> {
         self.set_connection(connecting_state, None);
         let bin_dir = resolved_backend_bin().and_then(|p| p.parent().map(Path::to_path_buf));
@@ -634,13 +721,18 @@ impl Actor {
                     commands: pipeline.commands().to_vec(),
                 };
                 let cmd_tx = self.self_tx.clone();
+                self.session_seq += 1;
                 let pumps = spawn_live_pumps(
                     &pipeline,
                     Arc::clone(&self.sink),
                     Arc::clone(&self.tables),
                     cmd_tx,
+                    self.session_seq,
                 );
                 self.live = Some(LiveSession { pipeline, pumps });
+                // A live session clears the retry budget (section 9.3): the
+                // next unexpected death starts counting from attempt 1 again.
+                self.auto_retry_attempt = 0;
                 self.publish_ready(Some(ready.clone()));
                 self.set_connection(connection::CONNECTED, None);
                 Ok(ready)
@@ -650,6 +742,80 @@ impl Actor {
                 self.set_connection(connection::DISCONNECTED, Some(message.clone()));
                 Err(message)
             }
+        }
+    }
+
+    /// Drop any armed auto-retry: a shutdown or a manual reconnect must not
+    /// leave a resurrection scheduled behind it. Bumping the generation makes
+    /// a tick that is already queued in the command channel a no-op.
+    fn cancel_auto_retry(&mut self) {
+        self.generation += 1;
+        self.auto_retry_attempt = 0;
+        if let Some(timer) = self.retry_timer.take() {
+            timer.abort();
+        }
+    }
+
+    /// Bounded auto-retry after an unexpected death (section 9.3): arm the
+    /// next attempt with exponential backoff and report it as a
+    /// `backend://connection` event in state `reconnecting`, whose string
+    /// `detail` carries the attempt number and the delay; once the budget is
+    /// spent, settle on the terminal `disconnected` naming the last failure.
+    /// `reason` is the latest failure (link loss or a failed attempt), so the
+    /// event stream always explains why the bridge is trying again.
+    fn auto_retry_or_exhaust(&mut self, reason: &str) {
+        if self.mode != BridgeMode::Live || self.max_auto_retries == 0 {
+            return;
+        }
+        let attempt = self.auto_retry_attempt + 1;
+        if attempt > self.max_auto_retries {
+            self.auto_retry_attempt = 0;
+            self.set_connection(
+                connection::DISCONNECTED,
+                Some(format!(
+                    "auto-retry exhausted after {} attempt(s): {reason}",
+                    self.max_auto_retries
+                )),
+            );
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let delay = auto_retry_delay(attempt, self.retry_backoff);
+        self.set_connection(
+            connection::RECONNECTING,
+            Some(format!(
+                "auto-retry {attempt}/{} in {} ms: {reason}",
+                self.max_auto_retries,
+                delay.as_millis()
+            )),
+        );
+        let tx = self.self_tx.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx
+                .send(BridgeCommand::AutoRetry {
+                    attempt,
+                    generation,
+                })
+                .await;
+        });
+        if let Some(previous) = self.retry_timer.replace(timer) {
+            previous.abort();
+        }
+    }
+
+    /// One scheduled auto-retry tick (section 9.3): a fresh connect; on
+    /// failure either arm the next attempt or report exhaustion. A stale tick
+    /// (the generation moved on, the mode changed, or a session is already
+    /// up) is ignored.
+    async fn handle_auto_retry(&mut self, attempt: u32, generation: u64) {
+        if self.mode != BridgeMode::Live || generation != self.generation || self.live.is_some() {
+            return;
+        }
+        self.auto_retry_attempt = attempt;
+        if let Err(e) = self.connect_live(connection::RECONNECTING).await {
+            self.auto_retry_or_exhaust(&e);
         }
     }
 
@@ -691,6 +857,7 @@ impl Actor {
     async fn handle_send(
         &mut self,
         spec: SendRequestSpec,
+        deadline: Option<Duration>,
         reply: oneshot::Sender<Result<String, String>>,
     ) {
         let SendRequestSpec {
@@ -705,6 +872,12 @@ impl Actor {
         }
         if thread_id.trim().is_empty() {
             let _ = reply.send(Err("threadId must not be empty".to_owned()));
+            return;
+        }
+        if let Some(limit) = deadline
+            && limit.is_zero()
+        {
+            let _ = reply.send(Err("deadline must be greater than zero".to_owned()));
             return;
         }
         // Per-request workspace root (section 3.3): a changed root needs a
@@ -762,13 +935,17 @@ impl Actor {
                     self.tables.register(&request_id, &thread_id);
                     match session.pipeline.send_request(args).await {
                         Ok(result_rx) => {
-                            tokio::spawn(forward_terminal(
-                                request_id.clone(),
+                            tokio::spawn(forward_terminal(TerminalGlue {
+                                request_id: request_id.clone(),
                                 thread_id,
                                 result_rx,
-                                Arc::clone(&self.sink),
-                                Arc::clone(&self.tables),
-                            ));
+                                deadline,
+                                // Only an armed deadline ever cancels, so the
+                                // clone is only kept when one is requested.
+                                pipeline: deadline.map(|_| session.pipeline.clone()),
+                                sink: Arc::clone(&self.sink),
+                                tables: Arc::clone(&self.tables),
+                            }));
                             true
                         }
                         Err(e) => {
@@ -859,6 +1036,8 @@ impl Actor {
     }
 
     async fn handle_shutdown(&mut self, reply: oneshot::Sender<Result<(), String>>) {
+        // A deliberate shutdown ends the story: no auto-retry may follow.
+        self.cancel_auto_retry();
         let result = match self.mode {
             BridgeMode::Mock => {
                 self.drop_mock("shutdown");
@@ -879,6 +1058,10 @@ impl Actor {
     }
 
     async fn handle_reconnect(&mut self, reply: oneshot::Sender<Result<(), String>>) {
+        // A manual reconnect supersedes any scheduled auto-retry: the user's
+        // intent replaces the automatic one, and a stale timer must not open a
+        // second backend behind this fresh session.
+        self.cancel_auto_retry();
         let result = match self.mode {
             BridgeMode::Mock => {
                 self.drop_mock("reconnect");
@@ -905,15 +1088,26 @@ impl Actor {
 
     /// Link-lost (section 9.4): the live reader died. Pending requests were
     /// already resolved as lost by the pipeline's broken-pipe path (their
-    /// glue tasks emit `backend://error`); the bridge drops the dead session
-    /// and flips the connection state machine to `disconnected`.
-    async fn handle_link_lost(&mut self, reason: String) {
-        if self.live.is_some() {
-            // The child is already dead: no graceful reap, just teardown.
-            let _ = self.drop_live(false).await;
-            self.publish_ready(None);
-            self.set_connection(connection::DISCONNECTED, Some(reason));
+    /// glue tasks emit `backend://error`); the bridge drops the dead session,
+    /// flips the connection state machine to `disconnected`, and then tries a
+    /// bounded auto-retry (section 9.3: a few attempts with exponential
+    /// backoff, each one reported as a `reconnecting` connection event).
+    ///
+    /// The notice is only honored for the session it came from: a pump of a
+    /// connection the bridge has already replaced must not tear down its
+    /// successor.
+    async fn handle_link_lost(&mut self, reason: String, session: u64) {
+        if !link_lost_applies(session, self.session_seq, self.live.is_some()) {
+            chibi_client::diag::append_client_event(format!(
+                "bridge: ignoring link-lost notice from session {session}: {reason}"
+            ));
+            return;
         }
+        // The child is already dead: no graceful reap, just teardown.
+        let _ = self.drop_live(false).await;
+        self.publish_ready(None);
+        self.set_connection(connection::DISCONNECTED, Some(reason.clone()));
+        self.auto_retry_or_exhaust(&reason);
     }
 }
 
@@ -938,8 +1132,12 @@ async fn run_actor(mut actor: Actor) {
 
     while let Some(cmd) = actor.cmd_rx.recv().await {
         match cmd {
-            BridgeCommand::Send { spec, reply } => {
-                actor.handle_send(spec, reply).await;
+            BridgeCommand::Send {
+                spec,
+                deadline,
+                reply,
+            } => {
+                actor.handle_send(spec, deadline, reply).await;
             }
             BridgeCommand::Cancel { request_id, reply } => {
                 actor.handle_cancel(request_id, reply).await;
@@ -953,11 +1151,18 @@ async fn run_actor(mut actor: Actor) {
             BridgeCommand::Reconnect { reply } => {
                 actor.handle_reconnect(reply).await;
             }
-            BridgeCommand::LinkLost { reason } => {
-                actor.handle_link_lost(reason).await;
+            BridgeCommand::LinkLost { reason, session } => {
+                actor.handle_link_lost(reason, session).await;
+            }
+            BridgeCommand::AutoRetry {
+                attempt,
+                generation,
+            } => {
+                actor.handle_auto_retry(attempt, generation).await;
             }
         }
     }
+    actor.cancel_auto_retry();
     ticker.abort();
 }
 
@@ -975,6 +1180,7 @@ fn spawn_live_pumps(
     sink: Arc<dyn EventSink>,
     tables: Arc<Tables>,
     cmd_tx: mpsc::Sender<BridgeCommand>,
+    session: u64,
 ) -> Vec<JoinHandle<()>> {
     vec![
         status_pump(pipeline.subscribe_status(), sink.clone(), tables.clone()),
@@ -995,7 +1201,7 @@ fn spawn_live_pumps(
             tables.clone(),
         ),
         global_error_pump(pipeline.subscribe_global_errors(), sink),
-        disconnect_pump(pipeline.subscribe_disconnects(), cmd_tx),
+        disconnect_pump(pipeline.subscribe_disconnects(), cmd_tx, session),
     ]
 }
 
@@ -1195,41 +1401,74 @@ fn global_error_pump(
 
 /// Link-lost watcher (section 9.4): forwards the pipeline's death signal
 /// into the bridge actor, which flips the connection state machine to
-/// `disconnected` (the state chibi-tui defined but never emitted).
+/// `disconnected` (the state chibi-tui defined but never emitted). The
+/// session identity travels with it, so the actor can tell a death notice
+/// apart from one that a torn-down connection left in flight.
 fn disconnect_pump(
     mut rx: broadcast::Receiver<String>,
     cmd_tx: mpsc::Sender<BridgeCommand>,
+    session: u64,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok(reason) = rx.recv().await {
-            let _ = cmd_tx.send(BridgeCommand::LinkLost { reason }).await;
+            let _ = cmd_tx
+                .send(BridgeCommand::LinkLost { reason, session })
+                .await;
         }
     })
+}
+
+/// Whether a link-lost notice must be acted on: only for the session it came
+/// from, and only while that session is the one the bridge holds. A pump of a
+/// connection that a fresh connect (manual or auto-retry) already replaced is
+/// stale by construction and must not tear its successor down.
+fn link_lost_applies(notice_session: u64, current_session: u64, has_live_session: bool) -> bool {
+    has_live_session && notice_session == current_session
 }
 
 // ---------------------------------------------------------------------------
 // Per-request terminal glue
 // ---------------------------------------------------------------------------
 
-/// Await one request's final outcome and forward EXACTLY one terminal
-/// event (`backend://result` or `backend://error`), then retire. Broken
-/// transports resolve here as lost requests (section 9.2: the notice is
-/// explicit, re-submit stays a user action).
-async fn forward_terminal(
+/// Everything one terminal-glue task needs: the request's final-outcome
+/// receiver, its opt-in deadline (section 9.1) and the correlation state used
+/// to annotate the single terminal event it emits.
+struct TerminalGlue {
     request_id: String,
     thread_id: String,
     result_rx: oneshot::Receiver<Result<ServerMessage, BackendError>>,
+    /// Per-request hard deadline; `None` (the default) waits indefinitely.
+    deadline: Option<Duration>,
+    /// The pipeline handle used to best-effort cancel a request whose deadline
+    /// expired. Present only when a deadline is armed; dropped with this task.
+    pipeline: Option<RequestPipeline>,
     sink: Arc<dyn EventSink>,
     tables: Arc<Tables>,
-) {
-    let outcome = match result_rx.await {
-        Ok(outcome) => outcome,
-        // The actor dropped the sender without resolving: treat it exactly like
-        // a broken transport, never like a silent success.
-        Err(_) => Err(BackendError::Broken(
-            "pipeline actor stopped before answering".to_owned(),
-        )),
-    };
+}
+
+/// Await one request's final outcome and forward EXACTLY one terminal
+/// event (`backend://result` or `backend://error`), then retire. Broken
+/// transports resolve here as lost requests (section 9.2: the notice is
+/// explicit, re-submit stays a user action). With an armed deadline
+/// (section 9.1) the await is bounded: expiry becomes a
+/// `deadline_exceeded` error and best-effort cancels the abandoned request.
+async fn forward_terminal(glue: TerminalGlue) {
+    let TerminalGlue {
+        request_id,
+        thread_id,
+        result_rx,
+        deadline,
+        pipeline,
+        sink,
+        tables,
+    } = glue;
+    let outcome = chibi_client::await_terminal_with_deadline(
+        pipeline.as_ref(),
+        &request_id,
+        result_rx,
+        deadline,
+    )
+    .await;
     tables.finish_request(&request_id);
     let payload = match outcome {
         Ok(ServerMessage::Result {
@@ -1278,6 +1517,21 @@ async fn forward_terminal(
                 "threadId": thread_id,
                 "code": "connection_lost",
                 "message": reason,
+            }),
+        ),
+        // Opt-in hard deadline expired (section 9.1): its own code, because
+        // "stop waiting" is not a transport failure — the connection stays up
+        // and the request was cancelled.
+        Err(BackendError::DeadlineExceeded { timeout, .. }) => (
+            EVENT_ERROR,
+            json!({
+                "requestId": request_id,
+                "threadId": thread_id,
+                "code": "deadline_exceeded",
+                "message": format!(
+                    "Request exceeded its hard deadline of {} ms.",
+                    timeout.as_millis()
+                ),
             }),
         ),
         Err(e) => (
@@ -1439,6 +1693,15 @@ fn resolved_backend_bin() -> Option<PathBuf> {
     chibi_client::backend_store::load_backend_path()
 }
 
+/// Exponential backoff for auto-retry attempt `attempt` (1-based):
+/// `base * 2^(attempt - 1)`, saturating so a huge attempt count can neither
+/// overflow nor grow the wait without bound (section 9.3: bounded retry).
+/// Pure, so the curve is unit-testable without a live backend.
+fn auto_retry_delay(attempt: u32, base: Duration) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(16);
+    base.saturating_mul(1u32 << exponent)
+}
+
 /// Serialize optional payload fields away: `null` values never reach the
 /// webview; the frontend treats absent keys as "not present".
 pub(crate) fn no_nulls(value: Value) -> Value {
@@ -1527,6 +1790,180 @@ mod tests {
                 .expect("minimal invoke shape deserializes");
         assert!(minimal.workspace_root.is_none());
         assert!(minimal.editor_context.is_none());
+    }
+
+    /// Section 9.3 backoff curve: attempt N waits `base * 2^(N-1)` — the
+    /// delays grow exponentially, and the exponent is clamped so even an
+    /// absurd attempt number stays a finite, non-overflowing wait.
+    #[test]
+    fn auto_retry_backoff_grows_exponentially_and_saturates() {
+        let base = Duration::from_millis(500);
+        assert_eq!(auto_retry_delay(1, base), Duration::from_millis(500));
+        assert_eq!(auto_retry_delay(2, base), Duration::from_millis(1000));
+        assert_eq!(auto_retry_delay(3, base), Duration::from_millis(2000));
+        assert_eq!(auto_retry_delay(4, base), Duration::from_millis(4000));
+
+        // Attempt 0 cannot happen (the counter starts at 1) but must not
+        // underflow: it behaves like attempt 1.
+        assert_eq!(auto_retry_delay(0, base), base);
+
+        // Clamped exponent: a huge attempt count stays finite (no panic, no
+        // u32 shift overflow) and never grows past the clamped factor.
+        let clamped = base.saturating_mul(1u32 << 16);
+        assert_eq!(auto_retry_delay(64, base), clamped);
+        assert_eq!(auto_retry_delay(u32::MAX, base), clamped);
+        assert!(clamped.as_secs() > 0);
+    }
+
+    /// Section 9.3 defaults: a few attempts with a sub-second base delay, so
+    /// an adapter restart heals in seconds rather than hammering a crashing
+    /// child. `0` is the documented "auto-retry off" value.
+    #[test]
+    fn bridge_config_defaults_bound_the_auto_retry() {
+        let config = BridgeConfig::new(BridgeMode::Live, "/tmp/ws");
+        assert_eq!(config.max_auto_retries, 3);
+        assert_eq!(config.retry_backoff, Duration::from_millis(500));
+        let tuned = config.with_auto_retry(0, Duration::from_millis(50));
+        assert_eq!(tuned.max_auto_retries, 0, "0 disables auto-retry");
+        assert_eq!(tuned.retry_backoff, Duration::from_millis(50));
+    }
+
+    /// An actor with no session, for the retry state machine and link-lost
+    /// attribution tests: the connect paths themselves are exercised by the
+    /// integration tests against the real fake backend.
+    fn test_actor(
+        mode: BridgeMode,
+        max_auto_retries: u32,
+        retry_backoff: Duration,
+        sink: RecordingSink,
+    ) -> (Actor, Arc<RwLock<PublicState>>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let public = Arc::new(RwLock::new(PublicState {
+            connection: ConnectionState {
+                state: connection::CONNECTING.to_owned(),
+                detail: None,
+                mock: mode == BridgeMode::Mock,
+            },
+            ready: None,
+        }));
+        let actor = Actor {
+            mode,
+            stall_timeout: BridgeConfig::DEFAULT_STALL_TIMEOUT,
+            workspace_root: PathBuf::from("/tmp/ws"),
+            extra_args: Vec::new(),
+            max_auto_retries,
+            retry_backoff,
+            auto_retry_attempt: 0,
+            generation: 0,
+            session_seq: 0,
+            retry_timer: None,
+            sink: Arc::new(sink),
+            public: Arc::clone(&public),
+            tables: Arc::new(Tables::default()),
+            live: None,
+            mock: None,
+            self_tx: cmd_tx,
+            cmd_rx,
+        };
+        (actor, public)
+    }
+
+    /// A death notice is only honored for the session it came from: a notice
+    /// that a torn-down connection left in flight (its pump had already sent
+    /// it while a fresh connect was in progress) must never tear down the
+    /// session that replaced it, and a notice with no live session is a no-op.
+    #[test]
+    fn link_lost_notice_only_applies_to_the_session_it_came_from() {
+        assert!(link_lost_applies(7, 7, true), "the current session's death");
+        assert!(
+            !link_lost_applies(6, 7, true),
+            "a notice from a replaced session is stale"
+        );
+        assert!(
+            !link_lost_applies(7, 7, false),
+            "no live session to tear down"
+        );
+        assert!(!link_lost_applies(6, 7, false));
+    }
+
+    /// Section 9.3, the state machine without a child process: every attempt
+    /// is announced as a `reconnecting` connection event carrying a STRING
+    /// detail (attempt number + exponentially growing delay), the budget is
+    /// spent exactly once, and the attempt after it settles on `disconnected`
+    /// naming the exhaustion.
+    #[tokio::test]
+    async fn auto_retry_spends_its_budget_then_reports_exhaustion() {
+        let sink = RecordingSink::new();
+        let (mut actor, public) =
+            test_actor(BridgeMode::Live, 2, Duration::from_millis(50), sink.clone());
+
+        // Attempts already spent: 0 → arm attempt 1, 1 → arm attempt 2,
+        // 2 (the budget) → give up.
+        for (spent, expected_fragment) in [
+            (0u32, "auto-retry 1/2 in 50 ms"),
+            (1u32, "auto-retry 2/2 in 100 ms"),
+        ] {
+            actor.auto_retry_attempt = spent;
+            actor.auto_retry_or_exhaust("backend closed stdout (EOF)");
+            let payload = sink
+                .payloads(EVENT_CONNECTION)
+                .pop()
+                .expect("a retry announcement");
+            assert_eq!(payload["state"], json!(connection::RECONNECTING));
+            let detail = payload["detail"].as_str().expect("detail is a string");
+            assert!(
+                detail.starts_with(expected_fragment),
+                "expected delay/attempt in {detail:?}"
+            );
+            assert!(detail.contains("backend closed stdout (EOF)"));
+            assert_eq!(
+                public.read().unwrap().connection.state,
+                connection::RECONNECTING
+            );
+        }
+        assert!(
+            actor.retry_timer.is_some(),
+            "each armed attempt owns exactly one timer"
+        );
+
+        actor.auto_retry_attempt = 2;
+        actor.auto_retry_or_exhaust("spawn failed: handshake failed: EOF");
+        let payload = sink
+            .payloads(EVENT_CONNECTION)
+            .pop()
+            .expect("an exhaustion announcement");
+        assert_eq!(payload["state"], json!(connection::DISCONNECTED));
+        let detail = payload["detail"].as_str().expect("detail is a string");
+        assert!(
+            detail.contains("auto-retry exhausted after 2 attempt(s)"),
+            "got {detail:?}"
+        );
+        assert!(detail.contains("handshake failed: EOF"), "got {detail:?}");
+        assert_eq!(actor.auto_retry_attempt, 0, "the budget restarts clean");
+        assert_eq!(
+            actor.generation, 2,
+            "each armed attempt bumps the generation"
+        );
+
+        // `0` disables the bounded retry entirely: the link-lost state stays
+        // exactly as the caller reported it.
+        let (mut disabled, disabled_public) = test_actor(
+            BridgeMode::Live,
+            0,
+            Duration::from_millis(50),
+            RecordingSink::new(),
+        );
+        disabled.set_connection(connection::DISCONNECTED, Some("dead".to_owned()));
+        disabled.auto_retry_or_exhaust("backend closed stdout (EOF)");
+        assert!(disabled.retry_timer.is_none(), "no timer may be armed");
+        assert_eq!(
+            disabled_public.read().unwrap().connection.state,
+            connection::DISCONNECTED
+        );
+        assert_eq!(
+            disabled_public.read().unwrap().connection.detail.as_deref(),
+            Some("dead")
+        );
     }
 
     /// Optional payload fields are omitted, never emitted as `null` — the

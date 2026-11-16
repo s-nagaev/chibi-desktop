@@ -76,6 +76,20 @@ needed: that is the protocol's catch-up path), and with the global
                          is emitted mid-turn after the statuses; drives the
                          desktop bridge's ``backend://backend_error``
                          mapping (design-doc section 9.4)
+
+Flaky-start flags (bridge auto-retry tests, design-doc section 9.3):
+
+``--crash-on-prompt TEXT``  hard-exit with code 69 right after ``status
+                         running`` when the request prompt contains TEXT, and
+                         behave normally for every other prompt. A restarted
+                         process is healthy again, so a test can prove that a
+                         bounded auto-retry lands on a working session
+``--fail-start-once-marker PATH``  on startup, create PATH and continue when
+                         it is absent; when PATH already exists, exit with
+                         code 69 BEFORE the handshake ``ready`` frame, so the
+                         client's connect fails. Combined with
+                         ``--crash-after-running`` this proves the retry
+                         budget is bounded and exhaustion is reported
 """
 
 from __future__ import annotations
@@ -224,6 +238,20 @@ def main() -> int:
         help="hard-exit with code 69 right after emitting status running",
     )
     parser.add_argument(
+        "--crash-on-prompt",
+        default=None,
+        metavar="TEXT",
+        help="hard-exit with code 69 right after status running for a request "
+        "whose prompt contains TEXT (flaky backend for auto-retry tests)",
+    )
+    parser.add_argument(
+        "--fail-start-once-marker",
+        default=None,
+        metavar="PATH",
+        help="create PATH on the first start; exit 69 before ready when it "
+        "already exists (retry-exhaustion scenario)",
+    )
+    parser.add_argument(
         "--result-without-model",
         action="store_true",
         help="omit model/provider on result frames (fieldless fallback)",
@@ -305,6 +333,22 @@ def main() -> int:
         args.with_thoughts = True
     if args.late_finish:
         args.with_subagents = True
+
+    # Retry-exhaustion seam (design-doc section 9.3): the first start claims
+    # the marker and runs normally; every later start exits before reaching
+    # `ready`, so the client's reconnect/retry attempt fails deterministically.
+    if args.fail_start_once_marker:
+        if os.path.exists(args.fail_start_once_marker):
+            sys.stderr.write(
+                "fake backend: start marker present, exiting before ready\n"
+            )
+            sys.stderr.flush()
+            return 69
+        marker_dir = os.path.dirname(args.fail_start_once_marker)
+        if marker_dir:
+            os.makedirs(marker_dir, exist_ok=True)
+        with open(args.fail_start_once_marker, "w", encoding="utf-8") as marker:
+            marker.write("started\n")
 
     thoughts_payload = ""
     if args.with_thoughts:
@@ -607,7 +651,9 @@ def main() -> int:
         emit({"type": "status", "request_id": request_id, "state": "queued"})
         time.sleep(0.10)
         emit({"type": "status", "request_id": request_id, "state": "running"})
-        if args.crash_after_running:
+        if args.crash_after_running or (
+            args.crash_on_prompt is not None and args.crash_on_prompt in prompt
+        ):
             sys.stdout.flush()
             os._exit(69)
         if args.with_global_error:
