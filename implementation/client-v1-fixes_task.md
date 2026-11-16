@@ -1,7 +1,7 @@
 # Task: client-v1-fixes
 
 ## Status
-IN_PROGRESS
+COMPLETED
 
 ## Description
 Implement the v1 resilience fixes at the chibi-client / bridge level (design-doc §9.1, §9.3), plus two review follow-ups from task 4.
