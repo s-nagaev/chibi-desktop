@@ -27,7 +27,9 @@ use tauri::State;
 use tokio::sync::Mutex;
 
 use crate::app_settings::{self, AppSettings};
-use crate::bridge::{Bridge, ConnectionState, EditorContext, ReadyInfo, SendRequestSpec};
+use crate::bridge::{
+    Bridge, ConnectionState, EditorContext, ModelsCatalog, ReadyInfo, SendRequestSpec,
+};
 use crate::install::{InstallManager, InstallPlan, rung_from_id};
 use crate::thread_store::{self, StoreError, StoredThread, ThreadMeta};
 
@@ -553,10 +555,11 @@ fn build_snapshot(
 // ---------------------------------------------------------------------------
 
 /// Submit a prompt: `invoke("send_request", { prompt, threadId, workspaceRoot?,
-/// editorContext? })` (the flat shape of design-doc section 3.3). The thread id
-/// is annotated onto every event the request produces. The answer is
-/// `{ requestId }`; the outcome arrives as `backend://result` /
-/// `backend://error`.
+/// editorContext?, model? })` (the flat shape of design-doc section 3.3). The
+/// thread id is annotated onto every event the request produces. `model` is the
+/// model selector's value (the id the `backend://models` catalog reports);
+/// `null`/absent runs the thread's own model. The answer is `{ requestId }`;
+/// the outcome arrives as `backend://result` / `backend://error`.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn send_request(
     state: State<'_, AppState>,
@@ -564,12 +567,14 @@ pub async fn send_request(
     thread_id: String,
     workspace_root: Option<String>,
     editor_context: Option<EditorContext>,
+    model: Option<String>,
 ) -> Result<SendRequestAck, CmdError> {
     let spec = SendRequestSpec {
         prompt,
         thread_id,
         workspace_root,
         editor_context,
+        model,
     };
     state
         .bridge
@@ -599,6 +604,26 @@ pub async fn get_cwd(state: State<'_, AppState>, thread_id: String) -> Result<()
     state
         .bridge
         .get_cwd(&thread_id)
+        .await
+        .map_err(|e| CmdError::from_bridge(&state, e))
+}
+
+/// Structured model catalog of the connected backend (the model selector's
+/// data source): `{ models: [...], default: {...} | null }`, also emitted as a
+/// `backend://models` event. `threadId` picks the thread whose `active` flag
+/// the listing describes; omit it for the backend's default thread.
+///
+/// Capability-gated: a backend whose `ready` frame did not advertise
+/// `capabilities.models` produces a plain failure instead of a `models` frame
+/// on the wire (see `get_ready_info().models`, which the UI checks first).
+#[tauri::command(rename_all = "camelCase")]
+pub async fn list_models(
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+) -> Result<ModelsCatalog, CmdError> {
+    state
+        .bridge
+        .list_models(thread_id.as_deref())
         .await
         .map_err(|e| CmdError::from_bridge(&state, e))
 }

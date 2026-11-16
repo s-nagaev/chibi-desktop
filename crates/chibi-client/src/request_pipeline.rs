@@ -33,6 +33,15 @@
 //!   forwards them on a dedicated broadcast
 //!   ([`RequestPipeline::subscribe_global_errors`]) so backend-level
 //!   warnings surface in the UI (`backend://backend_error` in the shell).
+//! * **Structured model catalog (model selector)**: [`RequestPipeline`]
+//!   carries the `models` request frame (`models_result` answer) on a
+//!   dedicated broadcast ([`RequestPipeline::subscribe_models`]), which never
+//!   touches a request lifecycle: the frame answers the standalone `models`
+//!   request, which registers no correlation entry. The capability the ready
+//!   frame advertised is queryable through
+//!   [`RequestPipeline::models_capability`] so callers never put a `models`
+//!   frame on the wire unconditionally (an unadvertised message type is
+//!   rejected with an error frame).
 //!
 //! Architecture: ONE owner actor task holds the pending map (no locks, no
 //! data races). The public handle only clones cheap channel endpoints:
@@ -62,7 +71,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chibi_protocol::{
-    AgentEventKind, ClientMessage, ErrorCode, Selection, ServerMessage, StatusState,
+    AgentEventKind, Capabilities, ClientMessage, DefaultModel, ErrorCode, ModelEntry, Selection,
+    ServerMessage, StatusState,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -138,6 +148,21 @@ pub struct CwdUpdateUpdate {
     pub cwd: String,
 }
 
+/// Answer to one `models` request, delivered from a `models_result` frame.
+/// Request-scoped by correlation only: the models request registers NO
+/// pending entry (nothing about it is terminal for a chat request), so the
+/// frame can never resolve or consume a request's final-outcome receiver:
+/// the `request_id` is what ties the answer to the caller that asked.
+/// `models` is the structured catalog the backend also renders for the bare
+/// `/model` command, `default` the account-level fallback (`None` when no
+/// chat provider is configured).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelsResultUpdate {
+    pub request_id: String,
+    pub models: Vec<ModelEntry>,
+    pub default: Option<DefaultModel>,
+}
+
 /// Live streaming text chunk delivered out-of-band from a `delta` frame
 /// (opt-in via `capabilities.streaming` at handshake). Request-scoped like
 /// [`AgentEventUpdate`]: it correlates to the request that is still
@@ -188,6 +213,11 @@ pub struct RequestArgs {
     pub(crate) selection: Option<Box<Selection>>,
     pub(crate) cursor_position: Option<chibi_protocol::CursorPosition>,
     pub(crate) language_id: Option<String>,
+    /// Optional per-request model override, in the id space the
+    /// `models_result` listing reports (`name` within a `provider`). `None`
+    /// (the default) leaves the frame exactly as it was before the field
+    /// existed: it is omitted on the wire.
+    pub(crate) model: Option<String>,
 }
 
 impl RequestArgs {
@@ -202,6 +232,7 @@ impl RequestArgs {
             selection: None,
             cursor_position: None,
             language_id: None,
+            model: None,
         }
     }
 
@@ -222,6 +253,13 @@ impl RequestArgs {
 
     pub fn language_id(mut self, language: impl Into<String>) -> Self {
         self.language_id = Some(language.into());
+        self
+    }
+
+    /// Pick the model that answers this request. Unset means "whatever the
+    /// thread is already configured with".
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
         self
     }
 }
@@ -250,6 +288,14 @@ enum Command {
     /// section 3.3).
     GetCwd {
         thread_id: i64,
+        reply: oneshot::Sender<Result<(), BackendError>>,
+    },
+    /// Fire-and-forget `models`: ask the backend for its structured model
+    /// catalog. The answer (`models_result`) arrives on the models broadcast,
+    /// correlated by `request_id`; never as this call's return value.
+    Models {
+        request_id: String,
+        thread_id: Option<i64>,
         reply: oneshot::Sender<Result<(), BackendError>>,
     },
     /// Graceful shutdown of backend + actor.
@@ -355,6 +401,7 @@ pub struct RequestPipeline {
     background_tx: broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: broadcast::Sender<CwdUpdateUpdate>,
     delta_tx: broadcast::Sender<DeltaUpdate>,
+    models_tx: broadcast::Sender<ModelsResultUpdate>,
     global_tx: broadcast::Sender<GlobalErrorUpdate>,
     /// Link-lost fan-out (desktop bridge, design-doc section 9.4): the
     /// reason string of the reader's `Died` event. A deliberate shutdown
@@ -364,10 +411,12 @@ pub struct RequestPipeline {
     /// the frame carried no server block). Consumed by the shell bridge for
     /// its ready UI event.
     server_version: Option<String>,
-    /// Slash commands the backend advertised in the handshake `ready` frame
-    ///. Captured once at connect; a reconnect
-    /// spawns the same program, so the set stays valid for the handle's life.
-    commands: Vec<String>,
+    /// The `capabilities` block the handshake `ready` frame advertised (`None`
+    /// when the frame carried none). Captured once at connect, like
+    /// [`RequestPipeline::commands`]: a reconnect spawns the same program, so
+    /// the flags stay valid for the handle's life. The accessors below read
+    /// gates out of it instead of assuming a feature exists.
+    capabilities: Option<Capabilities>,
 }
 
 impl RequestPipeline {
@@ -464,8 +513,10 @@ impl RequestPipeline {
         )
         .await?;
         let ready = client.handshake().await?;
-        let commands = ready.commands().to_vec();
         let server_version = ready.server.as_ref().map(|s| s.version.clone());
+        // Feature gates captured from the same ready frame: the desktop bridge
+        // reads them instead of sending `models` unconditionally.
+        let capabilities = ready.capabilities.clone();
 
         let parts = client.into_parts();
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -474,6 +525,7 @@ impl RequestPipeline {
         let (background_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (cwd_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (delta_tx, _) = broadcast::channel(status_channel_capacity.max(1));
+        let (models_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (global_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (disconnect_tx, _) = broadcast::channel(16);
 
@@ -485,6 +537,7 @@ impl RequestPipeline {
             background_tx.clone(),
             cwd_tx.clone(),
             delta_tx.clone(),
+            models_tx.clone(),
             global_tx.clone(),
             disconnect_tx.clone(),
             ActorConfig {
@@ -502,10 +555,11 @@ impl RequestPipeline {
             background_tx,
             cwd_tx,
             delta_tx,
+            models_tx,
             global_tx,
             disconnect_tx,
             server_version,
-            commands,
+            capabilities,
         })
     }
 
@@ -513,7 +567,19 @@ impl RequestPipeline {
     /// `ready` frame carried no capabilities). Feature gates read this
     /// instead of assuming (protocol v1.1 rule: consume via detection).
     pub fn commands(&self) -> &[String] {
-        &self.commands
+        static EMPTY: [String; 0] = [];
+        self.capabilities
+            .as_ref()
+            .map(|caps| caps.commands.as_slice())
+            .unwrap_or(&EMPTY)
+    }
+
+    /// `capabilities.models` of the handshake `ready` frame. Read this before
+    /// [`RequestPipeline::request_models`]: a backend that did not advertise
+    /// the capability rejects the unknown message type with an error frame, so
+    /// an unconditional `models` request would only produce noise.
+    pub fn models_capability(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.models)
     }
 
     /// Submit a request; returns immediately with a one-shot receiver for the
@@ -591,6 +657,33 @@ impl RequestPipeline {
         reply_rx.await.map_err(|_| actor_gone())?
     }
 
+    /// Ask the backend for its structured model catalog (the `models` frame
+    /// answered by one `models_result`). Fire-and-forget at the protocol
+    /// level: the answer arrives on [`RequestPipeline::subscribe_models`],
+    /// correlated by `request_id`, never as this call's return value.
+    ///
+    /// The caller MUST gate on [`RequestPipeline::models_capability`] first:
+    /// the backend rejects message types it never advertised with an error
+    /// frame, so sending unconditionally turns a missing feature into wire
+    /// noise. `thread_id` picks which thread the answer's `active` flag is
+    /// computed for (`None` lets the backend use its default thread).
+    pub async fn request_models(
+        &self,
+        request_id: impl Into<String>,
+        thread_id: Option<i64>,
+    ) -> Result<(), BackendError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::Models {
+                request_id: request_id.into(),
+                thread_id,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| actor_gone())?;
+        reply_rx.await.map_err(|_| actor_gone())?
+    }
+
     /// Version string the backend's `ready` frame advertised (`None` when
     /// the frame carried no server block). Consumed by the shell bridge for
     /// its ready UI event.
@@ -639,6 +732,16 @@ impl RequestPipeline {
     /// are structurally unable to touch any request's lifecycle.
     pub fn subscribe_cwd_updates(&self) -> broadcast::Receiver<CwdUpdateUpdate> {
         self.cwd_tx.subscribe()
+    }
+
+    /// Subscribe to structured model catalogs (`models_result` frames, emitted
+    /// only for clients whose backend advertised `capabilities.models`). Same
+    /// broadcast semantics as [`RequestPipeline::subscribe_status`]: these
+    /// answers correlate to the standalone `models` request that asked, so
+    /// they are structurally unable to consume any request's final-outcome
+    /// receiver.
+    pub fn subscribe_models(&self) -> broadcast::Receiver<ModelsResultUpdate> {
+        self.models_tx.subscribe()
     }
 
     /// Subscribe to live streaming text chunks (`delta` frames, emitted
@@ -751,6 +854,7 @@ async fn actor_loop(
     background_tx: broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: broadcast::Sender<CwdUpdateUpdate>,
     delta_tx: broadcast::Sender<DeltaUpdate>,
+    models_tx: broadcast::Sender<ModelsResultUpdate>,
     global_tx: broadcast::Sender<GlobalErrorUpdate>,
     disconnect_tx: broadcast::Sender<String>,
     config: ActorConfig,
@@ -785,6 +889,14 @@ async fn actor_loop(
                         let res = handle_get_cwd(&mut state, thread_id).await;
                         let _ = reply.send(res);
                     }
+                    Command::Models {
+                        request_id,
+                        thread_id,
+                        reply,
+                    } => {
+                        let res = handle_models(&mut state, request_id, thread_id).await;
+                        let _ = reply.send(res);
+                    }
                     Command::Shutdown { reply } => {
                         let res = handle_shutdown(&mut state).await;
                         let _ = reply.send(res);
@@ -807,6 +919,7 @@ async fn actor_loop(
                         &background_tx,
                         &cwd_tx,
                         &delta_tx,
+                        &models_tx,
                         &global_tx,
                         msg,
                     )
@@ -853,16 +966,7 @@ async fn handle_send(
         )));
     }
 
-    let message = ClientMessage::Request {
-        request_id: args.request_id.clone(),
-        thread_id: args.thread_id,
-        prompt: args.prompt,
-        workspace_root: config.workspace_root.clone(),
-        active_file: args.active_file,
-        selection: args.selection.map(|boxed| *boxed),
-        cursor_position: args.cursor_position,
-        language_id: args.language_id,
-    };
+    let message = request_message(&args, &config.workspace_root);
 
     match state.send_frame(&message).await {
         Ok(()) => {
@@ -870,6 +974,23 @@ async fn handle_send(
             Ok(())
         }
         Err(err) => Err(err),
+    }
+}
+
+/// The wire frame for one [`RequestArgs`]. Pure: the serialized shape (in
+/// particular the optional `model` override, omitted when unset) is provable
+/// without a backend process.
+fn request_message(args: &RequestArgs, workspace_root: &str) -> ClientMessage {
+    ClientMessage::Request {
+        request_id: args.request_id.clone(),
+        thread_id: args.thread_id,
+        prompt: args.prompt.clone(),
+        workspace_root: workspace_root.to_owned(),
+        active_file: args.active_file.clone(),
+        selection: args.selection.clone().map(|boxed| *boxed),
+        cursor_position: args.cursor_position.clone(),
+        language_id: args.language_id.clone(),
+        model: args.model.clone(),
     }
 }
 
@@ -901,6 +1022,28 @@ async fn handle_get_cwd(state: &mut ActorState, thread_id: i64) -> Result<(), Ba
         return Err(BackendError::Broken(reason.clone()));
     }
     state.send_frame(&ClientMessage::GetCwd { thread_id }).await
+}
+
+/// `Command::Models`: put a `models` frame on the wire. Fire-and-forget at
+/// the protocol level: the backend answers with a `models_result` frame that
+/// fans out on the models broadcast and is correlated there by
+/// `request_id`, so no pending entry is registered (a backend without the
+/// capability answers a global `unknown_message` error, which is exactly why
+/// callers gate on [`RequestPipeline::models_capability`] first).
+async fn handle_models(
+    state: &mut ActorState,
+    request_id: String,
+    thread_id: Option<i64>,
+) -> Result<(), BackendError> {
+    if let Some(reason) = &state.broken_reason {
+        return Err(BackendError::Broken(reason.clone()));
+    }
+    state
+        .send_frame(&ClientMessage::Models {
+            request_id,
+            thread_id,
+        })
+        .await
 }
 
 /// `Command::Shutdown`: best-effort `shutdown` frame, then reap within
@@ -1022,6 +1165,7 @@ async fn dispatch_frame(
     background_tx: &broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: &broadcast::Sender<CwdUpdateUpdate>,
     delta_tx: &broadcast::Sender<DeltaUpdate>,
+    models_tx: &broadcast::Sender<ModelsResultUpdate>,
     global_tx: &broadcast::Sender<GlobalErrorUpdate>,
     msg: ServerMessage,
 ) {
@@ -1092,6 +1236,21 @@ async fn dispatch_frame(
                 request_id,
                 thread_id,
                 text,
+            });
+        }
+        // Structured model catalog: fan out to the models channel and leave
+        // every pending entry untouched: the frame answers a standalone
+        // `models` request (which registers no correlation entry), never a
+        // chat request, so it must never resolve anyone's lifecycle.
+        ServerMessage::ModelsResult {
+            request_id,
+            models,
+            default,
+        } => {
+            let _ = models_tx.send(ModelsResultUpdate {
+                request_id,
+                models,
+                default,
             });
         }
         ServerMessage::Result {
@@ -1360,6 +1519,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -1381,6 +1541,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &delta_tx,
+            &models_tx,
             &global_tx,
             frame,
         )
@@ -1418,6 +1579,7 @@ mod tests {
         let (background_tx, mut background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -1439,6 +1601,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &delta_tx,
+            &models_tx,
             &global_tx,
             frame,
         )
@@ -1477,6 +1640,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, mut cwd_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -1498,6 +1662,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &delta_tx,
+            &models_tx,
             &global_tx,
             frame,
         )
@@ -1531,6 +1696,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (delta_tx, mut delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -1552,6 +1718,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &delta_tx,
+            &models_tx,
             &global_tx,
             frame,
         )
@@ -1587,6 +1754,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
         let (global_tx, mut global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -1608,6 +1776,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &delta_tx,
+            &models_tx,
             &global_tx,
             frame,
         )
@@ -1630,6 +1799,161 @@ mod tests {
                 server_protocol_version: None,
             }
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Model selection plumbing
+    // -----------------------------------------------------------------------
+
+    /// The optional per-request model override is a builder knob: unset means
+    /// "keep the thread's model", set means "answer with this one". The frame
+    /// is what the backend sees, so the serialized shape is the contract: the
+    /// key is absent when unset (a request without a selection stays exactly
+    /// as it was before the field existed) and present when set.
+    #[test]
+    fn request_frame_carries_the_model_override_only_when_selected() {
+        let plain = request_message(
+            &RequestArgs::new("r1", 7, "who answers?"),
+            "/workspace/root",
+        );
+        let value = serde_json::to_value(&plain).expect("frame serializes");
+        assert_eq!(value["type"], "request");
+        assert_eq!(value["workspace_root"], "/workspace/root");
+        assert!(
+            value.get("model").is_none(),
+            "unset model must be omitted, got {value}"
+        );
+
+        let selected = request_message(
+            &RequestArgs::new("r2", 7, "who answers?").model("gpt-example"),
+            "/workspace/root",
+        );
+        let value = serde_json::to_value(&selected).expect("frame serializes");
+        assert_eq!(
+            value["model"], "gpt-example",
+            "a selected model must reach the wire"
+        );
+
+        // The frame round-trips back into the same variant with the override
+        // intact (the backend and the fixtures use the same schema).
+        let parsed: ClientMessage = serde_json::from_value(value).expect("the frame parses back");
+        match parsed {
+            ClientMessage::Request { model, .. } => {
+                assert_eq!(model.as_deref(), Some("gpt-example"));
+            }
+            other => panic!("expected Request, got {other:?}"),
+        }
+    }
+
+    /// Non-terminal lifecycle: a `models_result` frame fans out to the models
+    /// channel and must NEVER resolve a pending request's final-outcome
+    /// receiver: it answers a standalone `models` request, which registers no
+    /// correlation entry at all.
+    #[tokio::test]
+    async fn models_result_dispatch_never_resolves_pending() {
+        let (status_tx, _status_rx) = broadcast::channel(4);
+        let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (background_tx, _background_rx) = broadcast::channel(4);
+        let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, mut models_rx) = broadcast::channel(4);
+        let (global_tx, _global_rx) = broadcast::channel(4);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        let mut state = ActorState {
+            stdin: None,
+            reaper: None,
+            pending: HashMap::new(),
+            broken_reason: None,
+        };
+        state.pending.insert("r1".to_owned(), result_tx);
+
+        let frame: ServerMessage = serde_json::from_str(
+            r#"{"type":"models_result","request_id":"m1","models":[{"name":"gpt-example","provider":"openai","display_name":"GPT Example","active":true,"image_generation":false}],"default":{"provider":"openai","model":"gpt-example"}}"#,
+        )
+        .expect("models_result frame parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &background_tx,
+            &cwd_tx,
+            &delta_tx,
+            &models_tx,
+            &global_tx,
+            frame,
+        )
+        .await;
+
+        assert!(
+            state.pending.contains_key("r1"),
+            "a catalog answer must not consume a chat request's pending entry"
+        );
+        assert!(
+            result_rx.try_recv().is_err(),
+            "final-outcome receiver must stay unresolved"
+        );
+        let update = models_rx.try_recv().expect("catalog fanned out");
+        assert_eq!(update.request_id, "m1");
+        assert_eq!(update.models.len(), 1);
+        assert_eq!(update.models[0].name, "gpt-example");
+        assert!(update.models[0].active);
+        assert_eq!(
+            update.default,
+            Some(DefaultModel {
+                provider: "openai".to_owned(),
+                model: "gpt-example".to_owned(),
+            })
+        );
+    }
+
+    /// Non-terminal lifecycle: the model catalog answer is a catalog frame,
+    /// not a terminal one: a `models_result` whose id was never used as a
+    /// request id leaves every pending entry strictly alone (the two id
+    /// spaces can never collide, and this pins that the dispatch does not
+    /// even try).
+    #[tokio::test]
+    async fn models_result_dispatch_ignores_a_pending_id_collision() {
+        let (status_tx, _status_rx) = broadcast::channel(4);
+        let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (background_tx, _background_rx) = broadcast::channel(4);
+        let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, mut models_rx) = broadcast::channel(4);
+        let (global_tx, _global_rx) = broadcast::channel(4);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        let mut state = ActorState {
+            stdin: None,
+            reaper: None,
+            pending: HashMap::new(),
+            broken_reason: None,
+        };
+        state.pending.insert("m1".to_owned(), result_tx);
+
+        let frame: ServerMessage = serde_json::from_str(
+            r#"{"type":"models_result","request_id":"m1","models":[],"default":null}"#,
+        )
+        .expect("models_result frame parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &background_tx,
+            &cwd_tx,
+            &delta_tx,
+            &models_tx,
+            &global_tx,
+            frame,
+        )
+        .await;
+
+        assert!(
+            state.pending.contains_key("m1"),
+            "the catalog dispatch must not resolve a chat request"
+        );
+        assert!(result_rx.try_recv().is_err());
+        let update = models_rx.try_recv().expect("catalog fanned out");
+        assert!(update.models.is_empty());
+        assert_eq!(update.default, None, "a null default parses as absent");
     }
 
     // -----------------------------------------------------------------------

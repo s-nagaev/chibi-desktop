@@ -74,6 +74,8 @@ pub const EVENT_MESSAGE: &str = "backend://message";
 pub const EVENT_AGENT_EVENT: &str = "backend://agent_event";
 /// Effective working directory update for a thread.
 pub const EVENT_CWD_UPDATE: &str = "backend://cwd_update";
+/// Structured model catalog (answer to a `models` request).
+pub const EVENT_MODELS: &str = "backend://models";
 /// Connection state machine + stalled advisory.
 pub const EVENT_CONNECTION: &str = "backend://connection";
 
@@ -204,6 +206,11 @@ pub struct SendRequestSpec {
     pub workspace_root: Option<String>,
     #[serde(default)]
     pub editor_context: Option<EditorContext>,
+    /// Per-request model override (the model selector's value, in the id space
+    /// the `backend://models` catalog reports). `None` leaves the thread's own
+    /// model in place; the field is then omitted from the request frame.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// Optional editor context attached to a request (validated client-side;
@@ -242,6 +249,65 @@ pub struct ReadyInfo {
     pub server_version: Option<String>,
     pub protocol_version: u64,
     pub commands: Vec<String>,
+    /// `capabilities.models` of the handshake: whether the backend answers a
+    /// `models` request. The model selector reads it and stays disabled when
+    /// it is false, instead of invoking `list_models` against a backend that
+    /// would only reject the frame.
+    pub models: bool,
+}
+
+/// One entry of the model catalog, in the frontend's camelCase wire shape.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelWire {
+    /// The model id a `send_request` selects (the protocol's `name`).
+    pub name: String,
+    pub provider: String,
+    pub display_name: String,
+    /// The model the requesting thread currently uses.
+    pub active: bool,
+    pub image_generation: bool,
+}
+
+/// Account-level default chat selection (`null` when no chat provider is
+/// configured).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefaultModelWire {
+    pub provider: String,
+    pub model: String,
+}
+
+/// The structured model catalog: the `list_models` answer and the
+/// `backend://models` payload (`models` in listing order, `default` for a
+/// fresh thread).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsCatalog {
+    pub models: Vec<ModelWire>,
+    pub default: Option<DefaultModelWire>,
+}
+
+impl From<chibi_client::request_pipeline::ModelsResultUpdate> for ModelsCatalog {
+    fn from(update: chibi_client::request_pipeline::ModelsResultUpdate) -> Self {
+        Self {
+            models: update
+                .models
+                .into_iter()
+                .map(|entry| ModelWire {
+                    name: entry.name,
+                    provider: entry.provider,
+                    display_name: entry.display_name,
+                    active: entry.active,
+                    image_generation: entry.image_generation,
+                })
+                .collect(),
+            default: update.default.map(|default| DefaultModelWire {
+                provider: default.provider,
+                model: default.model,
+            }),
+        }
+    }
 }
 
 /// Snapshot of the connection state machine (section 3.4) for the sidebar
@@ -420,6 +486,86 @@ impl Tables {
 }
 
 // ---------------------------------------------------------------------------
+// Model catalog (model selector)
+// ---------------------------------------------------------------------------
+
+/// How long `list_models` waits for the `models_result` it asked for. The
+/// answer is a single frame from an already-connected backend, so this only
+/// guards against a backend that accepts the frame and never answers; the
+/// connection itself stays up either way.
+const MODELS_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Failure reported when the session's backend never advertised
+/// `capabilities.models`: the frame is deliberately NOT sent.
+const MODELS_UNSUPPORTED: &str = "backend does not advertise the models capability";
+
+/// Event payload of one model catalog: `models` in listing order, `default`
+/// for a fresh thread (`null`/absent when no chat provider is configured).
+fn models_payload(catalog: &ModelsCatalog) -> Value {
+    no_nulls(json!({
+        "models": catalog.models,
+        "default": catalog.default,
+    }))
+}
+
+/// The canned `--mock` catalog: two entries with distinct providers, the first
+/// one active, plus the account default the real backend would report.
+fn mock_models_catalog() -> ModelsCatalog {
+    ModelsCatalog {
+        models: vec![
+            ModelWire {
+                name: "mock-chat".to_owned(),
+                provider: "mock".to_owned(),
+                display_name: "Mock Chat".to_owned(),
+                active: true,
+                image_generation: false,
+            },
+            ModelWire {
+                name: "mock-vision".to_owned(),
+                provider: "mock".to_owned(),
+                display_name: "Mock Vision".to_owned(),
+                active: false,
+                image_generation: true,
+            },
+        ],
+        default: Some(DefaultModelWire {
+            provider: "mock".to_owned(),
+            model: "mock-chat".to_owned(),
+        }),
+    }
+}
+
+/// Wait for the `models_result` correlated to `request_id` on the models
+/// broadcast, bounded by `timeout`. Answers for other ids (a concurrent
+/// `list_models`, a second window) are skipped, a lagging broadcast is
+/// tolerated, and the deadline always wins over a backend that never answers.
+async fn await_models_answer(
+    rx: &mut broadcast::Receiver<chibi_client::request_pipeline::ModelsResultUpdate>,
+    request_id: &str,
+    timeout: Duration,
+) -> Result<ModelsCatalog, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(update)) if update.request_id == request_id => {
+                return Ok(ModelsCatalog::from(update));
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                return Err("models answer channel closed".to_owned());
+            }
+            Err(_elapsed) => {
+                return Err(format!(
+                    "timed out after {} ms waiting for the models answer",
+                    timeout.as_millis()
+                ));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Bridge handle
 // ---------------------------------------------------------------------------
 
@@ -446,6 +592,10 @@ enum BridgeCommand {
     GetCwd {
         thread_id: String,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    ListModels {
+        thread_id: Option<String>,
+        reply: oneshot::Sender<Result<ModelsCatalog, String>>,
     },
     Shutdown {
         reply: oneshot::Sender<Result<(), String>>,
@@ -542,6 +692,21 @@ impl Bridge {
     pub async fn get_cwd(&self, thread_id: &str) -> Result<(), String> {
         let thread_id = thread_id.to_owned();
         self.roundtrip(|reply| BridgeCommand::GetCwd { thread_id, reply })
+            .await
+    }
+
+    /// Structured model catalog of the current session (the model selector's
+    /// data source), also emitted as a `backend://models` event.
+    ///
+    /// Capability-gated: a session whose `ready` frame did not advertise
+    /// `capabilities.models` fails here instead of putting a `models` frame on
+    /// the wire, because the backend answers unknown message types with an
+    /// error and the bridge would only surface that noise. `thread_id` is the
+    /// frontend thread whose `active` flag the answer describes (`None` asks
+    /// for the backend's default thread).
+    pub async fn list_models(&self, thread_id: Option<&str>) -> Result<ModelsCatalog, String> {
+        let thread_id = thread_id.map(str::to_owned);
+        self.roundtrip(|reply| BridgeCommand::ListModels { thread_id, reply })
             .await
     }
 
@@ -668,6 +833,7 @@ impl Actor {
                     "serverVersion": info.server_version,
                     "protocolVersion": info.protocol_version,
                     "commands": info.commands,
+                    "models": info.models,
                 })),
             );
         }
@@ -719,6 +885,7 @@ impl Actor {
                     server_version: pipeline.server_version().map(str::to_owned),
                     protocol_version: 1,
                     commands: pipeline.commands().to_vec(),
+                    models: pipeline.models_capability(),
                 };
                 let cmd_tx = self.self_tx.clone();
                 self.session_seq += 1;
@@ -841,6 +1008,10 @@ impl Actor {
             server_version: Some("chibi-desktop-mock".to_owned()),
             protocol_version: 1,
             commands: Vec::new(),
+            // The mock session answers `list_models` from a canned catalog, so
+            // it advertises the capability the live path reads from the ready
+            // frame: the selector behaves identically in `--mock` mode.
+            models: true,
         }));
         self.set_connection(connection::CONNECTED, None);
     }
@@ -865,6 +1036,7 @@ impl Actor {
             thread_id,
             workspace_root,
             editor_context,
+            model,
         } = spec;
         if prompt.trim().is_empty() {
             let _ = reply.send(Err("prompt must not be empty".to_owned()));
@@ -911,6 +1083,9 @@ impl Actor {
                 Some(session) => {
                     let mut args =
                         RequestArgs::new(request_id.clone(), wire_thread_id(&thread_id), prompt);
+                    if let Some(selected) = model {
+                        args = args.model(selected);
+                    }
                     if let Some(ctx) = editor_context {
                         if let Some(file) = ctx.active_file {
                             args = args.active_file(file);
@@ -1035,6 +1210,62 @@ impl Actor {
         let _ = reply.send(result);
     }
 
+    /// `list_models` (model selector): capability-gated structured model
+    /// catalog.
+    ///
+    /// Live: a session whose ready frame did not advertise
+    /// `capabilities.models` is refused locally: the backend rejects message
+    /// types it never advertised with an error frame, so sending the request
+    /// anyway would only produce noise. Otherwise the `models` frame goes out
+    /// and this waits, bounded by [`MODELS_ANSWER_TIMEOUT`], for the
+    /// `models_result` correlated to the request id it minted; the same answer
+    /// also reaches the UI as the `backend://models` event.
+    ///
+    /// Mock: no process exists, so the canned catalog is emitted on the same
+    /// event contract and returned directly.
+    async fn handle_list_models(
+        &mut self,
+        thread_id: Option<String>,
+        reply: oneshot::Sender<Result<ModelsCatalog, String>>,
+    ) {
+        let result = match self.mode {
+            BridgeMode::Mock => {
+                let catalog = mock_models_catalog();
+                self.sink.emit(EVENT_MODELS, models_payload(&catalog));
+                Ok(catalog)
+            }
+            BridgeMode::Live => match self.live.as_ref() {
+                Some(session) => {
+                    if !session.pipeline.models_capability() {
+                        Err(MODELS_UNSUPPORTED.to_owned())
+                    } else {
+                        // Subscribe BEFORE sending: the answer is a broadcast,
+                        // so a subscription created afterwards could miss it
+                        // (subscribe-before-send rule of the session pumps).
+                        let mut rx = session.pipeline.subscribe_models();
+                        let request_id = uuid::Uuid::new_v4().to_string();
+                        // The wire thread id is derived from the frontend UUID,
+                        // exactly like every other request-scoped frame.
+                        let wire_thread_id = thread_id.as_deref().map(wire_thread_id);
+                        match session
+                            .pipeline
+                            .request_models(request_id.clone(), wire_thread_id)
+                            .await
+                        {
+                            Ok(()) => {
+                                await_models_answer(&mut rx, &request_id, MODELS_ANSWER_TIMEOUT)
+                                    .await
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                }
+                None => Err("backend not connected".to_owned()),
+            },
+        };
+        let _ = reply.send(result);
+    }
+
     async fn handle_shutdown(&mut self, reply: oneshot::Sender<Result<(), String>>) {
         // A deliberate shutdown ends the story: no auto-retry may follow.
         self.cancel_auto_retry();
@@ -1145,6 +1376,9 @@ async fn run_actor(mut actor: Actor) {
             BridgeCommand::GetCwd { thread_id, reply } => {
                 actor.handle_get_cwd(thread_id, reply).await;
             }
+            BridgeCommand::ListModels { thread_id, reply } => {
+                actor.handle_list_models(thread_id, reply).await;
+            }
             BridgeCommand::Shutdown { reply } => {
                 actor.handle_shutdown(reply).await;
             }
@@ -1200,6 +1434,7 @@ fn spawn_live_pumps(
             sink.clone(),
             tables.clone(),
         ),
+        models_pump(pipeline.subscribe_models(), sink.clone()),
         global_error_pump(pipeline.subscribe_global_errors(), sink),
         disconnect_pump(pipeline.subscribe_disconnects(), cmd_tx, session),
     ]
@@ -1366,6 +1601,28 @@ fn cwd_pump(
                             "cwd": update.cwd,
                         })),
                     );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Structured model catalog answers (`models_result` frames) fan out to the
+/// model selector's `backend://models` event. The payload is thread-agnostic
+/// (the `active` flag describes the thread the request named), so no
+/// correlation table is consulted.
+fn models_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::ModelsResultUpdate>,
+    sink: Arc<dyn EventSink>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    let catalog = ModelsCatalog::from(update);
+                    sink.emit(EVENT_MODELS, models_payload(&catalog));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return,
@@ -1790,6 +2047,168 @@ mod tests {
                 .expect("minimal invoke shape deserializes");
         assert!(minimal.workspace_root.is_none());
         assert!(minimal.editor_context.is_none());
+        assert!(
+            minimal.model.is_none(),
+            "no model selection means the thread's own model"
+        );
+    }
+
+    /// The model selector's value is part of the same flat invoke shape, and
+    /// `null` (what the frontend sends when nothing is selected) reads as
+    /// absent, so the request frame carries no `model` key at all.
+    #[test]
+    fn send_request_spec_carries_the_selected_model_or_none() {
+        let selected: SendRequestSpec = serde_json::from_value(json!({
+            "prompt": "hi",
+            "threadId": "t",
+            "model": "claude-example",
+        }))
+        .expect("a selected model deserializes");
+        assert_eq!(selected.model.as_deref(), Some("claude-example"));
+
+        let cleared: SendRequestSpec =
+            serde_json::from_value(json!({ "prompt": "hi", "threadId": "t", "model": null }))
+                .expect("an explicit null deserializes");
+        assert_eq!(cleared.model, None);
+    }
+
+    /// The catalog crosses from the protocol's snake_case entries to the
+    /// frontend's camelCase ones without losing a field, and the mock session's
+    /// canned catalog keeps the shape the selector consumes: several entries,
+    /// exactly one active, an image model among them.
+    #[test]
+    fn models_catalog_maps_the_wire_update_and_the_mock_is_shape_identical() {
+        use chibi_client::request_pipeline::ModelsResultUpdate;
+        use chibi_protocol::{DefaultModel, ModelEntry};
+
+        let update = ModelsResultUpdate {
+            request_id: "m1".to_owned(),
+            models: vec![ModelEntry {
+                name: "gpt-example".to_owned(),
+                provider: "openai".to_owned(),
+                display_name: "GPT Example".to_owned(),
+                active: true,
+                image_generation: false,
+            }],
+            default: Some(DefaultModel {
+                provider: "openai".to_owned(),
+                model: "gpt-example".to_owned(),
+            }),
+        };
+        let catalog = ModelsCatalog::from(update);
+        let payload = serde_json::to_value(&catalog).expect("catalog serializes");
+        assert_eq!(payload["models"][0]["name"], "gpt-example");
+        assert_eq!(payload["models"][0]["provider"], "openai");
+        assert_eq!(
+            payload["models"][0]["displayName"], "GPT Example",
+            "the frontend reads camelCase"
+        );
+        assert_eq!(payload["models"][0]["active"], true);
+        assert_eq!(payload["models"][0]["imageGeneration"], false);
+        assert_eq!(payload["default"]["provider"], "openai");
+        assert_eq!(payload["default"]["model"], "gpt-example");
+
+        let mock = mock_models_catalog();
+        assert_eq!(mock.models.len(), 2, "a small canned catalog");
+        assert_eq!(
+            mock.models.iter().filter(|entry| entry.active).count(),
+            1,
+            "exactly one mock entry is the active selection"
+        );
+        assert!(mock.default.is_some());
+
+        // The event payload keeps the same key names (and drops an absent
+        // `default` rather than sending `null`, like every other payload).
+        let empty = ModelsCatalog {
+            models: Vec::new(),
+            default: None,
+        };
+        assert_eq!(models_payload(&empty), json!({ "models": [] }));
+    }
+
+    /// `list_models` waits for the answer it asked for: a catalog carrying
+    /// another request id (a second window, a concurrent call) is skipped
+    /// rather than returned, and a backend that never answers resolves as a
+    /// deadline instead of hanging the command forever.
+    #[tokio::test]
+    async fn await_models_answer_skips_foreign_ids_and_respects_the_deadline() {
+        use chibi_client::request_pipeline::ModelsResultUpdate;
+        use chibi_protocol::ModelEntry;
+
+        let entry = |name: &str| ModelEntry {
+            name: name.to_owned(),
+            provider: "openai".to_owned(),
+            display_name: name.to_owned(),
+            active: true,
+            image_generation: false,
+        };
+        let (tx, mut rx) = broadcast::channel(4);
+        tx.send(ModelsResultUpdate {
+            request_id: "someone-else".to_owned(),
+            models: vec![entry("not-mine")],
+            default: None,
+        })
+        .unwrap();
+        tx.send(ModelsResultUpdate {
+            request_id: "mine".to_owned(),
+            models: vec![entry("mine")],
+            default: None,
+        })
+        .unwrap();
+
+        let catalog = await_models_answer(&mut rx, "mine", Duration::from_secs(5))
+            .await
+            .expect("the correlated answer is returned");
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].name, "mine");
+
+        // A silent backend (sender alive, nothing sent): the deadline wins.
+        let (_silent_tx, mut silent) = broadcast::channel::<ModelsResultUpdate>(4);
+        let started = std::time::Instant::now();
+        let err = await_models_answer(&mut silent, "mine", Duration::from_millis(30))
+            .await
+            .expect_err("an answerless backend must not hang the command");
+        assert!(err.contains("timed out"), "got {err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // A dropped channel (session torn down mid-wait) is reported as such.
+        let (closed_tx, mut closed) = broadcast::channel::<ModelsResultUpdate>(4);
+        drop(closed_tx);
+        let err = await_models_answer(&mut closed, "mine", Duration::from_secs(5))
+            .await
+            .expect_err("a closed channel is a failure, not a hang");
+        assert!(err.contains("closed"), "got {err}");
+    }
+
+    /// The ready payload carries the models capability, so a late window can
+    /// gate the selector on `get_ready_info` without waiting for an event.
+    #[tokio::test]
+    async fn ready_payload_carries_the_models_capability() {
+        let sink = RecordingSink::new();
+        let (actor, _public) =
+            test_actor(BridgeMode::Live, 0, Duration::from_millis(10), sink.clone());
+        actor.publish_ready(Some(ReadyInfo {
+            server_version: Some("1.0.0".to_owned()),
+            protocol_version: 1,
+            commands: vec!["/help".to_owned()],
+            models: true,
+        }));
+        let payload = sink.payloads(EVENT_READY).pop().expect("ready emitted");
+        assert_eq!(payload["models"], json!(true));
+        assert_eq!(payload["protocolVersion"], json!(1));
+
+        actor.publish_ready(Some(ReadyInfo {
+            server_version: None,
+            protocol_version: 1,
+            commands: Vec::new(),
+            models: false,
+        }));
+        let payload = sink.payloads(EVENT_READY).pop().expect("ready emitted");
+        assert_eq!(
+            payload["models"],
+            json!(false),
+            "an unadvertised capability is reported, not dropped"
+        );
     }
 
     /// Section 9.3 backoff curve: attempt N waits `base * 2^(N-1)` — the

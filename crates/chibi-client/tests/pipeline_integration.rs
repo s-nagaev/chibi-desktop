@@ -410,3 +410,127 @@ async fn opt_in_deadline_cuts_a_slow_backend_off_while_the_default_waits() {
 
     pipeline.shutdown().await.unwrap();
 }
+
+// model selection + catalog --------------
+
+/// The optional per-request model override travels on the wire: the fake
+/// backend names the model it received on the result frame, so a green
+/// assertion here proves the selection left the client (a request without an
+/// override still answers with the backend's own default, i.e. the field was
+/// genuinely absent).
+#[tokio::test]
+async fn request_model_override_reaches_the_backend() {
+    let pipeline = connect(&[]).await;
+
+    let rx = send(
+        &pipeline,
+        RequestArgs::new("01MODELOVER00001", 9, "who answers?").model("claude-example"),
+    )
+    .await;
+    let outcome = tokio::time::timeout(TIMEOUT, rx)
+        .await
+        .expect("result within timeout")
+        .expect("final frame present");
+    match outcome.expect("request succeeds") {
+        ServerMessage::Result { model, .. } => {
+            assert_eq!(
+                model.as_deref(),
+                Some("claude-example"),
+                "the selection must reach the backend"
+            );
+        }
+        other => panic!("expected Result, got: {other:?}"),
+    }
+
+    // Control: no selection → the backend's own default, so the override
+    // cannot have been a wire-level accident.
+    let rx = send(
+        &pipeline,
+        RequestArgs::new("01MODELOVER00002", 9, "and now?"),
+    )
+    .await;
+    let outcome = tokio::time::timeout(TIMEOUT, rx)
+        .await
+        .expect("result within timeout")
+        .expect("final frame present");
+    match outcome.expect("request succeeds") {
+        ServerMessage::Result { model, .. } => assert_eq!(model.as_deref(), Some("gpt-example")),
+        other => panic!("expected Result, got: {other:?}"),
+    }
+
+    pipeline.shutdown().await.unwrap();
+}
+
+/// The ready frame's `capabilities.models` is captured at connect and the
+/// `models` request is answered on the dedicated models channel, correlated by
+/// the id the caller minted.
+#[tokio::test]
+async fn models_capability_and_catalog_request_round_trip() {
+    let pipeline = connect(&[]).await;
+    assert!(
+        pipeline.models_capability(),
+        "the fake backend advertises capabilities.models"
+    );
+
+    // Subscribe BEFORE asking (the answer is a broadcast).
+    let mut sub = pipeline.subscribe_models();
+    tokio::time::timeout(
+        TIMEOUT,
+        pipeline.request_models("01MODELSREQ00001", Some(4)),
+    )
+    .await
+    .expect("request_models within timeout")
+    .expect("models frame accepted");
+
+    let update = loop {
+        let update = tokio::time::timeout(TIMEOUT, sub.recv())
+            .await
+            .expect("catalog within timeout")
+            .expect("models channel alive");
+        if update.request_id == "01MODELSREQ00001" {
+            break update;
+        }
+    };
+    assert_eq!(
+        update.models.len(),
+        3,
+        "the fake catalog lists three models"
+    );
+    assert_eq!(
+        update.models.iter().filter(|entry| entry.active).count(),
+        1,
+        "exactly one entry is the active selection"
+    );
+    assert_eq!(update.models[0].name, "gpt-example");
+    assert_eq!(update.models[0].provider, "openai");
+    assert_eq!(update.models[0].display_name, "GPT Example");
+    assert!(update.models[0].active);
+    assert!(!update.models[0].image_generation);
+    assert!(
+        update.models.iter().any(|entry| entry.image_generation),
+        "the catalog marks the image model"
+    );
+    assert_eq!(
+        update.default,
+        Some(chibi_protocol::DefaultModel {
+            provider: "openai".to_owned(),
+            model: "gpt-example".to_owned(),
+        })
+    );
+
+    pipeline.shutdown().await.unwrap();
+}
+
+/// A backend that does not advertise the capability reports `false`, which is
+/// the signal callers gate on: putting the frame on the wire anyway only
+/// produces the backend's `unknown_message` error, which surfaces as a global
+/// error the UI would show as an unexplained warning.
+#[tokio::test]
+async fn models_capability_is_false_when_the_backend_lacks_it() {
+    let pipeline = connect(&["--without-models-capability"]).await;
+    assert!(
+        !pipeline.models_capability(),
+        "an unadvertised capability must read as absent"
+    );
+    pipeline.shutdown().await.unwrap();
+}
