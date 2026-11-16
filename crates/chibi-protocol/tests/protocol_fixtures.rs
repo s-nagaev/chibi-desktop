@@ -1,4 +1,4 @@
-//! Fixture-driven conformance tests over the 14-file union set
+//! Fixture-driven conformance tests over the 15-file fixture union set
 //! (`tests/fixtures/ide_protocol/`).
 //!
 //! The fixtures are canonical copies of the chibi repo's
@@ -15,7 +15,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chibi_protocol::{ClientMessage, ProtocolVersion, ServerMessage, StatusState};
+use chibi_protocol::{ClientMessage, ModelEntry, ProtocolVersion, ServerMessage, StatusState};
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ide_protocol")
@@ -123,6 +123,16 @@ fn valid_streaming_session_output_roundtrip() {
     assert_server_fixture_roundtrips("valid_streaming_session_output.jsonl");
 }
 
+#[test]
+fn valid_models_input_roundtrip() {
+    assert_client_fixture_roundtrips("valid_models_input.jsonl");
+}
+
+#[test]
+fn valid_models_output_roundtrip() {
+    assert_server_fixture_roundtrips("valid_models_output.jsonl");
+}
+
 /// The union-set extra pair: the handshake declares `thread_renames` (a
 /// backend-gated capability the desktop client does NOT declare in v1), so
 /// the input frames are plain v1 and round-trip. The `thread_renames` flag
@@ -207,6 +217,111 @@ fn streaming_fixture_decodes_delta_frames_and_capability() {
             assert_ne!(content, streamed, "result text differs from the partial");
         }
         other => panic!("expected Result, got {other:?}"),
+    }
+}
+
+/// The models discovery pair decodes into the exact variants:
+/// `initialize` → `ready.capabilities.models` → `models` request →
+/// `models_result` listing with the active flag and the account default.
+#[test]
+fn models_fixture_decodes_into_expected_variants() {
+    let input = read_lines("valid_models_input.jsonl");
+    match serde_json::from_str::<ClientMessage>(&input[0]).unwrap() {
+        ClientMessage::Initialize { .. } => {}
+        other => panic!("expected Initialize, got {other:?}"),
+    }
+    match serde_json::from_str::<ClientMessage>(&input[1]).unwrap() {
+        ClientMessage::Models {
+            request_id,
+            thread_id,
+        } => {
+            assert_eq!(request_id, "01HXY9K5MODELS0");
+            assert_eq!(thread_id, None, "the fixture omits the optional thread");
+        }
+        other => panic!("expected Models, got {other:?}"),
+    }
+
+    let output = read_lines("valid_models_output.jsonl");
+    match serde_json::from_str::<ServerMessage>(&output[0]).unwrap() {
+        ServerMessage::Ready { capabilities, .. } => {
+            let caps = capabilities.expect("ready carries capabilities");
+            assert!(caps.models, "the backend advertises the models flag");
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    }
+    match serde_json::from_str::<ServerMessage>(&output[1]).unwrap() {
+        ServerMessage::ModelsResult {
+            request_id,
+            models,
+            default,
+        } => {
+            assert_eq!(request_id, "01HXY9K5MODELS0");
+            assert_eq!(
+                models,
+                vec![
+                    ModelEntry {
+                        name: "gpt-example".into(),
+                        provider: "openai".into(),
+                        display_name: "GPT-Example".into(),
+                        active: true,
+                        image_generation: false,
+                    },
+                    ModelEntry {
+                        name: "qwen-fake".into(),
+                        provider: "alibaba".into(),
+                        display_name: "Qwen-Fake".into(),
+                        active: false,
+                        image_generation: false,
+                    },
+                ]
+            );
+            let default = default.expect("the fixture carries an account default");
+            assert_eq!(default.provider, "openai");
+            assert_eq!(default.model, "gpt-example");
+        }
+        other => panic!("expected ModelsResult, got {other:?}"),
+    }
+}
+
+/// A `ready` frame from a backend that predates the discovery pair has no
+/// `models` flag: it parses with the flag defaulted to `false` instead of
+/// failing the handshake.
+#[test]
+fn ready_without_models_flag_defaults_false() {
+    let frame = r#"{"type":"ready","protocol_version":1,"capabilities":{"commands":["/model"]}}"#;
+    match serde_json::from_str::<ServerMessage>(frame).expect("legacy ready parses") {
+        ServerMessage::Ready { capabilities, .. } => {
+            let caps = capabilities.expect("capabilities present");
+            assert!(!caps.models, "an absent flag means the feature is off");
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+/// `models_result.default` tolerates both an explicit `null` and an omitted
+/// key (→ `None`); the listing itself is required and always present.
+#[test]
+fn models_result_default_tolerates_null_and_absence() {
+    let base = concat!(
+        r#"{"type":"models_result","request_id":"m1","models":["#,
+        r#"{"name":"n","provider":"p","display_name":"D","active":false,"image_generation":true}"#,
+        r#"]"#
+    );
+    for suffix in [r#","default":null}"#, r#"}"#] {
+        let frame = format!("{base}{suffix}");
+        match serde_json::from_str::<ServerMessage>(&frame).expect("models_result parses") {
+            ServerMessage::ModelsResult {
+                request_id,
+                models,
+                default,
+            } => {
+                assert_eq!(request_id, "m1");
+                assert_eq!(models.len(), 1);
+                assert!(models[0].image_generation);
+                assert_eq!(default, None);
+            }
+            other => panic!("expected ModelsResult, got {other:?}"),
+        }
     }
 }
 
@@ -336,6 +451,12 @@ fn invalid_cases_are_rejected_with_meaningful_errors() {
                 assert_eq!(terminal["code"], "unknown_message");
             }
             "missing_required_fields" | "request_missing_request_id" => {
+                assert_eq!(terminal["code"], "malformed_request");
+            }
+            "models_without_request_id" => {
+                // `models` is a correlated request: `request_id` is required,
+                // so a frame without it is rejected and never reaches the
+                // type level.
                 assert_eq!(terminal["code"], "malformed_request");
             }
             "request_before_ready" => {
