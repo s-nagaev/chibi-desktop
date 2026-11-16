@@ -1,7 +1,7 @@
 # Task: frontend-onboarding-install
 
 ## Status
-IN_PROGRESS
+COMPLETED
 
 ## Description
 Build the onboarding wizard of the desktop app per the approved UI mockup (`design/ui-mockup/index.html` onboarding section — the mockup is the visual/behavioral spec). Work ONLY inside the git worktree /Users/sergio/Develop/personal/chibi-desktop-onboarding (branch `frontend-onboarding`, based on main@33bff4e). Do ALL file edits, pnpm/vitest runs and git commands THERE. Never touch /Users/sergio/Develop/personal/chibi-desktop or other worktrees.
