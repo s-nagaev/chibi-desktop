@@ -285,11 +285,7 @@ fn read_snapshot(path: &Path) -> Result<StoredThread, StoreError> {
 /// No `fsync`: the snapshot is regenerated state, and the rename is what makes
 /// a torn write impossible (same trade-off as `backend_store.rs`).
 fn write_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
+    let tmp = temp_path(dir, file_name);
     let result =
         std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, dir.join(file_name)));
     if result.is_err() {
@@ -298,10 +294,33 @@ fn write_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Path of the temp file one atomic save writes through. The name carries the
+/// writer's pid, a process-wide monotonically increasing counter and the
+/// current nanosecond clock, so two concurrent saves of the SAME thread id can
+/// never share a temp path (the counter alone already guarantees that inside
+/// one process; the pid keeps separate processes apart, and the nanos value
+/// keeps the name unique across process restarts). The file stays in the
+/// destination directory, because a rename across filesystems is not atomic.
+fn temp_path(dir: &Path, file_name: &str) -> PathBuf {
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!(
+        ".{file_name}.{}.{counter}.{nanos}.tmp",
+        std::process::id()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -424,8 +443,9 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Atomic-write discipline: a save leaves no temp residue, and an
-    /// overwrite replaces the snapshot whole (rename, never in-place append).
+    /// Overwrite discipline: a save leaves no temp residue, and an overwrite
+    /// replaces the snapshot whole (rename, never in-place append). The
+    /// rename-based atomicity itself is proven by the concurrency tests below.
     #[test]
     fn save_is_atomic_and_leaves_no_temp_residue() {
         let root = temp_root("atomic");
@@ -548,10 +568,168 @@ mod tests {
         assert_eq!(meta["messageCount"], json!(2));
     }
 
+    /// The directed half of the atomicity proof: a save must publish the new
+    /// bytes by replacing the file, never by rewriting it in place. The inode
+    /// of the snapshot therefore changes on every save — a plain `fs::write`
+    /// of the target path would keep the old inode alive and fail here, and a
+    /// reader holding the previous inode would have observed a partial body.
+    #[cfg(unix)]
+    #[test]
+    fn save_publishes_by_replacing_the_snapshot_never_by_rewriting_it() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = temp_root("atomic-inode");
+        let path = thread_path(&root, "inode-id");
+        let first = sample_thread("inode-id", "first", 1);
+        save(&root, &first).unwrap();
+        let inode_before = std::fs::metadata(&path).unwrap().ino();
+
+        let mut second = sample_thread("inode-id", "second", 2);
+        second.messages[0].content = "replaced".repeat(1_000);
+        save(&root, &second).unwrap();
+
+        let inode_after = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(
+            inode_before, inode_after,
+            "a save must rename a fresh file over the snapshot, not rewrite it in place"
+        );
+        let loaded = load(&root, "inode-id").unwrap();
+        assert_eq!(loaded.title, "second");
+        assert_eq!(loaded.messages[0].content, "replaced".repeat(1_000));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn now_unix_is_plausible_and_new_ids_are_valid() {
         assert!(now_unix() > 1_600_000_000);
         let id = new_thread_id();
         assert!(is_valid_thread_id(&id), "{id} must be a usable file name");
+    }
+
+    /// Temp-name uniqueness (task-4 review finding): every writer gets its own
+    /// temp path, even inside one process and even for the same thread id, so
+    /// two concurrent saves can never write through the same file (which is
+    /// how a save could otherwise rename another writer's half-written temp
+    /// into place, or lose the rename race with an ENOENT).
+    #[test]
+    fn every_writer_gets_a_unique_temp_path() {
+        let dir = Path::new("/tmp/threads");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            let tmp = temp_path(dir, "same-id.json");
+            assert_eq!(tmp.parent(), Some(dir), "temp stays beside its target");
+            let name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.ends_with(".tmp"), "{name} must look like a temp file");
+            assert!(
+                name.starts_with(".same-id.json."),
+                "{name} must be derived from the target name"
+            );
+            assert!(seen.insert(name), "temp names must never repeat");
+        }
+    }
+
+    /// Atomicity, the property the rename discipline exists for: while several
+    /// writers repeatedly overwrite the SAME thread snapshot, a concurrent
+    /// reader must always observe a COMPLETE document — never a truncated or
+    /// interleaved one — and every observed document must be internally
+    /// consistent (its title and its message payload come from one writer).
+    /// With payloads this size a plain `fs::write` in place would regularly
+    /// expose a half-written body.
+    #[test]
+    fn concurrent_rewrites_never_expose_a_torn_snapshot() {
+        let root = temp_root("atomic-concurrent");
+        let id = "concurrent-id";
+        let dir = threads_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = thread_path(&root, id);
+
+        let payload = "payload".repeat(2_000);
+        let writers: Vec<StoredThread> = (0..4)
+            .map(|n| {
+                let mut thread = sample_thread(id, &format!("writer-{n}"), n as u64);
+                thread.messages[0].content = format!("{payload}|{n}");
+                thread
+            })
+            .collect();
+
+        // The reader asserts the invariant continuously until told to stop, and
+        // counts what it saw so the test can prove it actually observed the
+        // file instead of passing vacuously.
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = {
+            let stop = Arc::clone(&stop);
+            let reads = Arc::clone(&reads);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => {
+                            let value: Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+                                panic!(
+                                    "torn snapshot observed ({e}): {}",
+                                    &text[..text.len().min(200)]
+                                )
+                            });
+                            let title = value["title"].as_str().unwrap_or_default();
+                            let n = title
+                                .strip_prefix("writer-")
+                                .unwrap_or_else(|| panic!("unknown writer title {title:?}"));
+                            assert_eq!(
+                                value["messages"][0]["content"],
+                                json!(format!("{payload}|{n}")),
+                                "title and payload must come from the same writer"
+                            );
+                            reads.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => panic!("read failed: {e}"),
+                    }
+                }
+            })
+        };
+
+        let mut handles = Vec::new();
+        for thread in writers {
+            let root = root.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    save(&root, &thread).expect("a concurrent save must never lose a rename race");
+                }
+            }));
+        }
+
+        // Wait for the reader to have observed at least one snapshot, so the
+        // assertions above ran at least once, then stop it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while reads.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for handle in handles {
+            handle.join().expect("writer thread panicked");
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().expect("reader thread panicked");
+        assert!(
+            reads.load(Ordering::Relaxed) > 0,
+            "the reader must have observed the snapshot at least once"
+        );
+
+        // The surviving snapshot is one writer's complete document, and no
+        // writer left a temp file behind.
+        let final_value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let title = final_value["title"].as_str().unwrap();
+        assert!(
+            title.starts_with("writer-"),
+            "final snapshot belongs to a writer, got {title:?}"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left: {leftovers:?}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -362,3 +362,51 @@ async fn result_without_model_fields_parses_with_none() {
 
     pipeline.shutdown().await.unwrap();
 }
+
+/// Section 9.1 opt-in deadline against a real child process: a backend that
+/// takes ~1 s to answer is cut off at 100 ms as `DeadlineExceeded`, while the
+/// same backend answers normally when no deadline is requested (the default).
+/// Both halves matter: the deadline is opt-in, never implicit.
+#[tokio::test]
+async fn opt_in_deadline_cuts_a_slow_backend_off_while_the_default_waits() {
+    let pipeline = connect(&["--result-delay", "1"]).await;
+
+    let started = std::time::Instant::now();
+    let cut_off = pipeline
+        .send_request_with_deadline(
+            RequestArgs::new("01DEADLINE0001", 7, "takes a second"),
+            Some(Duration::from_millis(100)),
+        )
+        .await;
+    let elapsed = started.elapsed();
+    match cut_off {
+        Err(BackendError::DeadlineExceeded {
+            request_id,
+            timeout,
+        }) => {
+            assert_eq!(request_id, "01DEADLINE0001");
+            assert_eq!(timeout, Duration::from_millis(100));
+        }
+        other => panic!("expected DeadlineExceeded, got: {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "the 100 ms deadline must beat the 1 s answer, took {elapsed:?}"
+    );
+
+    let started = std::time::Instant::now();
+    let answered = pipeline
+        .send_request_with_deadline(RequestArgs::new("01DEADLINE0002", 7, "patient"), None)
+        .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "no deadline must wait for the real answer, returned after {elapsed:?}"
+    );
+    match answered {
+        Ok(ServerMessage::Result { request_id, .. }) => assert_eq!(request_id, "01DEADLINE0002"),
+        other => panic!("expected the real result with no deadline, got: {other:?}"),
+    }
+
+    pipeline.shutdown().await.unwrap();
+}
