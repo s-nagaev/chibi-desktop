@@ -1,7 +1,7 @@
 # Task: frontend-infra
 
 ## Status
-IN_PROGRESS
+COMPLETED
 
 ## Description
 Build the frontend infrastructure layer of the Svelte 5 + TS + Vite app in `app/` so that the three feature lanes (chat, settings, onboarding) can be built in parallel on top of it.
