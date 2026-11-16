@@ -141,12 +141,17 @@ impl MockBackend {
     pub fn new() -> Self {
         Self { reply_counter: 0 }
     }
-}
 
-impl Backend for MockBackend {
-    fn submit(&mut self, _prompt: String, tx: mpsc::Sender<BackendEvent>) {
-        let request_id = uuid::Uuid::new_v4().to_string();
-
+    /// [`Backend::submit`] with a caller-chosen request id: the desktop
+    /// shell bridge mints the id itself so its request table is filled
+    /// before the first event arrives (annotation parity with the live
+    /// path). The trait method keeps its self-minted UUID.
+    pub fn submit_as(
+        &mut self,
+        request_id: String,
+        _prompt: String,
+        tx: mpsc::Sender<BackendEvent>,
+    ) {
         self.reply_counter = (self.reply_counter + 1) % MOCK_REPLIES.len();
         let markdown = MOCK_REPLIES[self.reply_counter].to_string();
 
@@ -187,6 +192,12 @@ impl Backend for MockBackend {
                 })
                 .await;
         });
+    }
+}
+
+impl Backend for MockBackend {
+    fn submit(&mut self, prompt: String, tx: mpsc::Sender<BackendEvent>) {
+        self.submit_as(uuid::Uuid::new_v4().to_string(), prompt, tx);
     }
 }
 

@@ -238,6 +238,13 @@ enum Command {
         request_id: String,
         reply: oneshot::Sender<Result<(), BackendError>>,
     },
+    /// Fire-and-forget `get_cwd`: ask the backend to re-emit the effective
+    /// working directory for a thread (desktop shell bridge, design-doc
+    /// section 3.3).
+    GetCwd {
+        thread_id: i64,
+        reply: oneshot::Sender<Result<(), BackendError>>,
+    },
     /// Graceful shutdown of backend + actor.
     Shutdown {
         reply: oneshot::Sender<Result<(), BackendError>>,
@@ -342,6 +349,14 @@ pub struct RequestPipeline {
     cwd_tx: broadcast::Sender<CwdUpdateUpdate>,
     delta_tx: broadcast::Sender<DeltaUpdate>,
     global_tx: broadcast::Sender<GlobalErrorUpdate>,
+    /// Link-lost fan-out (desktop bridge, design-doc section 9.4): the
+    /// reason string of the reader's `Died` event. A deliberate shutdown
+    /// never fires it; a reconnect teardown fires it for the old reader.
+    disconnect_tx: broadcast::Sender<String>,
+    /// Version string the backend's `ready` frame advertised (`None` when
+    /// the frame carried no server block). Consumed by the shell bridge for
+    /// its ready UI event.
+    server_version: Option<String>,
     /// Slash commands the backend advertised in the handshake `ready` frame
     ///. Captured once at connect; a reconnect
     /// spawns the same program, so the set stays valid for the handle's life.
@@ -443,6 +458,7 @@ impl RequestPipeline {
         .await?;
         let ready = client.handshake().await?;
         let commands = ready.commands().to_vec();
+        let server_version = ready.server.as_ref().map(|s| s.version.clone());
 
         let parts = client.into_parts();
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -452,6 +468,7 @@ impl RequestPipeline {
         let (cwd_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (delta_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (global_tx, _) = broadcast::channel(status_channel_capacity.max(1));
+        let (disconnect_tx, _) = broadcast::channel(16);
 
         tokio::spawn(actor_loop(
             parts,
@@ -462,6 +479,7 @@ impl RequestPipeline {
             cwd_tx.clone(),
             delta_tx.clone(),
             global_tx.clone(),
+            disconnect_tx.clone(),
             ActorConfig {
                 workspace_root: workspace_root.display().to_string(),
                 script_path,
@@ -478,6 +496,8 @@ impl RequestPipeline {
             cwd_tx,
             delta_tx,
             global_tx,
+            disconnect_tx,
+            server_version,
             commands,
         })
     }
@@ -526,6 +546,40 @@ impl RequestPipeline {
             .await
             .map_err(|_| actor_gone())?;
         reply_rx.await.map_err(|_| actor_gone())?
+    }
+
+    /// Ask the backend to re-emit the effective working directory of a
+    /// thread as a `cwd_update` frame (lightweight catch-up, design-doc
+    /// section 3.3). Fire-and-forget at the protocol level: the answer
+    /// arrives on [`RequestPipeline::subscribe_cwd_updates`], never as this
+    /// call's return value. Backends without `cwd_updates` support answer a
+    /// global `unknown_message` error instead.
+    pub async fn get_cwd(&self, thread_id: i64) -> Result<(), BackendError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::GetCwd {
+                thread_id,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| actor_gone())?;
+        reply_rx.await.map_err(|_| actor_gone())?
+    }
+
+    /// Version string the backend's `ready` frame advertised (`None` when
+    /// the frame carried no server block). Consumed by the shell bridge for
+    /// its ready UI event.
+    pub fn server_version(&self) -> Option<&str> {
+        self.server_version.as_deref()
+    }
+
+    /// Subscribe to link-lost signals (design-doc section 9.4): emitted once
+    /// with the reason when the backend's stdout EOFs or its pipe fails.
+    /// A deliberate shutdown never fires it (the actor stops before the
+    /// reader's death notice is processed); a pipeline-level reconnect
+    /// teardown fires it for the OLD reader before the fresh one attaches.
+    pub fn subscribe_disconnects(&self) -> broadcast::Receiver<String> {
+        self.disconnect_tx.subscribe()
     }
 
     /// Subscribe to coarse `queued`/`running` progress. Multiple consumers
@@ -625,6 +679,7 @@ async fn actor_loop(
     cwd_tx: broadcast::Sender<CwdUpdateUpdate>,
     delta_tx: broadcast::Sender<DeltaUpdate>,
     global_tx: broadcast::Sender<GlobalErrorUpdate>,
+    disconnect_tx: broadcast::Sender<String>,
     config: ActorConfig,
 ) {
     let mut state = ActorState {
@@ -651,6 +706,10 @@ async fn actor_loop(
                     }
                     Command::Cancel { request_id, reply } => {
                         let res = handle_cancel(&mut state, request_id).await;
+                        let _ = reply.send(res);
+                    }
+                    Command::GetCwd { thread_id, reply } => {
+                        let res = handle_get_cwd(&mut state, thread_id).await;
                         let _ = reply.send(res);
                     }
                     Command::Shutdown { reply } => {
@@ -684,6 +743,11 @@ async fn actor_loop(
                     // pipe death is a diagnostic lifecycle event too:
                     // one unified stream with stderr.
                     config.diag.append_event(format!("pipe closed: {reason}"));
+                    // Link-lost fan-out (design-doc section 9.4): the shell
+                    // bridge starts emitting the Disconnected UI state that
+                    // chibi-tui defined but never emitted. Fire-and-forget:
+                    // BroadcastError just means nobody subscribed.
+                    let _ = disconnect_tx.send(reason.clone());
                     state.broken_pipe(reason);
                 }
                 // The reader is the only event sender: the task that recieves frames
@@ -753,6 +817,17 @@ async fn handle_cancel(state: &mut ActorState, request_id: String) -> Result<(),
     // The backend answers `error { code: cancelled }`; dispatch_frame routes
     // that frame to exactly this request. Nothing else to do here.
     Ok(())
+}
+
+/// `Command::GetCwd`: put a `get_cwd` frame on the wire. Fire-and-forget at
+/// the protocol level: the backend answers with a `cwd_update` frame that
+/// fans out on the cwd broadcast, so no correlation entry is registered (a
+/// backend without cwd support answers a global `unknown_message` error).
+async fn handle_get_cwd(state: &mut ActorState, thread_id: i64) -> Result<(), BackendError> {
+    if let Some(reason) = &state.broken_reason {
+        return Err(BackendError::Broken(reason.clone()));
+    }
+    state.send_frame(&ClientMessage::GetCwd { thread_id }).await
 }
 
 /// `Command::Shutdown`: best-effort `shutdown` frame, then reap within

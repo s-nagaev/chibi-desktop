@@ -1,0 +1,1560 @@
+//! The event bridge (design-doc section 3): the ONLY layer between the
+//! frontend and the backend process. The frontend consumes `backend://*`
+//! Tauri events and invokes commands; the child process, its pipes, the
+//! installer and the dotenv file live entirely behind this module.
+//!
+//! Architecture (mirrors chibi-tui's `live.rs` glue, reshaped for the
+//! desktop):
+//!
+//! * one actor task owns the connection state: a `RequestPipeline` (live
+//!   mode) or a `MockBackend` session (mock mode, `--mock` dev flag,
+//!   section 3.5), the `request_id → thread UUID` annotation table and the
+//!   reverse wire-id map, filled at submit time so every forwarded event
+//!   carries the frontend thread id;
+//! * session-scoped pumps subscribe to the pipeline broadcasts BEFORE any
+//!   request can be sent (the subscribe-before-send rule of the TUI glue,
+//!   made structural), translating each update into its `backend://*`
+//!   event;
+//! * a per-request glue task awaits the terminal outcome and forwards
+//!   exactly one `backend://result` / `backend://error` event;
+//! * a stall ticker (section 9.1) watches in-flight requests: N seconds
+//!   without a status/delta/agent_event frame emit a
+//!   `backend://connection` stalled advisory (warning only — silence is
+//!   legal during long tool runs, the user's choices stay cancel or wait);
+//! * the link-lost signal (section 9.4): the pipeline's death broadcast
+//!   flips the connection state machine to `disconnected` and clears the
+//!   session (in-flight requests resolve as lost through the same
+//!   broken-pipe path that fails their oneshots).
+//!
+//! Reconnects always go through a fresh `RequestPipeline::connect_with_bin_dir`
+//! (section 9.3: app-level fresh connect, not the pipeline-level actor
+//! respawn), which preserves the §5.2 PATH prepend on every connect — the
+//! fix over the TUI's reconnect path.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use chibi_client::backend::{BackendEvent, MockBackend};
+use chibi_client::backend_client::BackendError;
+use chibi_client::request_pipeline::{RequestArgs, RequestPipeline};
+use chibi_protocol::{AgentEventKind, ErrorCode, ServerMessage, StatusState, Usage};
+use serde_json::{Map, Value, json};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+// ---------------------------------------------------------------------------
+// Event names and connection states (design-doc sections 3.2/3.4)
+// ---------------------------------------------------------------------------
+
+/// Handshake result: advertised slash commands + server identity.
+pub const EVENT_READY: &str = "backend://ready";
+/// Coarse request lifecycle (`queued` / `running`), thread-annotated.
+pub const EVENT_STATUS: &str = "backend://status";
+/// Live streaming text chunk (non-terminal).
+pub const EVENT_DELTA: &str = "backend://delta";
+/// Terminal success: the authoritative answer for one request.
+pub const EVENT_RESULT: &str = "backend://result";
+/// Terminal failure for one request (incl. `code: "cancelled"`).
+pub const EVENT_ERROR: &str = "backend://error";
+/// Backend-level global error (`request_id: null` frames, section 9.4).
+pub const EVENT_BACKEND_ERROR: &str = "backend://backend_error";
+/// Out-of-band background continuation answer.
+pub const EVENT_MESSAGE: &str = "backend://message";
+/// Mid-turn subagent progress.
+pub const EVENT_AGENT_EVENT: &str = "backend://agent_event";
+/// Effective working directory update for a thread.
+pub const EVENT_CWD_UPDATE: &str = "backend://cwd_update";
+/// Connection state machine + stalled advisory.
+pub const EVENT_CONNECTION: &str = "backend://connection";
+
+/// Connection states carried by [`EVENT_CONNECTION`] (section 3.4), plus the
+/// bridge-side `stalled` advisory (section 9.1: silence while a request
+/// runs is legal, so the event only warns — no auto-cancel).
+pub mod connection {
+    pub const CONNECTING: &str = "connecting";
+    pub const CONNECTED: &str = "connected";
+    pub const DISCONNECTED: &str = "disconnected";
+    pub const RECONNECTING: &str = "reconnecting";
+    /// Advisory only: the request looks stalled, the user keeps cancel/wait.
+    pub const STALLED: &str = "stalled";
+}
+
+// ---------------------------------------------------------------------------
+// Event sink
+// ---------------------------------------------------------------------------
+
+/// Where bridge events go. Production wraps the Tauri `AppHandle`
+/// ([`TauriEventSink`]); integration tests record them — the names and
+/// payload shapes are identical either way, so a green test proves the
+/// wire contract the webview will see.
+pub trait EventSink: Send + Sync {
+    fn emit(&self, event: &str, payload: Value);
+}
+
+/// Production sink: one Tauri event per bridge event, payload as-is.
+pub struct TauriEventSink {
+    pub app: tauri::AppHandle,
+}
+
+impl EventSink for TauriEventSink {
+    fn emit(&self, event: &str, payload: Value) {
+        use tauri::Emitter;
+        if let Err(e) = self.app.emit(event, payload) {
+            chibi_client::diag::append_client_event(format!("emit {event} failed: {e}"));
+        }
+    }
+}
+
+/// In-memory sink used by the unit and integration tests (and available to any
+/// future headless consumer): it records `(event, payload)` pairs in emission
+/// order, so a green test proves the wire contract the webview will see
+/// without a webview, a process or a filesystem.
+#[derive(Clone, Default)]
+pub struct RecordingSink {
+    /// Shared buffer: clones record into the same log, so a test can hand one
+    /// clone to the bridge and keep another to read from.
+    events: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl RecordingSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Snapshot of everything emitted so far, in order.
+    pub fn events(&self) -> Vec<(String, Value)> {
+        self.events.lock().unwrap().clone()
+    }
+
+    /// Payloads of one event name, in emission order.
+    pub fn payloads(&self, event: &str) -> Vec<Value> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == event)
+            .map(|(_, payload)| payload.clone())
+            .collect()
+    }
+
+    /// Number of emissions recorded so far.
+    pub fn len(&self) -> usize {
+        self.events.lock().unwrap().len()
+    }
+
+    /// Whether nothing was emitted yet.
+    pub fn is_empty(&self) -> bool {
+        self.events.lock().unwrap().is_empty()
+    }
+
+    pub fn clear(&self) {
+        self.events.lock().unwrap().clear();
+    }
+}
+
+impl EventSink for RecordingSink {
+    fn emit(&self, event: &str, payload: Value) {
+        self.events
+            .lock()
+            .unwrap()
+            .push((event.to_owned(), payload));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire thread id (section 9.6)
+// ---------------------------------------------------------------------------
+
+/// Deterministic, always-non-negative i64 form of a thread's stable UUID for
+/// the protocol's `thread_id: integer` field. Same construction as
+/// chibi-tui's `live::wire_thread_id` (masked `DefaultHasher` finish), so
+/// the UUID → wire id mapping stays stable across clients and restarts.
+pub fn wire_thread_id(thread_uuid: &str) -> i64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    thread_uuid.hash(&mut hasher);
+    // Mask off the sign bit so the result fits the Python backend's
+    // `thread_id >= 0` validation constraint.
+    (hasher.finish() & 0x7FFF_FFFF_FFFF_FFFF) as i64
+}
+
+// ---------------------------------------------------------------------------
+// Wire payload types (camelCase, converted once here — section 3.2)
+// ---------------------------------------------------------------------------
+
+/// `send_request` arguments (design-doc section 3.3): the frontend's flat
+/// invoke shape. `workspace_root` travels in every request frame; editor
+/// context is optional (desktop v1 sends `null`s, same as the TUI today).
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendRequestSpec {
+    pub prompt: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub editor_context: Option<EditorContext>,
+}
+
+/// Optional editor context attached to a request (validated client-side;
+/// server-side validation is weak, research gap #13).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorContext {
+    pub active_file: Option<String>,
+    pub language_id: Option<String>,
+    pub cursor_position: Option<CursorWire>,
+    pub selection: Option<SelectionWire>,
+}
+
+/// Wire form of the zero-based cursor position (camelCase for the frontend).
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorWire {
+    pub line: u64,
+    pub character: u64,
+}
+
+/// Wire form of the zero-based half-open selection range.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionWire {
+    pub start_line: u64,
+    pub end_line: u64,
+    pub text: String,
+}
+
+/// Handshake info exposed to the frontend (`backend://ready` payload shape
+/// plus the synchronous `get_ready_info` query).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadyInfo {
+    pub server_version: Option<String>,
+    pub protocol_version: u64,
+    pub commands: Vec<String>,
+}
+
+/// Snapshot of the connection state machine (section 3.4) for the sidebar
+/// status dot / topbar pill.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionState {
+    pub state: String,
+    pub detail: Option<String>,
+    pub mock: bool,
+}
+
+/// Synchronously queryable bridge state (events emitted before the webview
+/// attached are recoverable through `get_connection_state`/`get_ready_info`).
+#[derive(Clone, Debug)]
+pub struct PublicState {
+    pub connection: ConnectionState,
+    pub ready: Option<ReadyInfo>,
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// Which backend source the bridge drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgeMode {
+    /// Real `chibi stdio --tui` child process via `RequestPipeline`.
+    Live,
+    /// [`MockBackend`] canned replies (section 3.5): every screen is
+    /// developable with no backend installed.
+    Mock,
+}
+
+/// Launch-time bridge configuration.
+#[derive(Clone, Debug)]
+pub struct BridgeConfig {
+    pub mode: BridgeMode,
+    pub workspace_root: PathBuf,
+    /// Stall advisory threshold (section 9.1): no status/delta/agent_event
+    /// frame for this long while a request is in flight emits the stalled
+    /// connection event. Warning only, never an auto-cancel.
+    pub stall_timeout: Duration,
+    /// Extra argv appended after the resolved program's `stdio --tui` argv
+    /// (live mode only). Empty in production: this is the seam that lets the
+    /// integration tests drive the vendored `fake_backend.py`'s behavior flags
+    /// (`--with-deltas`, `--result-delay`, …) through the real bridge.
+    pub extra_args: Vec<String>,
+}
+
+impl BridgeConfig {
+    /// Section 9.1 default: 30 s of silence before the stalled advisory.
+    pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+    pub fn new(mode: BridgeMode, workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            mode,
+            workspace_root: workspace_root.into(),
+            stall_timeout: Self::DEFAULT_STALL_TIMEOUT,
+            extra_args: Vec::new(),
+        }
+    }
+
+    /// [`BridgeConfig::new`] with a stall threshold (section 9.1: configurable).
+    pub fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
+        self.stall_timeout = stall_timeout;
+        self
+    }
+
+    /// [`BridgeConfig::new`] with extra backend argv (test seam, see the field).
+    pub fn with_extra_args(mut self, extra_args: Vec<String>) -> Self {
+        self.extra_args = extra_args;
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared tables
+// ---------------------------------------------------------------------------
+
+/// Stall-tracker state for one in-flight request.
+struct Activity {
+    last_activity: Instant,
+    stalled: bool,
+}
+
+/// The request/thread correlation state shared by the actor, the session
+/// pumps and the stall ticker. Every lock is held only for one map
+/// operation, so pumps can never block the actor.
+#[derive(Default)]
+struct Tables {
+    /// request_id → thread UUID (filled at submit time, section 3.1).
+    threads: Mutex<HashMap<String, String>>,
+    /// wire thread id (masked hash) → thread UUID; the reverse direction
+    /// for delta/message/cwd frames that carry the wire form.
+    wire: Mutex<HashMap<i64, String>>,
+    /// request_id → stall-tracker entry; presence means in-flight.
+    activity: Mutex<HashMap<String, Activity>>,
+}
+
+impl Tables {
+    fn register(&self, request_id: &str, thread_id: &str) {
+        let wire = wire_thread_id(thread_id);
+        self.threads
+            .lock()
+            .unwrap()
+            .insert(request_id.to_owned(), thread_id.to_owned());
+        self.wire.lock().unwrap().insert(wire, thread_id.to_owned());
+        self.activity.lock().unwrap().insert(
+            request_id.to_owned(),
+            Activity {
+                last_activity: Instant::now(),
+                stalled: false,
+            },
+        );
+    }
+
+    /// Forget a request entirely (send failure, terminal reached).
+    fn finish_request(&self, request_id: &str) {
+        self.activity.lock().unwrap().remove(request_id);
+    }
+
+    /// Drop the thread mapping too (used when a send never reached the wire).
+    fn forget_request(&self, request_id: &str) {
+        self.activity.lock().unwrap().remove(request_id);
+        self.threads.lock().unwrap().remove(request_id);
+    }
+
+    /// A status/delta/agent_event frame arrived: refresh the stall clock and
+    /// clear a previously-emitted stalled advisory.
+    fn note_activity(&self, request_id: &str) {
+        if let Some(entry) = self.activity.lock().unwrap().get_mut(request_id) {
+            entry.last_activity = Instant::now();
+            entry.stalled = false;
+        }
+    }
+
+    fn thread_of(&self, request_id: &str) -> Option<String> {
+        self.threads.lock().unwrap().get(request_id).cloned()
+    }
+
+    fn thread_by_wire(&self, wire_thread_id: i64) -> Option<String> {
+        self.wire.lock().unwrap().get(&wire_thread_id).cloned()
+    }
+
+    /// Session teardown (disconnect/reconnect/shutdown): every mapping of
+    /// the dead connection becomes unusable at once.
+    fn clear(&self) {
+        self.threads.lock().unwrap().clear();
+        self.wire.lock().unwrap().clear();
+        self.activity.lock().unwrap().clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bridge handle
+// ---------------------------------------------------------------------------
+
+/// Cloneable handle to the bridge actor.
+#[derive(Clone)]
+pub struct Bridge {
+    cmd_tx: mpsc::Sender<BridgeCommand>,
+    state: Arc<RwLock<PublicState>>,
+}
+
+/// Async command surface forwarded to the actor (plus the internal
+/// link-lost notice from the live disconnect pump).
+enum BridgeCommand {
+    Send {
+        spec: SendRequestSpec,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    Cancel {
+        request_id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    GetCwd {
+        thread_id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Reconnect {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Internal: the live reader died (sent by the disconnect pump).
+    LinkLost { reason: String },
+}
+
+impl Bridge {
+    /// Launch the bridge actor. Must be called inside a tokio runtime (the
+    /// Tauri async runtime in production, `#[tokio::test]` in tests). The
+    /// first connect runs in the actor; its outcome surfaces as
+    /// `backend://connection` + `backend://ready` events.
+    pub fn launch(config: BridgeConfig, sink: Arc<dyn EventSink>) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let state = Arc::new(RwLock::new(PublicState {
+            connection: ConnectionState {
+                state: connection::CONNECTING.to_owned(),
+                detail: None,
+                mock: config.mode == BridgeMode::Mock,
+            },
+            ready: None,
+        }));
+        let tables = Arc::new(Tables::default());
+        tokio::spawn(run_actor(Actor {
+            mode: config.mode,
+            stall_timeout: config.stall_timeout,
+            workspace_root: config.workspace_root,
+            extra_args: config.extra_args,
+            sink,
+            public: Arc::clone(&state),
+            tables,
+            live: None,
+            mock: None,
+            self_tx: cmd_tx.clone(),
+            cmd_rx,
+        }));
+        Self { cmd_tx, state }
+    }
+
+    /// Submit a prompt; returns the minted request UUID immediately. The
+    /// outcome arrives as `backend://result` / `backend://error` events.
+    pub async fn send_request(&self, spec: SendRequestSpec) -> Result<String, String> {
+        self.roundtrip(|reply| BridgeCommand::Send { spec, reply })
+            .await
+    }
+
+    /// Cancel one in-flight request by id (unknown ids fail fast).
+    pub async fn cancel_request(&self, request_id: &str) -> Result<(), String> {
+        let request_id = request_id.to_owned();
+        self.roundtrip(|reply| BridgeCommand::Cancel { request_id, reply })
+            .await
+    }
+
+    /// Ask the backend to re-emit the effective cwd for a thread; the answer
+    /// arrives as a `backend://cwd_update` event, never as the return value.
+    pub async fn get_cwd(&self, thread_id: &str) -> Result<(), String> {
+        let thread_id = thread_id.to_owned();
+        self.roundtrip(|reply| BridgeCommand::GetCwd { thread_id, reply })
+            .await
+    }
+
+    /// Graceful shutdown of the backend (5 s budget inside the pipeline,
+    /// SIGKILL on overrun; `kill_on_drop` is the last-resort backstop).
+    pub async fn shutdown_backend(&self) -> Result<(), String> {
+        self.roundtrip(|reply| BridgeCommand::Shutdown { reply })
+            .await
+    }
+
+    /// App-level fresh connect (section 9.3): graceful teardown of the old
+    /// handle, fresh `connect_with_bin_dir` spawn (§5.2 PATH prepend
+    /// preserved), re-handshake, re-established session pumps.
+    pub async fn reconnect(&self) -> Result<(), String> {
+        self.roundtrip(|reply| BridgeCommand::Reconnect { reply })
+            .await
+    }
+
+    /// Current connection state (synchronous; mirrors the last
+    /// `backend://connection` event so a late-loading frontend can paint).
+    pub fn connection_state(&self) -> ConnectionState {
+        self.state.read().unwrap().connection.clone()
+    }
+
+    /// Handshake info of the live connection (`None` when not connected).
+    pub fn ready_info(&self) -> Option<ReadyInfo> {
+        self.state.read().unwrap().ready.clone()
+    }
+
+    /// Whether the bridge drives the mock backend (`--mock` dev flag).
+    pub fn is_mock(&self) -> bool {
+        self.state.read().unwrap().connection.mock
+    }
+
+    async fn roundtrip<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, String>>) -> BridgeCommand,
+    ) -> Result<T, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(build(reply_tx))
+            .await
+            .map_err(|_| "bridge actor stopped".to_owned())?;
+        reply_rx
+            .await
+            .map_err(|_| "bridge actor stopped".to_owned())?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actor
+// ---------------------------------------------------------------------------
+
+/// One live connection: the pipeline handle plus its session pumps.
+struct LiveSession {
+    pipeline: RequestPipeline,
+    pumps: Vec<JoinHandle<()>>,
+}
+
+/// One mock session (section 3.5): the `MockBackend`, the shared event
+/// channel its spawned replies land on, and the set of client-cancelled
+/// ids whose buffered results the pump must swallow.
+struct MockSession {
+    backend: MockBackend,
+    tx: mpsc::Sender<BackendEvent>,
+    cancelled: Arc<Mutex<HashSet<String>>>,
+    pump: JoinHandle<()>,
+}
+
+struct Actor {
+    mode: BridgeMode,
+    stall_timeout: Duration,
+    workspace_root: PathBuf,
+    /// Extra backend argv (test seam, see [`BridgeConfig::extra_args`]).
+    extra_args: Vec<String>,
+    sink: Arc<dyn EventSink>,
+    public: Arc<RwLock<PublicState>>,
+    tables: Arc<Tables>,
+    live: Option<LiveSession>,
+    mock: Option<MockSession>,
+    /// Sender of the actor's own command channel: the live disconnect pump
+    /// reports link-loss back through it.
+    self_tx: mpsc::Sender<BridgeCommand>,
+    cmd_rx: mpsc::Receiver<BridgeCommand>,
+}
+
+impl Actor {
+    fn set_connection(&self, state: &str, detail: Option<String>) {
+        {
+            let mut guard = self.public.write().unwrap();
+            guard.connection = ConnectionState {
+                state: state.to_owned(),
+                detail: detail.clone(),
+                mock: self.mode == BridgeMode::Mock,
+            };
+        }
+        self.sink.emit(
+            EVENT_CONNECTION,
+            no_nulls(json!({ "state": state, "detail": detail })),
+        );
+    }
+
+    fn publish_ready(&self, ready: Option<ReadyInfo>) {
+        if let Some(info) = &ready {
+            self.sink.emit(
+                EVENT_READY,
+                no_nulls(json!({
+                    "serverVersion": info.server_version,
+                    "protocolVersion": info.protocol_version,
+                    "commands": info.commands,
+                })),
+            );
+        }
+        self.public.write().unwrap().ready = ready;
+    }
+
+    /// Tear down the current live session (graceful when `graceful`: send
+    /// the shutdown frame and reap within the 5 s budget; on link-loss the
+    /// child is already dead and a plain drop suffices). Pumps are aborted and
+    /// the correlation tables cleared either way; the graceful path's outcome
+    /// is reported, so `shutdown_backend` can tell the UI that the child had to
+    /// be killed (section 5.3).
+    async fn drop_live(&mut self, graceful: bool) -> Result<(), String> {
+        let mut outcome = Ok(());
+        if let Some(session) = self.live.take() {
+            if graceful && let Err(e) = session.pipeline.shutdown().await {
+                chibi_client::diag::append_client_event(format!("bridge shutdown: {e}"));
+                outcome = Err(e.to_string());
+            }
+            for pump in session.pumps {
+                pump.abort();
+            }
+        }
+        self.tables.clear();
+        outcome
+    }
+
+    /// Fresh live connect (used by launch and by every reconnect, section
+    /// 9.3). The resolved backend binary's parent directory is prepended
+    /// to the child's PATH (§5.2) — also on reconnect, the fix the TUI's
+    /// reconnect path lacked.
+    async fn connect_live(&mut self, connecting_state: &str) -> Result<ReadyInfo, String> {
+        self.set_connection(connecting_state, None);
+        let bin_dir = resolved_backend_bin().and_then(|p| p.parent().map(Path::to_path_buf));
+        let pipeline = RequestPipeline::connect_with_bin_dir(
+            &self.workspace_root,
+            64,
+            &self.extra_args,
+            bin_dir.as_deref(),
+        )
+        .await;
+        match pipeline {
+            Ok(pipeline) => {
+                let ready = ReadyInfo {
+                    server_version: pipeline.server_version().map(str::to_owned),
+                    protocol_version: 1,
+                    commands: pipeline.commands().to_vec(),
+                };
+                let cmd_tx = self.self_tx.clone();
+                let pumps = spawn_live_pumps(
+                    &pipeline,
+                    Arc::clone(&self.sink),
+                    Arc::clone(&self.tables),
+                    cmd_tx,
+                );
+                self.live = Some(LiveSession { pipeline, pumps });
+                self.publish_ready(Some(ready.clone()));
+                self.set_connection(connection::CONNECTED, None);
+                Ok(ready)
+            }
+            Err(e) => {
+                let message = e.to_string();
+                self.set_connection(connection::DISCONNECTED, Some(message.clone()));
+                Err(message)
+            }
+        }
+    }
+
+    /// Boot the mock session (section 3.5): canned queued/running/result
+    /// events on the same event contract, no process, no filesystem.
+    fn start_mock(&mut self) {
+        self.set_connection(connection::CONNECTING, None);
+        let (tx, rx) = mpsc::channel(64);
+        let cancelled = Arc::new(Mutex::new(HashSet::new()));
+        let pump = tokio::spawn(mock_pump(
+            rx,
+            Arc::clone(&self.sink),
+            Arc::clone(&self.tables),
+            Arc::clone(&cancelled),
+        ));
+        self.mock = Some(MockSession {
+            backend: MockBackend::new(),
+            tx,
+            cancelled,
+            pump,
+        });
+        self.publish_ready(Some(ReadyInfo {
+            server_version: Some("chibi-desktop-mock".to_owned()),
+            protocol_version: 1,
+            commands: Vec::new(),
+        }));
+        self.set_connection(connection::CONNECTED, None);
+    }
+
+    fn drop_mock(&mut self, detail: &str) {
+        if let Some(session) = self.mock.take() {
+            session.pump.abort();
+        }
+        self.tables.clear();
+        self.publish_ready(None);
+        self.set_connection(connection::DISCONNECTED, Some(detail.to_owned()));
+    }
+
+    async fn handle_send(
+        &mut self,
+        spec: SendRequestSpec,
+        reply: oneshot::Sender<Result<String, String>>,
+    ) {
+        let SendRequestSpec {
+            prompt,
+            thread_id,
+            workspace_root,
+            editor_context,
+        } = spec;
+        if prompt.trim().is_empty() {
+            let _ = reply.send(Err("prompt must not be empty".to_owned()));
+            return;
+        }
+        if thread_id.trim().is_empty() {
+            let _ = reply.send(Err("threadId must not be empty".to_owned()));
+            return;
+        }
+        // Per-request workspace root (section 3.3): a changed root needs a
+        // fresh connection (the root lives in the pipeline's configuration
+        // and travels inside every request frame from there).
+        if let Some(root) = workspace_root
+            .filter(|r| !r.trim().is_empty() && Path::new(r) != self.workspace_root.as_path())
+        {
+            self.workspace_root = PathBuf::from(root);
+            if self.mode == BridgeMode::Live {
+                let _ = self.drop_live(true).await;
+                if self.connect_live(connection::RECONNECTING).await.is_err() {
+                    let _ = reply.send(Err("backend not connected".to_owned()));
+                    return;
+                }
+            }
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let registered = match self.mode {
+            BridgeMode::Mock => match self.mock.as_mut() {
+                Some(session) => {
+                    self.tables.register(&request_id, &thread_id);
+                    session
+                        .backend
+                        .submit_as(request_id.clone(), prompt, session.tx.clone());
+                    true
+                }
+                None => false,
+            },
+            BridgeMode::Live => match self.live.as_ref() {
+                Some(session) => {
+                    let mut args =
+                        RequestArgs::new(request_id.clone(), wire_thread_id(&thread_id), prompt);
+                    if let Some(ctx) = editor_context {
+                        if let Some(file) = ctx.active_file {
+                            args = args.active_file(file);
+                        }
+                        if let Some(language) = ctx.language_id {
+                            args = args.language_id(language);
+                        }
+                        if let Some(cursor) = ctx.cursor_position {
+                            args = args.cursor_position(chibi_protocol::CursorPosition {
+                                line: cursor.line,
+                                character: cursor.character,
+                            });
+                        }
+                        if let Some(sel) = ctx.selection {
+                            args = args.selection(chibi_protocol::Selection {
+                                start_line: sel.start_line,
+                                end_line: sel.end_line,
+                                text: sel.text,
+                            });
+                        }
+                    }
+                    self.tables.register(&request_id, &thread_id);
+                    match session.pipeline.send_request(args).await {
+                        Ok(result_rx) => {
+                            tokio::spawn(forward_terminal(
+                                request_id.clone(),
+                                thread_id,
+                                result_rx,
+                                Arc::clone(&self.sink),
+                                Arc::clone(&self.tables),
+                            ));
+                            true
+                        }
+                        Err(e) => {
+                            self.tables.forget_request(&request_id);
+                            let _ = reply.send(Err(e.to_string()));
+                            return;
+                        }
+                    }
+                }
+                None => false,
+            },
+        };
+        if !registered {
+            let _ = reply.send(Err("backend not connected".to_owned()));
+        } else {
+            let _ = reply.send(Ok(request_id));
+        }
+    }
+
+    async fn handle_cancel(
+        &mut self,
+        request_id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    ) {
+        let result = match self.mode {
+            BridgeMode::Mock => match self.mock.as_ref() {
+                Some(session) => {
+                    let thread = self.tables.thread_of(&request_id);
+                    if let Some(thread) = thread {
+                        session.cancelled.lock().unwrap().insert(request_id.clone());
+                        self.tables.finish_request(&request_id);
+                        self.sink.emit(
+                            EVENT_ERROR,
+                            json!({
+                                "requestId": request_id,
+                                "threadId": thread,
+                                "code": "cancelled",
+                                "message": "Request cancelled.",
+                            }),
+                        );
+                        Ok(())
+                    } else {
+                        Err(format!("unknown request id: {request_id}"))
+                    }
+                }
+                None => Err("backend not connected".to_owned()),
+            },
+            BridgeMode::Live => match self.live.as_ref() {
+                Some(session) => session
+                    .pipeline
+                    .cancel(&request_id)
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => Err("backend not connected".to_owned()),
+            },
+        };
+        let _ = reply.send(result);
+    }
+
+    async fn handle_get_cwd(
+        &mut self,
+        thread_id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    ) {
+        let result = match self.mode {
+            BridgeMode::Mock => {
+                // No backend to ask: answer with the mock workspace root on
+                // the same event contract.
+                self.sink.emit(
+                    EVENT_CWD_UPDATE,
+                    json!({
+                        "threadId": thread_id,
+                        "cwd": self.workspace_root.display().to_string(),
+                    }),
+                );
+                Ok(())
+            }
+            BridgeMode::Live => match self.live.as_ref() {
+                Some(session) => session
+                    .pipeline
+                    .get_cwd(wire_thread_id(&thread_id))
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => Err("backend not connected".to_owned()),
+            },
+        };
+        let _ = reply.send(result);
+    }
+
+    async fn handle_shutdown(&mut self, reply: oneshot::Sender<Result<(), String>>) {
+        let result = match self.mode {
+            BridgeMode::Mock => {
+                self.drop_mock("shutdown");
+                Ok(())
+            }
+            BridgeMode::Live => {
+                if self.live.is_none() {
+                    Err("backend not connected".to_owned())
+                } else {
+                    let outcome = self.drop_live(true).await;
+                    self.publish_ready(None);
+                    self.set_connection(connection::DISCONNECTED, Some("shutdown".to_owned()));
+                    outcome
+                }
+            }
+        };
+        let _ = reply.send(result);
+    }
+
+    async fn handle_reconnect(&mut self, reply: oneshot::Sender<Result<(), String>>) {
+        let result = match self.mode {
+            BridgeMode::Mock => {
+                self.drop_mock("reconnect");
+                self.start_mock();
+                Ok(())
+            }
+            BridgeMode::Live => {
+                // A reconnect tears the old connection down first; a shutdown
+                // failure there is diagnostics-only, the fresh connect decides
+                // the result.
+                if let Err(e) = self.drop_live(true).await {
+                    chibi_client::diag::append_client_event(format!(
+                        "bridge reconnect: old session shutdown failed: {e}"
+                    ));
+                }
+                match self.connect_live(connection::RECONNECTING).await {
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        let _ = reply.send(result);
+    }
+
+    /// Link-lost (section 9.4): the live reader died. Pending requests were
+    /// already resolved as lost by the pipeline's broken-pipe path (their
+    /// glue tasks emit `backend://error`); the bridge drops the dead session
+    /// and flips the connection state machine to `disconnected`.
+    async fn handle_link_lost(&mut self, reason: String) {
+        if self.live.is_some() {
+            // The child is already dead: no graceful reap, just teardown.
+            let _ = self.drop_live(false).await;
+            self.publish_ready(None);
+            self.set_connection(connection::DISCONNECTED, Some(reason));
+        }
+    }
+}
+
+async fn run_actor(mut actor: Actor) {
+    // First connect (mock boot or live spawn+handshake) before serving
+    // commands, so a racing send_request never races the handshake.
+    match actor.mode {
+        BridgeMode::Live => {
+            if let Err(e) = actor.connect_live(connection::CONNECTING).await {
+                chibi_client::diag::append_client_event(format!("bridge connect failed: {e}"));
+            }
+        }
+        BridgeMode::Mock => actor.start_mock(),
+    }
+
+    // Stall ticker (section 9.1): one watcher for all in-flight requests.
+    let ticker = tokio::spawn(stall_ticker(
+        Arc::clone(&actor.tables),
+        Arc::clone(&actor.sink),
+        actor.stall_timeout,
+    ));
+
+    while let Some(cmd) = actor.cmd_rx.recv().await {
+        match cmd {
+            BridgeCommand::Send { spec, reply } => {
+                actor.handle_send(spec, reply).await;
+            }
+            BridgeCommand::Cancel { request_id, reply } => {
+                actor.handle_cancel(request_id, reply).await;
+            }
+            BridgeCommand::GetCwd { thread_id, reply } => {
+                actor.handle_get_cwd(thread_id, reply).await;
+            }
+            BridgeCommand::Shutdown { reply } => {
+                actor.handle_shutdown(reply).await;
+            }
+            BridgeCommand::Reconnect { reply } => {
+                actor.handle_reconnect(reply).await;
+            }
+            BridgeCommand::LinkLost { reason } => {
+                actor.handle_link_lost(reason).await;
+            }
+        }
+    }
+    ticker.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Live session pumps
+// ---------------------------------------------------------------------------
+
+/// Spawn the session-scoped broadcast pumps. They subscribe before any
+/// request can be sent (the pipeline handle exists, the bridge actor has
+/// not returned from `connect_live` yet), making the TUI's
+/// subscribe-before-send glue rule structural. Returns the pump handles so
+/// a reconnect/shutdown can abort exactly the dead connection's pumps.
+fn spawn_live_pumps(
+    pipeline: &RequestPipeline,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+    cmd_tx: mpsc::Sender<BridgeCommand>,
+) -> Vec<JoinHandle<()>> {
+    vec![
+        status_pump(pipeline.subscribe_status(), sink.clone(), tables.clone()),
+        delta_pump(pipeline.subscribe_deltas(), sink.clone(), tables.clone()),
+        agent_pump(
+            pipeline.subscribe_agent_events(),
+            sink.clone(),
+            tables.clone(),
+        ),
+        message_pump(
+            pipeline.subscribe_background_messages(),
+            sink.clone(),
+            tables.clone(),
+        ),
+        cwd_pump(
+            pipeline.subscribe_cwd_updates(),
+            sink.clone(),
+            tables.clone(),
+        ),
+        global_error_pump(pipeline.subscribe_global_errors(), sink),
+        disconnect_pump(pipeline.subscribe_disconnects(), cmd_tx),
+    ]
+}
+
+/// Status frames carry only `request_id`; the bridge annotates the thread
+/// UUID from its table (section 3.1). Unknown ids cannot be routed and are
+/// skipped with a diagnostics trace.
+fn status_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::StatusUpdate>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    let request_id = update.request_id.0.clone();
+                    tables.note_activity(&request_id);
+                    let Some(thread_id) = tables.thread_of(&request_id) else {
+                        chibi_client::diag::append_client_event(format!(
+                            "status for unroutable request {request_id} dropped"
+                        ));
+                        continue;
+                    };
+                    sink.emit(
+                        EVENT_STATUS,
+                        json!({
+                            "requestId": request_id,
+                            "threadId": thread_id,
+                            "state": update.state.as_str(),
+                        }),
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Delta frames carry the wire `thread_id`; the bridge normalizes it to the
+/// thread UUID (section 3.2).
+fn delta_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::DeltaUpdate>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    tables.note_activity(&update.request_id);
+                    let Some(thread_id) = tables
+                        .thread_by_wire(update.thread_id)
+                        .or_else(|| tables.thread_of(&update.request_id))
+                    else {
+                        chibi_client::diag::append_client_event(format!(
+                            "delta for unroutable request {} dropped",
+                            update.request_id
+                        ));
+                        continue;
+                    };
+                    sink.emit(
+                        EVENT_DELTA,
+                        json!({
+                            "requestId": update.request_id,
+                            "threadId": thread_id,
+                            "text": update.text,
+                        }),
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Agent-event frames carry only `request_id` (section 8.1 feeds the
+/// subagent panel).
+fn agent_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::AgentEventUpdate>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    tables.note_activity(&update.request_id);
+                    let Some(thread_id) = tables.thread_of(&update.request_id) else {
+                        chibi_client::diag::append_client_event(format!(
+                            "agent_event for unroutable request {} dropped",
+                            update.request_id
+                        ));
+                        continue;
+                    };
+                    sink.emit(
+                        EVENT_AGENT_EVENT,
+                        no_nulls(json!({
+                            "requestId": update.request_id,
+                            "threadId": thread_id,
+                            "event": agent_kind_str(update.event),
+                            "active": update.active,
+                            "total": update.total,
+                            "name": update.name,
+                        })),
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Background continuation answers are thread-scoped (no request id); a
+/// wire id this session never minted (e.g. a scheduler delivery for an
+/// earlier app run) is forwarded without a threadId so the UI can park it.
+fn message_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::BackgroundMessageUpdate>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    let thread_id = tables.thread_by_wire(update.thread_id);
+                    sink.emit(
+                        EVENT_MESSAGE,
+                        no_nulls(json!({
+                            "threadId": thread_id,
+                            "content": update.content,
+                            "model": update.model,
+                            "provider": update.provider,
+                            "thoughts": update.thoughts,
+                        })),
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Effective-cwd updates are thread-scoped like background messages.
+fn cwd_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::CwdUpdateUpdate>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    let thread_id = tables.thread_by_wire(update.thread_id);
+                    sink.emit(
+                        EVENT_CWD_UPDATE,
+                        no_nulls(json!({
+                            "threadId": thread_id,
+                            "cwd": update.cwd,
+                        })),
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Global backend errors (`request_id: null`, section 9.4) fan out to the
+/// UI banner surface.
+fn global_error_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::GlobalErrorUpdate>,
+    sink: Arc<dyn EventSink>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    sink.emit(
+                        EVENT_BACKEND_ERROR,
+                        json!({
+                            "code": error_code_str(&update.code),
+                            "message": update.message,
+                        }),
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Link-lost watcher (section 9.4): forwards the pipeline's death signal
+/// into the bridge actor, which flips the connection state machine to
+/// `disconnected` (the state chibi-tui defined but never emitted).
+fn disconnect_pump(
+    mut rx: broadcast::Receiver<String>,
+    cmd_tx: mpsc::Sender<BridgeCommand>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok(reason) = rx.recv().await {
+            let _ = cmd_tx.send(BridgeCommand::LinkLost { reason }).await;
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Per-request terminal glue
+// ---------------------------------------------------------------------------
+
+/// Await one request's final outcome and forward EXACTLY one terminal
+/// event (`backend://result` or `backend://error`), then retire. Broken
+/// transports resolve here as lost requests (section 9.2: the notice is
+/// explicit, re-submit stays a user action).
+async fn forward_terminal(
+    request_id: String,
+    thread_id: String,
+    result_rx: oneshot::Receiver<Result<ServerMessage, BackendError>>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+) {
+    let outcome = match result_rx.await {
+        Ok(outcome) => outcome,
+        // The actor dropped the sender without resolving: treat it exactly like
+        // a broken transport, never like a silent success.
+        Err(_) => Err(BackendError::Broken(
+            "pipeline actor stopped before answering".to_owned(),
+        )),
+    };
+    tables.finish_request(&request_id);
+    let payload = match outcome {
+        Ok(ServerMessage::Result {
+            content,
+            model,
+            provider,
+            usage,
+            thoughts,
+            ..
+        }) => (
+            EVENT_RESULT,
+            no_nulls(json!({
+                "requestId": request_id,
+                "threadId": thread_id,
+                "content": content,
+                "model": model,
+                "provider": provider,
+                "usage": usage.map(usage_json),
+                "thoughts": thoughts,
+            })),
+        ),
+        // Cannot happen (the pipeline resolves requests only with Result
+        // or Error); kept loud rather than silent for protocol growth.
+        Ok(other) => (
+            EVENT_ERROR,
+            json!({
+                "requestId": request_id,
+                "threadId": thread_id,
+                "code": "client_error",
+                "message": format!("unexpected terminal frame: {other:?}"),
+            }),
+        ),
+        Err(BackendError::RequestFailed { code, message, .. }) => (
+            EVENT_ERROR,
+            json!({
+                "requestId": request_id,
+                "threadId": thread_id,
+                "code": error_code_str(&code),
+                "message": message,
+            }),
+        ),
+        Err(BackendError::Broken(reason)) => (
+            EVENT_ERROR,
+            json!({
+                "requestId": request_id,
+                "threadId": thread_id,
+                "code": "connection_lost",
+                "message": reason,
+            }),
+        ),
+        Err(e) => (
+            EVENT_ERROR,
+            json!({
+                "requestId": request_id,
+                "threadId": thread_id,
+                "code": "client_error",
+                "message": e.to_string(),
+            }),
+        ),
+    };
+    sink.emit(payload.0, payload.1);
+}
+
+// ---------------------------------------------------------------------------
+// Mock session pump
+// ---------------------------------------------------------------------------
+
+/// Translate the `MockBackend`'s event stream onto the same wire contract
+/// the live pumps produce. Results for client-cancelled ids are swallowed
+/// (the cancel already emitted the terminal error; mock latency means the
+/// canned reply may still be in flight).
+async fn mock_pump(
+    mut rx: mpsc::Receiver<BackendEvent>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+    cancelled: Arc<Mutex<HashSet<String>>>,
+) {
+    while let Some(event) = rx.recv().await {
+        match event {
+            BackendEvent::Queued { request_id, .. } => {
+                tables.note_activity(&request_id);
+                let Some(thread_id) = tables.thread_of(&request_id) else {
+                    continue;
+                };
+                sink.emit(
+                    EVENT_STATUS,
+                    json!({
+                        "requestId": request_id,
+                        "threadId": thread_id,
+                        "state": StatusState::Queued.as_str(),
+                    }),
+                );
+            }
+            BackendEvent::Running { request_id, .. } => {
+                tables.note_activity(&request_id);
+                let Some(thread_id) = tables.thread_of(&request_id) else {
+                    continue;
+                };
+                sink.emit(
+                    EVENT_STATUS,
+                    json!({
+                        "requestId": request_id,
+                        "threadId": thread_id,
+                        "state": StatusState::Running.as_str(),
+                    }),
+                );
+            }
+            BackendEvent::Result {
+                request_id,
+                markdown,
+                model,
+                thoughts,
+                ..
+            } => {
+                tables.finish_request(&request_id);
+                if cancelled.lock().unwrap().contains(&request_id) {
+                    continue;
+                }
+                let Some(thread_id) = tables.thread_of(&request_id) else {
+                    continue;
+                };
+                sink.emit(
+                    EVENT_RESULT,
+                    no_nulls(json!({
+                        "requestId": request_id,
+                        "threadId": thread_id,
+                        "content": markdown,
+                        "model": model,
+                        "thoughts": thoughts,
+                    })),
+                );
+            }
+            // The mock never emits the remaining variants; tolerate any
+            // future addition without crashing the dev session.
+            other => {
+                chibi_client::diag::append_client_event(format!(
+                    "mock event not mapped: {other:?}"
+                ));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stall ticker (section 9.1)
+// ---------------------------------------------------------------------------
+
+/// Watch every in-flight request's activity clock. Once no
+/// status/delta/agent_event frame arrived for `timeout` (default 30 s), emit
+/// one `backend://connection` stalled advisory naming the request; the
+/// advisory clears on the next activity. Warning only: silence is legal
+/// during long tool calls, so no request is ever auto-cancelled here.
+async fn stall_ticker(tables: Arc<Tables>, sink: Arc<dyn EventSink>, timeout: Duration) {
+    let tick = timeout
+        .div_f64(4.0)
+        .clamp(Duration::from_millis(100), Duration::from_secs(1));
+    let mut interval = tokio::time::interval(tick);
+    loop {
+        interval.tick().await;
+        let mut stalled = Vec::new();
+        {
+            let now = Instant::now();
+            let mut guard = tables.activity.lock().unwrap();
+            for (request_id, entry) in guard.iter_mut() {
+                let idle = now.saturating_duration_since(entry.last_activity);
+                if idle >= timeout && !entry.stalled {
+                    entry.stalled = true;
+                    stalled.push((request_id.clone(), idle));
+                }
+            }
+        }
+        for (request_id, idle) in stalled {
+            let thread_id = tables.thread_of(&request_id).unwrap_or_default();
+            // `detail` stays a string for every connection state (a frontend
+            // type may render it verbatim); the machine-readable bits ride
+            // alongside as explicit fields.
+            sink.emit(
+                EVENT_CONNECTION,
+                json!({
+                    "state": connection::STALLED,
+                    "detail": format!(
+                        "no output for {:.1}s while the request was running",
+                        idle.as_secs_f64()
+                    ),
+                    "requestId": request_id,
+                    "threadId": thread_id,
+                    "idleSeconds": idle.as_secs_f64(),
+                }),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Resolve the backend binary exactly like the pipeline's spawn argv
+/// (§5.2 order: `CHIBI_BACKEND_BIN` → persisted `backend.json` → PATH
+/// lookup). The bridge needs it only to derive the PATH-prepend directory.
+fn resolved_backend_bin() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("CHIBI_BACKEND_BIN")
+        && !value.is_empty()
+    {
+        return Some(PathBuf::from(value));
+    }
+    chibi_client::backend_store::load_backend_path()
+}
+
+/// Serialize optional payload fields away: `null` values never reach the
+/// webview; the frontend treats absent keys as "not present".
+pub(crate) fn no_nulls(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter_map(|(k, v)| match no_nulls(v) {
+                    Value::Null => None,
+                    cleaned => Some((k, cleaned)),
+                })
+                .collect::<Map<String, Value>>(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(no_nulls).collect()),
+        other => other,
+    }
+}
+
+fn usage_json(usage: Usage) -> Value {
+    json!({
+        "inputTokens": usage.input_tokens,
+        "outputTokens": usage.output_tokens,
+        "contextWindow": usage.context_window,
+    })
+}
+
+fn agent_kind_str(kind: AgentEventKind) -> &'static str {
+    kind.as_str()
+}
+
+/// Wire form of an [`ErrorCode`] (snake_case string, parsed opaquely by the
+/// frontend per research gap #8: unknown codes must still display).
+fn error_code_str(code: &ErrorCode) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The masked-hash construction is byte-identical to chibi-tui's
+    /// `live::wire_thread_id` (deterministic `DefaultHasher`, sign bit
+    /// masked): pinned by a known answer so an accidental drift shows up.
+    #[test]
+    fn wire_thread_id_matches_tui_construction() {
+        let uuid = "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071";
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        uuid.hash(&mut hasher);
+        let expected = (hasher.finish() & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+        assert_eq!(wire_thread_id(uuid), expected);
+        // Same UUID → same wire id (stability is the whole point).
+        assert_eq!(wire_thread_id(uuid), wire_thread_id(uuid));
+        // Non-negative per the backend's `thread_id >= 0` validation.
+        assert!(wire_thread_id(uuid) >= 0);
+    }
+
+    /// The command layer passes the flat `invoke("send_request", …)` object
+    /// straight into this type, so its wire shape is the frontend contract:
+    /// camelCase keys, thread id included, editor context optional.
+    #[test]
+    fn send_request_spec_accepts_the_flat_invoke_shape() {
+        let spec: SendRequestSpec = serde_json::from_value(json!({
+            "prompt": "Explain this.",
+            "threadId": "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071",
+            "workspaceRoot": "/tmp/project",
+            "editorContext": {
+                "activeFile": "src/main.rs",
+                "languageId": "rust",
+                "cursorPosition": { "line": 3, "character": 7 },
+                "selection": { "startLine": 3, "endLine": 4, "text": "let x" }
+            }
+        }))
+        .expect("flat invoke shape deserializes");
+        assert_eq!(spec.thread_id, "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071");
+        assert_eq!(spec.workspace_root.as_deref(), Some("/tmp/project"));
+        let context = spec.editor_context.expect("editor context");
+        assert_eq!(context.active_file.as_deref(), Some("src/main.rs"));
+        assert_eq!(context.cursor_position.map(|c| c.line), Some(3));
+
+        // The minimal shape is prompt + threadId: everything else is optional.
+        let minimal: SendRequestSpec =
+            serde_json::from_value(json!({ "prompt": "hi", "threadId": "t" }))
+                .expect("minimal invoke shape deserializes");
+        assert!(minimal.workspace_root.is_none());
+        assert!(minimal.editor_context.is_none());
+    }
+
+    /// Optional payload fields are omitted, never emitted as `null` — the
+    /// rule applies to object keys, at any depth. Array elements stay verbatim
+    /// (an intentional `null` inside a list is data, not an absent field).
+    #[test]
+    fn no_nulls_strips_optional_object_fields() {
+        let payload = no_nulls(json!({
+            "a": 1,
+            "b": null,
+            "c": { "d": null, "e": "x" },
+            "f": [ { "g": null, "h": 2 }, null, 3 ],
+        }));
+        assert_eq!(
+            payload,
+            json!({ "a": 1, "c": { "e": "x" }, "f": [ { "h": 2 }, null, 3 ] })
+        );
+    }
+
+    /// Error codes keep their snake_case wire form (the frontend parses
+    /// them opaquely; `cancelled` renders as a clean "Cancelled").
+    #[test]
+    fn error_code_str_is_snake_case() {
+        assert_eq!(error_code_str(&ErrorCode::Cancelled), "cancelled");
+        assert_eq!(error_code_str(&ErrorCode::BackendError), "backend_error");
+        assert_eq!(
+            error_code_str(&ErrorCode::UnsupportedProtocolVersion),
+            "unsupported_protocol_version"
+        );
+    }
+}

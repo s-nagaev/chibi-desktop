@@ -342,10 +342,15 @@ dependencies = [
 name = "chibi-desktop"
 version = "0.1.0"
 dependencies = [
+ "chibi-client",
+ "chibi-protocol",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -56,6 +56,26 @@ declared in the handshake):
                          MARKDOWN document: a complete fenced code block
                          early, then an open fence as the in-progress tail
                          (drives the incremental md stream renderer)
+
+Desktop-bridge behaviour flags (frames added alongside the base behaviour;
+cwd_update additionally requires the matching client capability declared in
+the handshake):
+
+``--with-cwd-update``    after the result frame, emit one ``cwd_update``
+                         frame for the request's thread (thread-scoped,
+                         no request id) when the handshake declared
+                         ``capabilities.cwd_updates``; drives the desktop
+                         bridge's cwd event mapping
+
+A ``get_cwd`` request is always answered with a ``cwd_update`` frame for its
+thread when the handshake declared ``capabilities.cwd_updates`` (no flag
+needed: that is the protocol's catch-up path), and with the global
+``unknown_message`` error otherwise.
+``--with-global-error``  one ``error`` frame with ``request_id: null``
+                         (global backend-level error, no capability gate)
+                         is emitted mid-turn after the statuses; drives the
+                         desktop bridge's ``backend://backend_error``
+                         mapping (design-doc section 9.4)
 """
 
 from __future__ import annotations
@@ -120,6 +140,13 @@ BACKGROUND_MESSAGE_THOUGHTS = (
 USAGE_INPUT_TOKENS = 18432
 USAGE_OUTPUT_TOKENS = 512
 USAGE_CONTEXT_WINDOW = 131072
+
+
+# Effective cwd reported by --with-cwd-update frames (deterministic).
+CWD_UPDATE_VALUE = "/home/dev/chibi"
+# Global error payload emitted by --with-global-error mid-turn.
+GLOBAL_ERROR_CODE = "backend_error"
+GLOBAL_ERROR_MESSAGE = "overloaded"
 
 
 def cap_thoughts(thoughts: str) -> str:
@@ -258,6 +285,19 @@ def main() -> int:
         "fenced code block early, then an OPEN fence as the in-progress "
         "tail (exercises incremental md rendering of completed blocks)",
     )
+    parser.add_argument(
+        "--with-cwd-update",
+        action="store_true",
+        help="after the result frame, emit one cwd_update frame for the "
+        "request's thread when the client opted in via "
+        "capabilities.cwd_updates (desktop bridge cwd event mapping)",
+    )
+    parser.add_argument(
+        "--with-global-error",
+        action="store_true",
+        help="emit one global error frame (request_id: null) mid-turn, "
+        "after the statuses (desktop bridge backend_error event mapping)",
+    )
     args = parser.parse_args()
     if args.usage_windowless:
         args.with_usage = True
@@ -276,6 +316,7 @@ def main() -> int:
     caps_subagents = False
     caps_background_messages = False
     caps_streaming = False
+    caps_cwd_updates = False
     # thread id of the latest request, used by the --with-background-message
     # continuation timer (the frame carries no request id, only the thread)
     last_request_thread = None
@@ -363,9 +404,47 @@ def main() -> int:
             frame["thoughts"] = BACKGROUND_MESSAGE_THOUGHTS
         emit(frame)
 
+    def emit_cwd_update_for(thread_id) -> None:
+        emit(
+            {
+                "type": "cwd_update",
+                "thread_id": thread_id,
+                "cwd": CWD_UPDATE_VALUE,
+            }
+        )
+
+    def emit_cwd_update() -> None:
+        if last_request_thread is None:
+            return
+        if not caps_cwd_updates:
+            return
+        emit_cwd_update_for(last_request_thread)
+
+    def handle_get_cwd(obj) -> None:
+        """Protocol v1 ``get_cwd``: re-emit one thread's working directory.
+
+        Gated on ``capabilities.cwd_updates`` from the handshake, like the real
+        backend: a client that did not opt in gets the same global
+        ``unknown_message`` error (which the reader tolerates) instead of a
+        frame it never asked for.
+        """
+        if not caps_cwd_updates:
+            emit(
+                {
+                    "type": "error",
+                    "request_id": None,
+                    "code": "unknown_message",
+                    "message": "Unknown message type: get_cwd.",
+                }
+            )
+            return
+        thread_id = obj.get("thread_id")
+        if isinstance(thread_id, int):
+            emit_cwd_update_for(thread_id)
+
     def handle_initialize(obj) -> None:
         nonlocal initialized, caps_thoughts, caps_subagents
-        nonlocal caps_background_messages, caps_streaming
+        nonlocal caps_background_messages, caps_streaming, caps_cwd_updates
         version = obj.get("protocol_version")
         if version != 1:
             emit(
@@ -387,6 +466,7 @@ def main() -> int:
         caps_subagents = caps.get("subagents") is True
         caps_background_messages = caps.get("background_messages") is True
         caps_streaming = caps.get("streaming") is True
+        caps_cwd_updates = caps.get("cwd_updates") is True
 
         emit(ready_frame())
         if args.garbage_on_start:
@@ -530,6 +610,18 @@ def main() -> int:
         if args.crash_after_running:
             sys.stdout.flush()
             os._exit(69)
+        if args.with_global_error:
+            # Global backend-level error (request_id: null): must fan out to
+            # the desktop bridge's backend_error surface without resolving
+            # the request (design-doc section 9.4).
+            emit(
+                {
+                    "type": "error",
+                    "request_id": None,
+                    "code": GLOBAL_ERROR_CODE,
+                    "message": GLOBAL_ERROR_MESSAGE,
+                }
+            )
         if args.with_unknown_frame:
             emit(
                 {
@@ -587,6 +679,11 @@ def main() -> int:
             timer.daemon = True
             finish_timers.append(timer)
             timer.start()
+        if args.with_cwd_update and caps_cwd_updates:
+            timer = threading.Timer(0.45, emit_cwd_update)
+            timer.daemon = True
+            finish_timers.append(timer)
+            timer.start()
         if args.late_finish and caps_subagents:
             schedule_late_finishes(request_id)
 
@@ -638,6 +735,8 @@ def main() -> int:
                 handle_request(obj)
             elif message_type == "cancel":
                 handle_cancel(obj)
+            elif message_type == "get_cwd":
+                handle_get_cwd(obj)
             elif message_type == "shutdown":
                 sys.stdout.flush()
                 return 0
