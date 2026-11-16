@@ -16,10 +16,10 @@ const SEED_SETTINGS = {
   window: { width: 1280, height: 800, maximized: false },
 };
 
-function seededState(): ChatState {
+function seededState(ready: { models: boolean } = { models: false }): ChatState {
   mock()
     .respond('get_connection_state', { state: 'connected', mock: true })
-    .respond('get_ready_info', { protocolVersion: 1, commands: [] })
+    .respond('get_ready_info', { protocolVersion: 1, commands: [], models: ready.models })
     .respond('get_app_settings', SEED_SETTINGS)
     .respond('thread_list', []);
   const state = new ChatState();
@@ -58,23 +58,27 @@ describe('ChatState streaming lifecycle', () => {
       requestId: 'r-1',
       threadId: state.threadId,
       content: 'Hello, world.',
-      model: 'claude-opus-4-6',
+      model: 'glm-5.3-flash',
       usage: { inputTokens: 23_000, outputTokens: 120, contextWindow: 200_000 },
     });
     await send;
     flushSync();
 
     expect(assistant?.content).toBe('Hello, world.');
-    expect(assistant?.model).toBe('claude-opus-4-6');
+    expect(assistant?.model).toBe('glm-5.3-flash');
     expect(assistant?.streaming).toBe(false);
     expect(state.inFlight).toBe(false);
     expect(state.lastUsage?.inputTokens).toBe(23_000);
+    // The result frame's model is the id the backend ran: the selector follows
+    // it, so the persisted lastModel stays in the same id space.
+    expect(state.model).toBe('glm-5.3-flash');
 
     // Thread persisted after the terminal frame.
     const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
     const stored = (save?.args as { thread: StoredThread }).thread;
     expect(stored.messages.map((m) => m.role)).toEqual(['user', 'assistant']);
     expect(stored.messages[1].content).toBe('Hello, world.');
+    expect(stored.lastModel).toBe('glm-5.3-flash');
   });
 
   it('marks the request failed on backend://error and renders cancelled cleanly', async () => {
@@ -316,5 +320,131 @@ describe('attach lifecycle', () => {
     mock().emit('backend://message', { threadId: state.threadId, content: 'once' });
     expect(state.messages).toHaveLength(1);
     vi.restoreAllMocks();
+  });
+});
+
+/** `list_models` calls so far (the transport singleton outlives one test). */
+function listModelsCalls(): number {
+  return mock().invocations.filter((i) => i.cmd === 'list_models').length;
+}
+
+const CATALOG = {
+  models: [
+    {
+      name: 'glm-5.3-flash',
+      provider: 'Melious',
+      displayName: 'GLM 5.3 Flash',
+      active: true,
+      imageGeneration: false,
+    },
+    {
+      name: 'deepseek-v4.1-flash',
+      provider: 'Melious',
+      displayName: 'DeepSeek 4.1 Flash',
+      active: false,
+      imageGeneration: false,
+    },
+  ],
+  default: { provider: 'Melious', model: 'glm-5.3-flash' },
+};
+
+describe('Model catalog (capability-gated)', () => {
+  it('fetches the catalog when the ready frame advertises the capability', async () => {
+    const state = seededState({ models: true });
+    mock().respond('list_models', CATALOG);
+    state.attach();
+
+    await vi.waitFor(() => expect(state.modelsLoaded).toBe(true));
+    expect(state.models.map((m) => m.name)).toEqual(['glm-5.3-flash', 'deepseek-v4.1-flash']);
+    const call = mock().invocations.filter((i) => i.cmd === 'list_models').pop();
+    // The catalog is asked for the thread the UI has open.
+    expect(call?.args).toEqual({ threadId: state.threadId });
+  });
+
+  it('never calls list_models when the capability is absent', async () => {
+    const baseline = listModelsCalls();
+    const state = seededState({ models: false });
+    state.attach();
+
+    await vi.waitFor(() => expect(state.modelsLoaded).toBe(true));
+    expect(state.models).toEqual([]);
+    expect(listModelsCalls()).toBe(baseline);
+  });
+
+  it('retries once the ready event reports the capability', async () => {
+    // The first attempt races the handshake and sees no ready info...
+    const baseline = listModelsCalls();
+    const state = seededState({ models: false });
+    state.attach();
+    await vi.waitFor(() => expect(state.modelsLoaded).toBe(true));
+    expect(listModelsCalls()).toBe(baseline);
+
+    // ...then the ready frame arrives advertising the catalog.
+    mock()
+      .respond('get_ready_info', { protocolVersion: 1, commands: [], models: true })
+      .respond('list_models', CATALOG);
+    mock().emit('backend://ready', {
+      protocolVersion: 1,
+      commands: [],
+      models: true,
+    });
+    await vi.waitFor(() => expect(state.models).toHaveLength(2));
+  });
+
+  it('adopts a catalog pushed on backend://models', () => {
+    const state = seededState();
+    state.attach();
+    mock().emit('backend://models', CATALOG);
+    flushSync();
+    expect(state.models).toHaveLength(2);
+    expect(state.modelsLoaded).toBe(true);
+  });
+});
+
+describe('Model selection on the wire', () => {
+  it('carries the selected model id on send_request', async () => {
+    const state = seededState();
+    mock()
+      .respond('send_request', { requestId: 'r-sel' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    state.model = 'deepseek-v4.1-flash';
+    await state.sendUserMessage('run on the cheap model');
+
+    const send = mock().invocations.filter((i) => i.cmd === 'send_request').pop();
+    expect((send?.args as { model: string | null }).model).toBe('deepseek-v4.1-flash');
+    const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+    expect((save?.args as { thread: StoredThread }).thread.lastModel).toBe('deepseek-v4.1-flash');
+  });
+
+  it('sends null when nothing is selected (backend default)', async () => {
+    const state = seededState();
+    mock()
+      .respond('send_request', { requestId: 'r-def' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    await state.sendUserMessage('default please');
+
+    const send = mock().invocations.filter((i) => i.cmd === 'send_request').pop();
+    expect((send?.args as { model: string | null }).model).toBeNull();
+  });
+
+  it('keeps a stored lastModel the catalog does not carry', async () => {
+    const state = seededState({ models: true });
+    mock()
+      .respond('list_models', CATALOG)
+      .respond('get_cwd', undefined)
+      .respond('thread_load', {
+        id: 'thread-old',
+        title: 'Old chat',
+        createdAt: 1_000,
+        messages: [],
+        lastModel: 'retired-model',
+      });
+    state.attach();
+    await vi.waitFor(() => expect(state.modelsLoaded).toBe(true));
+
+    await state.openThread('thread-old');
+    // Not silently reset to the default: the unknown id stays selected.
+    expect(state.model).toBe('retired-model');
+    expect(state.models.some((m) => m.name === 'retired-model')).toBe(false);
   });
 });

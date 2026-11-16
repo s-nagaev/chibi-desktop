@@ -3,9 +3,12 @@
    * Composer (mockup `.composer`): auto-growing textarea, slash-command popup
    * with keyboard completion, model selector, context meter and send.
    * Backend-advertised commands gate the popup (design-doc §3.3); dispatch
-   * goes through the chat chat (ordinary prompts, local `/clear`).
+   * goes through the chat chat (ordinary prompts, local `/clear`). The model
+   * list is the backend catalog the screen passes down (never a local list).
    */
   import { ModelSelector } from '../../components';
+  import { toModelOptions } from '../../components/modelOptions';
+  import type { ModelEntry } from '../../transport/types';
   import type { ChatState } from './state.svelte';
   import { isLocalCommand, matchSlashCommands, parseSlash, SLASH_COMMANDS } from './slash';
 
@@ -15,7 +18,7 @@
     advertised = [],
   }: {
     chat: ChatState;
-    models?: string[];
+    models?: ModelEntry[];
     advertised?: string[];
   } = $props();
 
@@ -29,10 +32,11 @@
   const popupOpen = $derived(!dismissed && matches.length > 0 && value.startsWith('/'));
   const sendDisabled = $derived(value.trim().length === 0);
 
-  // Default option list when no caller-provided model source exists; the
-  // model registry itself is lane-external (see report follow-up).
-  const modelOptions = $derived(
-    models.length > 0 ? models : ['claude-opus-4-6', 'claude-sonnet-4-5', 'claude-haiku-4-5'],
+  /** value = model id, label = display name; an unknown stored id stays. */
+  const modelOptions = $derived(toModelOptions(models, chat.model));
+  /** Honest selector state: loading, ready, or no catalog to offer. */
+  const modelsState = $derived(
+    !chat.modelsLoaded ? 'loading' : modelOptions.length > 0 ? 'ready' : 'unsupported',
   );
 
   function autoGrow(): void {
@@ -134,8 +138,14 @@
       oninput={autoGrow}
       onkeydown={onKeydown}
     ></textarea>
-    <div class="composer-row">
-      <ModelSelector bind:value={chat.model} options={modelOptions} label="Model" id="composer-model-select" />
+    <div class="composer-row" data-testid="composer-models" data-models-state={modelsState}>
+      <ModelSelector
+        bind:value={chat.model}
+        options={modelOptions}
+        label="Model"
+        id="composer-model-select"
+        disabled={modelOptions.length === 0}
+      />
       {#if chat.lastUsage}
         <span class="context-meter" data-testid="context-meter">
           <b>{Math.max(1, Math.round((chat.lastUsage.inputTokens ?? 0) / 1000))}k</b>

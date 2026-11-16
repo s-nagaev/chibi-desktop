@@ -14,6 +14,8 @@ import {
   EVENT_DELTA,
   EVENT_ERROR,
   EVENT_MESSAGE,
+  EVENT_MODELS,
+  EVENT_READY,
   EVENT_RESULT,
   EVENT_STATUS,
   asCmdError,
@@ -21,6 +23,8 @@ import {
 import type {
   AgentEventEvent,
   ChibiTransport,
+  ModelEntry,
+  ReadyInfo,
   StoredMessage,
   StoredThread,
   UsageWire,
@@ -68,8 +72,16 @@ export class ChatState {
   threadId = $state('');
   threadCreatedAt = $state(0);
   messages = $state<ChatMessage[]>([]);
-  /** Model picked in the composer selector (UI state; no v1 wire field). */
+  /**
+   * Model selected in the composer (UI state; no v1 wire field). Always the
+   * model **id** (`ModelEntry.name`), the single id space shared with
+   * `thread_save(lastModel)` and the result frame's `model`.
+   */
   model = $state<string | undefined>(undefined);
+  /** Backend-advertised model catalog (`list_models` / `backend://models`). */
+  models = $state<ModelEntry[]>([]);
+  /** The catalog fetch has settled (loaded, refused or failed). */
+  modelsLoaded = $state(false);
   /** Working directory shown in the topbar chip (`backend://cwd_update`). */
   cwd = $state<string | null>(null);
   /** Last `result` usage, for the context meter. */
@@ -89,6 +101,7 @@ export class ChatState {
   /** Deltas that raced ahead of the `send_request` ack. */
   private orphanDeltas = new Map<string, string[]>();
   private unlisten: (() => void)[] = [];
+  private modelsFetching = false;
 
   constructor(private readonly client: ChibiTransport = transport) {}
 
@@ -109,6 +122,9 @@ export class ChatState {
     on(EVENT_AGENT_EVENT, (e) => this.onAgentEvent(e));
     on(EVENT_CONNECTION, (e) => this.onConnection(e));
     on(EVENT_CWD_UPDATE, (e) => this.onCwdUpdate(e));
+    on(EVENT_MODELS, (e) => this.onModels(e));
+    on(EVENT_READY, (e) => this.onReady(e));
+    void this.refreshModels();
     return () => this.detach();
   }
 
@@ -184,6 +200,35 @@ export class ChatState {
     this.newThread();
   }
 
+  /**
+   * Load the model catalog. Capability-gated (T4): the backend only answers a
+   * `models` frame when its ready handshake advertised `capabilities.models`,
+   * so an unadvertised backend is never asked, and the selector stays empty
+   * instead. Best effort: a failure leaves an empty catalog, no UI error.
+   */
+  async refreshModels(): Promise<void> {
+    if (this.modelsFetching) return;
+    this.modelsFetching = true;
+    try {
+      const ready: ReadyInfo | null = await this.client.invoke('get_ready_info');
+      if (ready?.models !== true) {
+        this.models = [];
+        this.modelsLoaded = true;
+        return;
+      }
+      const catalog = await this.client.invoke('list_models', {
+        threadId: this.threadId === '' ? null : this.threadId,
+      });
+      this.models = catalog.models;
+      this.modelsLoaded = true;
+    } catch {
+      this.models = [];
+      this.modelsLoaded = true;
+    } finally {
+      this.modelsFetching = false;
+    }
+  }
+
   async sendUserMessage(prompt: string): Promise<void> {
     const text = prompt.trim();
     if (text.length === 0) return;
@@ -221,6 +266,8 @@ export class ChatState {
       ack = await this.client.invoke('send_request', {
         prompt: text,
         threadId: this.threadId,
+        // No selection keeps the backend default (the frame omits the field).
+        model: this.model ?? null,
       });
     } catch (err) {
       assistantRef.streaming = false;
@@ -307,6 +354,9 @@ export class ChatState {
     if (!found) return;
     found.message.content = event.content;
     found.message.model = event.model;
+    // The result frame names the model the backend actually ran, which is the
+    // id the selector shows: keep the single id space (and `lastModel`) in it.
+    if (event.model !== undefined) this.model = event.model;
     found.message.streaming = false;
     this.pending.delete(event.requestId);
     this.syncInFlight();
@@ -393,6 +443,17 @@ export class ChatState {
     this.cwd = event.cwd;
   }
 
+  /** A re-fetch (`list_models`) fans the same catalog out as this event. */
+  private onModels(event: { models: ModelEntry[] }): void {
+    this.models = event.models;
+    this.modelsLoaded = true;
+  }
+
+  /** The catalog became available after the first attempt missed it. */
+  private onReady(event: ReadyInfo): void {
+    if (event.models && this.models.length === 0) void this.refreshModels();
+  }
+
   // ------------------------------------------------------------------
   // Persistence + internals
   // ------------------------------------------------------------------
@@ -411,7 +472,12 @@ export class ChatState {
   }
 
   private newThreadIfNeeded(): void {
-    if (this.threadId === '') this.newThread();
+    if (this.threadId !== '') return;
+    // The screen starts with no thread id: creating the implicit thread for
+    // the first send must not discard a model picked before that send.
+    const selected = this.model;
+    this.newThread();
+    this.model = selected;
   }
 
   toStoredMessage(message: ChatMessage): StoredMessage {

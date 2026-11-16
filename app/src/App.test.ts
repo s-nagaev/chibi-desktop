@@ -28,27 +28,32 @@ const SHELL_SETTINGS = {
 };
 
 describe('ModelSelector', () => {
-  it('renders the options and reports the selection back through $bindable', () => {
-    const seen: string[] = [];
+  it('renders {value,label} options and reports the selected model id back', () => {
+    const seen: (string | undefined)[] = [];
     const instance = mount(ModelSelectorHarness, {
       target: target(),
       props: {
-        options: ['claude-haiku-4-5', 'glm-5.3 (melious)'],
-        onValue: (value: string) => seen.push(value),
+        options: [
+          { value: 'glm-5.3-flash', label: 'GLM 5.3 Flash' },
+          { value: 'deepseek-v4.1-flash', label: 'DeepSeek 4.1 Flash' },
+        ],
+        onValue: (value) => seen.push(value),
       },
     });
     flushSync();
 
     const select = document.body.querySelector('select.model-select') as HTMLSelectElement;
     expect(select).not.toBeNull();
-    expect(select.value).toBe('claude-haiku-4-5');
+    // The wire value is the model id; the rendered text is the display name.
+    expect(select.value).toBe('glm-5.3-flash');
+    expect(select.options[0].textContent).toBe('GLM 5.3 Flash');
     expect(select.options.length).toBe(2);
-    expect(seen).toEqual(['claude-haiku-4-5']);
+    expect(seen).toEqual(['glm-5.3-flash']);
 
-    select.value = 'glm-5.3 (melious)';
+    select.value = 'deepseek-v4.1-flash';
     select.dispatchEvent(new Event('change', { bubbles: true }));
     flushSync();
-    expect(seen[seen.length - 1]).toBe('glm-5.3 (melious)');
+    expect(seen[seen.length - 1]).toBe('deepseek-v4.1-flash');
 
     unmount(instance);
   });
@@ -58,7 +63,7 @@ describe('App shell (UI-level, over MockTransport)', () => {
   it('navigates between the three stub screens over scripted bridge state', async () => {
     mock()
       .respond('get_connection_state', { state: 'connected', mock: true })
-      .respond('get_ready_info', { protocolVersion: 1, commands: [] })
+      .respond('get_ready_info', { protocolVersion: 1, commands: [], models: false })
       .respond('get_app_settings', SHELL_SETTINGS);
 
     const instance = mount(App, { target: target() });
@@ -71,8 +76,10 @@ describe('App shell (UI-level, over MockTransport)', () => {
       expect(pill?.textContent).toContain('mock');
     });
 
-    // Chat is the landing screen.
+    // Chat is the landing screen and the model selector is the composer's;
+    // the shell itself holds no model list.
     expect(document.body.querySelector('[data-testid="chat-screen"]')).not.toBeNull();
+    expect(document.body.querySelector('select#composer-model-select')).not.toBeNull();
 
     // Hash navigation to settings.
     window.location.hash = '#/settings';
@@ -80,9 +87,6 @@ describe('App shell (UI-level, over MockTransport)', () => {
     flushSync();
     expect(document.body.querySelector('[data-testid="settings-screen"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="chat-screen"]')).toBeNull();
-
-    // The model selector is present in the shell footer.
-    expect(document.body.querySelector('select.model-select')).not.toBeNull();
 
     unmount(instance);
   });

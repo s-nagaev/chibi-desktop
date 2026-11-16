@@ -18,7 +18,7 @@ describe('ConnectionStore', () => {
     const { transport, store } = await fresh();
     transport
       .respond('get_connection_state', { state: 'connected', mock: false })
-      .respond('get_ready_info', { protocolVersion: 1, commands: ['/model'] });
+      .respond('get_ready_info', { protocolVersion: 1, commands: ['/model'], models: true });
 
     await store.init();
     expect(store.connection.state).toBe('connected');
@@ -28,8 +28,8 @@ describe('ConnectionStore', () => {
     expect(store.connection.state).toBe('disconnected');
     expect(store.connection.detail).toBe('backend exited');
 
-    transport.emit('backend://ready', { protocolVersion: 1, commands: [] });
-    expect(store.ready).toEqual({ protocolVersion: 1, commands: [] });
+    transport.emit('backend://ready', { protocolVersion: 1, commands: [], models: true });
+    expect(store.ready).toEqual({ protocolVersion: 1, commands: [], models: true });
   });
 
   it('falls back to defaults when the shell has no bridge state', async () => {
@@ -43,8 +43,8 @@ describe('ConnectionStore', () => {
     expect(store.connection.mock).toBeFalsy();
     expect(store.ready).toBeNull();
 
-    transport.emit('backend://ready', { protocolVersion: 1, commands: [] });
-    expect(store.ready).toEqual({ protocolVersion: 1, commands: [] });
+    transport.emit('backend://ready', { protocolVersion: 1, commands: [], models: true });
+    expect(store.ready).toEqual({ protocolVersion: 1, commands: [], models: true });
   });
 
   it('subscribes before seeding so no event is missed between the two', async () => {
@@ -65,7 +65,7 @@ describe('ConnectionStore', () => {
       .respond('get_connection_state', { state: 'connecting', mock: false })
       .respond('get_ready_info', null);
     await store.init();
-    transport.emit('backend://ready', { serverVersion: '1.2.3', protocolVersion: 1, commands: [] });
+    transport.emit('backend://ready', { serverVersion: '1.2.3', protocolVersion: 1, commands: [], models: false });
     expect(store.ready?.serverVersion).toBe('1.2.3');
   });
 });

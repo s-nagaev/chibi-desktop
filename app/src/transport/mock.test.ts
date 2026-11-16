@@ -40,7 +40,7 @@ describe('MockTransport', () => {
 
   it('resolves invoke with the scripted value', async () => {
     const transport = await freshTransport();
-    const ready = { protocolVersion: 1, commands: ['/model'] };
+    const ready = { protocolVersion: 1, commands: ['/model'], models: true };
     transport.respond('get_ready_info', ready);
 
     await expect(transport.invoke('get_ready_info')).resolves.toEqual(ready);
@@ -80,7 +80,7 @@ describe('MockTransport', () => {
 
     transport
       .queueEvent('backend://connection', { state: 'connecting' })
-      .queueEvent('backend://ready', { protocolVersion: 1, commands: [] })
+      .queueEvent('backend://ready', { protocolVersion: 1, commands: [], models: false })
       .queueEvent('backend://connection', { state: 'connected' }, 5);
 
     await vi.waitFor(() => expect(seen).toEqual(['connecting', 'ready', 'connected']));

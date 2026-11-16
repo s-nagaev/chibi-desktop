@@ -17,9 +17,11 @@
  *   flag of `get_backend_info` stands in for the dev-session detection.
  */
 import { transport } from '../../transport';
+import { toModelOptions, type ModelOption } from '../../components/modelOptions';
 import type {
   InstallPlan,
   InstallProgressEvent,
+  ModelEntry,
   SettingsSnapshot,
 } from '../../transport/types';
 import { EVENT_INSTALL_PROGRESS } from '../../transport/types';
@@ -90,28 +92,17 @@ export const PROVIDER_KEYS: readonly string[] = [
   'ELEVEN_LABS_API_KEY',
 ];
 
-/** The mockup's final-step model list with its descriptions. */
-export const MODEL_OPTIONS: readonly { id: string; description: string }[] = [
-  {
-    id: 'claude-opus-4-6',
-    description: 'Most capable, best for multi-file refactors and planning',
-  },
-  {
-    id: 'claude-sonnet-4-5',
-    description: 'Balanced speed and quality, good daily driver',
-  },
-  {
-    id: 'glm-5.3 (melious)',
-    description: 'Fast and cheap, quick edits and questions',
-  },
-];
-
 const MODEL_MIRROR_KEY = 'chibi-onboard-model';
 
+/**
+ * The picked default model, as mirrored earlier (the mirror stores the model
+ * id). Kept even when the catalog does not carry it: the selector marks an
+ * unknown id instead of silently resetting the user's pick.
+ */
 function readMirroredModel(): string | undefined {
   try {
     const stored = localStorage.getItem(MODEL_MIRROR_KEY);
-    return stored && MODEL_OPTIONS.some((option) => option.id === stored) ? stored : undefined;
+    return stored && stored.length > 0 ? stored : undefined;
   } catch {
     return undefined;
   }
@@ -128,6 +119,10 @@ export class OnboardingWizard {
   /** Whether the backend session is a mock/dev one (suppresses the key screen). */
   devSession = $state(false);
   model = $state<string | undefined>(readMirroredModel());
+  /** Backend-advertised model catalog (`list_models`, capability-gated). */
+  models = $state<ModelEntry[]>([]);
+  /** The catalog fetch has settled (loaded, refused or failed). */
+  modelsLoaded = $state(false);
   /** Provider-key panel inputs. */
   providerKeyChoice = $state<string>(PROVIDER_KEYS[0]);
   providerKeyValue = $state('');
@@ -158,8 +153,31 @@ export class OnboardingWizard {
     return !this.providerKeyRequired;
   }
 
-  modelDescription(model: string | undefined): string {
-    return MODEL_OPTIONS.find((option) => option.id === model)?.description ?? '';
+  /** Selector options: value = model id, label = display name. */
+  get modelOptions(): ModelOption[] {
+    return toModelOptions(this.models, this.model);
+  }
+
+  /**
+   * Fetch the model catalog for the final step. Capability-gated (T4): a
+   * backend that did not advertise `capabilities.models` is never asked, so
+   * the picker stays empty instead of prompting a frame the backend rejects.
+   */
+  async loadModels(): Promise<void> {
+    try {
+      const ready = await transport.invoke('get_ready_info');
+      if (ready?.models !== true) {
+        this.models = [];
+        this.modelsLoaded = true;
+        return;
+      }
+      const catalog = await transport.invoke('list_models', { threadId: null });
+      this.models = catalog.models;
+      this.modelsLoaded = true;
+    } catch {
+      this.models = [];
+      this.modelsLoaded = true;
+    }
   }
 
   /** Subscribe to install progress and restore the probe/in-flight state. */
@@ -231,6 +249,7 @@ export class OnboardingWizard {
     }
     if (step === 3) {
       void this.loadProviderState();
+      void this.loadModels();
     }
   }
 

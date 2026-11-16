@@ -84,7 +84,7 @@
           <span>{activity}</span>
         </div>
       {/if}
-      <Composer {chat} {advertised} />
+      <Composer {chat} {advertised} models={chat.models} />
     </div>
   </div>
 </div>

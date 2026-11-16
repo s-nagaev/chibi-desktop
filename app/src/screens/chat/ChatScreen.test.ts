@@ -25,14 +25,40 @@ const SEED_SETTINGS = {
   window: { width: 1280, height: 800, maximized: false },
 };
 
-function seed(overrides: { threadList?: ThreadMeta[] } = {}): void {
+const CATALOG = {
+  models: [
+    {
+      name: 'glm-5.3-flash',
+      provider: 'Melious',
+      displayName: 'GLM 5.3 Flash',
+      active: true,
+      imageGeneration: false,
+    },
+    {
+      name: 'deepseek-v4.1-flash',
+      provider: 'Melious',
+      displayName: 'DeepSeek 4.1 Flash',
+      active: false,
+      imageGeneration: false,
+    },
+  ],
+  default: { provider: 'Melious', model: 'glm-5.3-flash' },
+};
+
+function seed(
+  overrides: { threadList?: ThreadMeta[]; models?: boolean } = {},
+): void {
   mock()
     .respond('get_connection_state', { state: 'connected', mock: true })
-    .respond('get_ready_info', { protocolVersion: 1, commands: [] })
+    .respond('get_ready_info', {
+      protocolVersion: 1,
+      commands: [],
+      models: overrides.models ?? false,
+    })
     .respond('get_app_settings', SEED_SETTINGS)
     .respond('thread_list', overrides.threadList ?? []);
+  if (overrides.models) mock().respond('list_models', CATALOG);
 }
-
 function type(text: string): void {
   const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
   input.value = text;
@@ -64,6 +90,61 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     expect(document.body.querySelector('[data-testid="new-chat"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="chat-empty"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe('New chat');
+
+    unmount(instance);
+  });
+
+  it('renders the backend catalog in the selector and sends the picked id', async () => {
+    seed({ models: true });
+    mock()
+      .respond('send_request', { requestId: 'r-ui-model' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+
+    const select = document.body.querySelector(
+      'select#composer-model-select',
+    ) as HTMLSelectElement;
+    await vi.waitFor(() => {
+      expect(select.options.length).toBe(2);
+      expect(document.body.querySelector('[data-testid="composer-models"]')?.getAttribute('data-models-state')).toBe('ready');
+    });
+    // Rendered text is the display name, the value is the model id.
+    expect([...select.options].map((o) => o.textContent)).toEqual(['GLM 5.3 Flash', 'DeepSeek 4.1 Flash']);
+    expect(select.disabled).toBe(false);
+
+    select.value = 'deepseek-v4.1-flash';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+
+    type('cheap please');
+    sendCurrent();
+    await vi.waitFor(() => {
+      const sends = mock().invocations.filter((i) => i.cmd === 'send_request');
+      expect(sends.length).toBe(1);
+      expect((sends[0].args as { model: string | null }).model).toBe('deepseek-v4.1-flash');
+    });
+
+    unmount(instance);
+  });
+
+  it('leaves the selector disabled when the backend does not advertise models', async () => {
+    seed();
+    const baseline = mock().invocations.filter((i) => i.cmd === 'list_models').length;
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="composer-models"]')?.getAttribute('data-models-state')).toBe('unsupported');
+    });
+    const select = document.body.querySelector(
+      'select#composer-model-select',
+    ) as HTMLSelectElement;
+    expect(select.disabled).toBe(true);
+    expect(select.options.length).toBe(0);
+    // The capability gate: the backend is never asked for a catalog it lacks.
+    expect(mock().invocations.filter((i) => i.cmd === 'list_models').length).toBe(baseline);
 
     unmount(instance);
   });
@@ -150,7 +231,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       requestId: 'r-ui-1',
       threadId,
       content: 'Here is the plan:\n\n- extract protocol\n- extract client',
-      model: 'claude-opus-4-6',
+      model: 'glm-5.3-flash',
     });
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="generating-pill"]')).toBeNull();
