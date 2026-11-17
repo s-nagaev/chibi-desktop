@@ -40,10 +40,18 @@ describe('OnboardingWizard model catalog', () => {
     await wizard.loadModels();
 
     expect(wizard.modelsLoaded).toBe(true);
-    expect(wizard.modelOptions).toEqual([
-      { value: 'glm-5.3-flash', label: 'GLM 5.3 Flash' },
-      { value: 'deepseek-v4.1-flash', label: 'DeepSeek 4.1 Flash' },
-    ]);
+    expect(wizard.modelGroups).toEqual({
+      lead: [],
+      groups: [
+        {
+          provider: 'Melious',
+          options: [
+            { value: 'glm-5.3-flash', label: 'GLM 5.3 Flash' },
+            { value: 'deepseek-v4.1-flash', label: 'DeepSeek 4.1 Flash' },
+          ],
+        },
+      ],
+    });
   });
 
   it('keeps a mirrored pick the catalog does not carry, marked unknown', async () => {
@@ -54,7 +62,7 @@ describe('OnboardingWizard model catalog', () => {
     await wizard.loadModels();
 
     expect(wizard.model).toBe('retired-model');
-    expect(wizard.modelOptions[0]).toEqual({
+    expect(wizard.modelGroups.lead[0]).toEqual({
       value: 'retired-model',
       label: 'retired-model (unknown)',
     });

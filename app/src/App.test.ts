@@ -28,15 +28,27 @@ const SHELL_SETTINGS = {
 };
 
 describe('ModelSelector', () => {
-  it('renders {value,label} options and reports the selected model id back', () => {
+  it('renders provider groups as optgroup sections and reports the selected model id back', () => {
     const seen: (string | undefined)[] = [];
     const instance = mount(ModelSelectorHarness, {
       target: target(),
       props: {
-        options: [
-          { value: 'glm-5.3-flash', label: 'GLM 5.3 Flash' },
-          { value: 'deepseek-v4.1-flash', label: 'DeepSeek 4.1 Flash' },
-        ],
+        groups: {
+          lead: [],
+          groups: [
+            {
+              provider: 'Melious',
+              options: [
+                { value: 'glm-5.3-flash', label: 'GLM 5.3 Flash' },
+                { value: 'deepseek-v4.1-flash', label: 'DeepSeek 4.1 Flash' },
+              ],
+            },
+            {
+              provider: 'OpenAI',
+              options: [{ value: 'gpt-5-mini', label: 'GPT-5 mini' }],
+            },
+          ],
+        },
         onValue: (value) => seen.push(value),
       },
     });
@@ -47,13 +59,24 @@ describe('ModelSelector', () => {
     // The wire value is the model id; the rendered text is the display name.
     expect(select.value).toBe('glm-5.3-flash');
     expect(select.options[0].textContent).toBe('GLM 5.3 Flash');
-    expect(select.options.length).toBe(2);
+    expect(select.options.length).toBe(3);
+
+    // Each provider renders as a non-selectable header over its models.
+    const groups = select.querySelectorAll('optgroup');
+    expect(groups.length).toBe(2);
+    expect(groups[0].getAttribute('label')).toBe('Melious');
+    expect(groups[0].querySelectorAll('option').length).toBe(2);
+    expect(groups[1].getAttribute('label')).toBe('OpenAI');
+    expect(groups[1].querySelectorAll('option').length).toBe(1);
+    expect(select.selectedOptions[0]?.parentElement).toBe(groups[0]);
     expect(seen).toEqual(['glm-5.3-flash']);
 
-    select.value = 'deepseek-v4.1-flash';
+    select.value = 'gpt-5-mini';
     select.dispatchEvent(new Event('change', { bubbles: true }));
     flushSync();
-    expect(seen[seen.length - 1]).toBe('deepseek-v4.1-flash');
+    expect(seen[seen.length - 1]).toBe('gpt-5-mini');
+    // Switching groups still lands the (provider, model) pick on the wire value.
+    expect(select.selectedOptions[0]?.parentElement).toBe(groups[1]);
 
     unmount(instance);
   });

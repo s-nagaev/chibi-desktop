@@ -1,21 +1,21 @@
 <script lang="ts">
   // Test harness: exposes the bound value of ModelSelector to assertions.
-  import ModelSelector from '../components/ModelSelector.svelte';
-  import type { ModelOption } from '../components/modelOptions';
+  import ModelSelector from './ModelSelector.svelte';
+  import type { GroupedModelOptions } from './modelOptions';
 
   let {
-    options,
+    groups,
     onValue,
   }: {
-    options: ModelOption[];
+    groups: GroupedModelOptions;
     onValue?: (value: string | undefined) => void;
   } = $props();
 
   let value = $state<string | undefined>();
 
   $effect(() => {
-    onValue?.(value ?? options[0]?.value);
+    onValue?.(value ?? groups.lead[0]?.value ?? groups.groups[0]?.options[0]?.value);
   });
 </script>
 
-<ModelSelector bind:value {options} />
+<ModelSelector bind:value {groups} />
