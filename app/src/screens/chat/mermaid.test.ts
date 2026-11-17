@@ -232,3 +232,29 @@ describe('bubble integration', () => {
     unmount(instance);
   });
 });
+
+describe('bubble integration: user messages', () => {
+  it('renders the diagram in a user message once the message is settled', async () => {
+    renderMock.mockResolvedValue({ svg: '<svg><text>ok</text></svg>' });
+
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = mount(MessageBubble, {
+      target,
+      props: {
+        message: message({
+          role: 'user',
+          content: 'diagram please:\n```mermaid\n' + DIAGRAM + '\n```',
+        }),
+      },
+    });
+    flushSync();
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(target.querySelector('.mermaid')?.getAttribute('data-mermaid-state')).toBe('done');
+    expect(target.querySelector('.mermaid svg')).not.toBeNull();
+
+    unmount(instance);
+  });
+});

@@ -1,9 +1,10 @@
 <script lang="ts">
   /**
-   * One chat bubble (mockup `.msg`): user text or markdown assistant output
-   * (tables, highlighted code, sanitised HTML), streaming caret, generating
-   * pill and inline terminal-error strip (`code: "cancelled"` renders as a
-   * clean "Cancelled", per design-doc §3.2).
+   * One chat bubble (mockup `.msg`): markdown output for both roles (tables,
+   * highlighted code, sanitised HTML), streaming caret, generating pill and
+   * inline terminal-error strip (`code: "cancelled"` renders as a clean
+   * "Cancelled", per design-doc §3.2). User input is untrusted just like model
+   * output, so it goes through the same sanitising pipeline.
    */
   import type { ChatMessage } from './state.svelte';
   import { handleCodeCopyClick, renderMarkdown } from './markdown';
@@ -11,7 +12,7 @@
 
   let { message }: { message: ChatMessage } = $props();
 
-  const html = $derived(message.role === 'assistant' ? renderMarkdown(message.content) : '');
+  const html = $derived(renderMarkdown(message.content));
 
   let bubble: HTMLDivElement | null = $state(null);
 
@@ -34,11 +35,13 @@
     return () => el.removeEventListener('click', onClick);
   });
 
-  // Mermaid post-render: runs only when the delta stream has settled
-  // (`streaming` false), so the parser never sees a half-received diagram;
-  // while streaming, the placeholder keeps its reserved min-height. Re-runs
-  // are safe: placeholders already carrying `data-mermaid-state` are skipped,
-  // and finished diagrams come back from the render cache instantly.
+  // Mermaid post-render: runs only when the message has settled (`streaming`
+  // false), so the parser never sees a half-received diagram. User messages
+  // are born settled (`streaming: false` at creation, no delta lane for the
+  // user role), so their diagrams render immediately. While streaming, the
+  // placeholder keeps its reserved min-height. Re-runs are safe: placeholders
+  // already carrying `data-mermaid-state` are skipped, and finished diagrams
+  // come back from the render cache instantly.
   $effect(() => {
     if (message.streaming) return;
     const el = bubble;
@@ -63,14 +66,10 @@
     {/if}
   </div>
 
-  <div class="bubble" class:md={message.role === 'assistant'} bind:this={bubble}>
-    {#if message.role === 'user'}
-      {message.content}
-    {:else}
-      {@html html}
-      {#if message.streaming}
-        <span class="caret" aria-hidden="true" data-testid="stream-caret"></span>
-      {/if}
+  <div class="bubble md" bind:this={bubble}>
+    {@html html}
+    {#if message.streaming}
+      <span class="caret" aria-hidden="true" data-testid="stream-caret"></span>
     {/if}
   </div>
 

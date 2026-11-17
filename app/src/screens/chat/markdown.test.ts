@@ -385,3 +385,80 @@ describe('code copy integration', () => {
     unmount(instance);
   });
 });
+
+describe('user message rendering', () => {
+  it('renders markdown in a user message through the full pipeline', () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = mount(MessageBubble, {
+      target,
+      props: {
+        message: message({
+          role: 'user',
+          content: '| name | qty |\n| --- | --- |\n| bolts | 4 |\n\n- one\n- two',
+        }),
+      },
+    });
+    flushSync();
+
+    const bubble = target.querySelector<HTMLElement>('.bubble')!;
+    expect(bubble.classList.contains('md')).toBe(true);
+    expect(bubble.querySelector('.table-wrap table')).not.toBeNull();
+    expect(bubble.querySelectorAll('li')).toHaveLength(2);
+
+    unmount(instance);
+  });
+
+  it('sanitizes a user message: script, on* handlers and img are stripped', () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = mount(MessageBubble, {
+      target,
+      props: {
+        message: message({
+          role: 'user',
+          content:
+            'hello <script>alert(1)</script><img src="https://evil.example/x.png" onerror="alert(1)"><b onclick="alert(1)">bold</b>',
+        }),
+      },
+    });
+    flushSync();
+
+    const bubble = target.querySelector<HTMLElement>('.bubble')!;
+    expect(bubble.querySelector('script')).toBeNull();
+    expect(bubble.querySelector('img')).toBeNull();
+    expect(bubble.querySelector('[onclick]')).toBeNull();
+    expect(bubble.querySelector('b')?.textContent).toBe('bold');
+    expect(bubble.textContent).toContain('hello');
+
+    unmount(instance);
+  });
+
+  it('renders a working copy button for code blocks in user messages', () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = mount(MessageBubble, {
+      target,
+      props: { message: message({ role: 'user', content: '```bash\necho "$HOME"\n```' }) },
+    });
+    flushSync();
+
+    const button = target.querySelector<HTMLButtonElement>('.code-copy')!;
+    expect(button).not.toBeNull();
+    button.click();
+
+    expect(writeText).toHaveBeenCalledWith('echo "$HOME"\n');
+    expect(button.textContent).toBe('Copied');
+
+    unmount(instance);
+  });
+});
