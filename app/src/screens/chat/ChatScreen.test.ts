@@ -25,14 +25,40 @@ const SEED_SETTINGS = {
   window: { width: 1280, height: 800, maximized: false },
 };
 
-function seed(overrides: { threadList?: ThreadMeta[] } = {}): void {
+const CATALOG = {
+  models: [
+    {
+      name: 'glm-5.3-flash',
+      provider: 'Melious',
+      displayName: 'GLM 5.3 Flash',
+      active: true,
+      imageGeneration: false,
+    },
+    {
+      name: 'deepseek-v4.1-flash',
+      provider: 'Melious',
+      displayName: 'DeepSeek 4.1 Flash',
+      active: false,
+      imageGeneration: false,
+    },
+  ],
+  default: { provider: 'Melious', model: 'glm-5.3-flash' },
+};
+
+function seed(
+  overrides: { threadList?: ThreadMeta[]; models?: boolean } = {},
+): void {
   mock()
     .respond('get_connection_state', { state: 'connected', mock: true })
-    .respond('get_ready_info', { protocolVersion: 1, commands: [] })
+    .respond('get_ready_info', {
+      protocolVersion: 1,
+      commands: [],
+      models: overrides.models ?? false,
+    })
     .respond('get_app_settings', SEED_SETTINGS)
     .respond('thread_list', overrides.threadList ?? []);
+  if (overrides.models) mock().respond('list_models', CATALOG);
 }
-
 function type(text: string): void {
   const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
   input.value = text;
@@ -53,6 +79,54 @@ function currentThreadId(): string {
   return (save?.args as { thread: { id: string } }).thread.id;
 }
 
+/**
+ * jsdom has no layout engine, so scrollHeight/clientHeight are always 0 and
+ * scrollTop never moves. The sticky-scroll behaviour reads exactly those
+ * numbers: stub them on the live element and let the test drive the reader's
+ * position with real scroll events.
+ */
+interface ConversationBox {
+  /** Yields the conversation to the event loop, then reports scrollTop. */
+  top(): number;
+  setContent(px: number): void;
+  scrollTo(top: number): void;
+}
+
+function conversationBox(): ConversationBox {
+  const el = document.body.querySelector('[data-testid="conversation"]') as HTMLElement;
+  const viewport = 400;
+  let content = 0;
+  let top = 0;
+  Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => content });
+  Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => viewport });
+  Object.defineProperty(el, 'scrollTop', {
+    configurable: true,
+    get: () => top,
+    set: (value: number) => {
+      top = value;
+    },
+  });
+  return {
+    top: () => top,
+    setContent: (px: number) => {
+      content = px;
+    },
+    scrollTo: (value: number) => {
+      top = value;
+      el.dispatchEvent(new Event('scroll'));
+      flushSync();
+    },
+  };
+}
+
+async function sendPrompt(text: string): Promise<void> {
+  type(text);
+  sendCurrent();
+  await vi.waitFor(() => {
+    expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+  });
+}
+
 describe('ChatScreen (UI-level, over MockTransport)', () => {
   it('renders sidebar, composer and empty state', () => {
     seed();
@@ -64,6 +138,61 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     expect(document.body.querySelector('[data-testid="new-chat"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="chat-empty"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe('New chat');
+
+    unmount(instance);
+  });
+
+  it('renders the backend catalog in the selector and sends the picked id', async () => {
+    seed({ models: true });
+    mock()
+      .respond('send_request', { requestId: 'r-ui-model' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+
+    const select = document.body.querySelector(
+      'select#composer-model-select',
+    ) as HTMLSelectElement;
+    await vi.waitFor(() => {
+      expect(select.options.length).toBe(2);
+      expect(document.body.querySelector('[data-testid="composer-models"]')?.getAttribute('data-models-state')).toBe('ready');
+    });
+    // Rendered text is the display name, the value is the model id.
+    expect([...select.options].map((o) => o.textContent)).toEqual(['GLM 5.3 Flash', 'DeepSeek 4.1 Flash']);
+    expect(select.disabled).toBe(false);
+
+    select.value = 'deepseek-v4.1-flash';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+
+    type('cheap please');
+    sendCurrent();
+    await vi.waitFor(() => {
+      const sends = mock().invocations.filter((i) => i.cmd === 'send_request');
+      expect(sends.length).toBe(1);
+      expect((sends[0].args as { model: string | null }).model).toBe('deepseek-v4.1-flash');
+    });
+
+    unmount(instance);
+  });
+
+  it('leaves the selector disabled when the backend does not advertise models', async () => {
+    seed();
+    const baseline = mock().invocations.filter((i) => i.cmd === 'list_models').length;
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="composer-models"]')?.getAttribute('data-models-state')).toBe('unsupported');
+    });
+    const select = document.body.querySelector(
+      'select#composer-model-select',
+    ) as HTMLSelectElement;
+    expect(select.disabled).toBe(true);
+    expect(select.options.length).toBe(0);
+    // The capability gate: the backend is never asked for a catalog it lacks.
+    expect(mock().invocations.filter((i) => i.cmd === 'list_models').length).toBe(baseline);
 
     unmount(instance);
   });
@@ -150,7 +279,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       requestId: 'r-ui-1',
       threadId,
       content: 'Here is the plan:\n\n- extract protocol\n- extract client',
-      model: 'claude-opus-4-6',
+      model: 'glm-5.3-flash',
     });
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="generating-pill"]')).toBeNull();
@@ -465,6 +594,130 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       );
     });
 
+    unmount(instance);
+  });
+
+  it('scrolls the conversation to the bottom on the user\'s own send, even from scrolled up', async () => {
+    seed();
+    mock()
+      .respond('send_request', { requestId: 'r-scroll-own' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const box = conversationBox();
+    box.setContent(1200);
+    // The reader is far from the bottom when the prompt is sent.
+    box.scrollTo(0);
+
+    await sendPrompt('scroll me down');
+    flushSync();
+    expect(box.top()).toBe(1200);
+
+    // Second prompt in the same thread: no thread switch to lean on, the
+    // reader is parked at the top, and the send must still win.
+    box.setContent(2400);
+    box.scrollTo(0);
+    type('and again');
+    sendCurrent();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="msg-user"]').length).toBe(2);
+    });
+    flushSync();
+
+    expect(box.top()).toBe(2400);
+    unmount(instance);
+  });
+
+  it('keeps the reading position when the reader scrolled up mid-stream', async () => {
+    seed();
+    mock()
+      .respond('send_request', { requestId: 'r-scroll-up' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const box = conversationBox();
+    box.setContent(1200);
+    await sendPrompt('a long answer');
+    const threadId = currentThreadId();
+
+    // Reading history: the reader leaves the bottom, then content grows.
+    box.scrollTo(0);
+    box.setContent(1600);
+    mock().emit('backend://delta', { requestId: 'r-scroll-up', threadId, text: 'first chunk' });
+    flushSync();
+    mock().emit('backend://delta', { requestId: 'r-scroll-up', threadId, text: ' second chunk' });
+    flushSync();
+
+    expect(box.top()).toBe(0);
+    unmount(instance);
+  });
+
+  it('follows streaming deltas while the reader stays at the bottom', async () => {
+    seed();
+    mock()
+      .respond('send_request', { requestId: 'r-scroll-follow' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const box = conversationBox();
+    box.setContent(1200);
+    await sendPrompt('keep me at the bottom');
+    const threadId = currentThreadId();
+
+    box.setContent(1700);
+    mock().emit('backend://delta', { requestId: 'r-scroll-follow', threadId, text: 'growing' });
+    flushSync();
+
+    expect(box.top()).toBe(1700);
+    unmount(instance);
+  });
+
+  it('opens a loaded thread at the bottom', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-long',
+          title: 'Long chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 2,
+        },
+      ],
+    });
+    mock()
+      .respond('thread_load', {
+        id: 't-long',
+        title: 'Long chat',
+        messages: [
+          { id: 'm1', role: 'user', content: 'first question' },
+          { id: 'm2', role: 'assistant', content: 'first answer' },
+          { id: 'm3', role: 'user', content: 'last question' },
+        ],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-item"]')).not.toBeNull();
+    });
+    const box = conversationBox();
+    box.setContent(2000);
+    box.scrollTo(0);
+
+    (document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'first question',
+      );
+    });
+    flushSync();
+
+    expect(box.top()).toBe(2000);
     unmount(instance);
   });
 });

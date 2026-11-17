@@ -2,11 +2,12 @@
   /**
    * App shell: nav between the three lane screens, the global error banner
    * (§9.4) and the router outlet. Store initialization happens once here so
-   * every screen sees seeded transport state.
+   * every screen sees seeded transport state. The model selector lives where
+   * the selection is used: the chat composer, fed by the backend catalog the
+   * `ChatState` fetches. The shell holds no model list of its own.
    */
   import { onMount } from 'svelte';
 
-  import { ModelSelector } from './components';
   import { router, type RouteId } from './lib/router.svelte';
   import { connection } from './stores/connection.svelte';
   import { errors } from './stores/errors.svelte';
@@ -20,10 +21,6 @@
     { id: 'settings', label: 'Settings' },
     { id: 'onboarding', label: 'Onboarding' },
   ];
-
-  // Placeholder list until the lanes wire real model sources.
-  const models = ['claude-opus-4-6', 'claude-sonnet-4-5', 'claude-haiku-4-5', 'glm-5.3 (melious)'];
-  let selectedModel = $state(models[0]);
 
   onMount(() => {
     void connection.init();
@@ -65,18 +62,15 @@
       <OnboardingScreen />
     {/if}
   </main>
-
-  <footer class="app-footer">
-    <ModelSelector bind:value={selectedModel} options={models} />
-    <span>selected: {selectedModel}</span>
-  </footer>
 </div>
 
 <style>
   .app-shell {
     display: flex;
     flex-direction: column;
-    min-height: 100vh;
+    height: 100vh;
+    min-height: 0;
+    overflow: hidden;
   }
 
   .app-nav {
@@ -121,20 +115,15 @@
     color: var(--text-primary);
   }
 
-  .app-footer {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-4);
-    padding: var(--sp-2) var(--sp-4);
-    border-top: 1px solid var(--border);
-  }
-
   main {
     flex: 1;
     display: flex;
+    min-height: 0;
+    overflow: hidden;
   }
 
   main > :global(*) {
     flex: 1;
+    min-height: 0;
   }
 </style>

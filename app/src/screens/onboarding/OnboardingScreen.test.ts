@@ -46,6 +46,28 @@ const CONNECTION_CONNECTED = { state: 'connected', mock: true };
 const READY = {
   protocolVersion: 1,
   commands: Array.from({ length: 14 }, (_, i) => `cmd_${i}`),
+  models: true,
+};
+
+/** The backend model catalog (T4 `list_models`), never a local list. */
+const CATALOG = {
+  models: [
+    {
+      name: 'glm-5.3-flash',
+      provider: 'Melious',
+      displayName: 'GLM 5.3 Flash',
+      active: true,
+      imageGeneration: false,
+    },
+    {
+      name: 'deepseek-v4.1-flash',
+      provider: 'Melious',
+      displayName: 'DeepSeek 4.1 Flash',
+      active: false,
+      imageGeneration: false,
+    },
+  ],
+  default: { provider: 'Melious', model: 'glm-5.3-flash' },
 };
 
 function settingsSnapshot(withKey: boolean): SettingsSnapshot {
@@ -64,12 +86,13 @@ function settingsSnapshot(withKey: boolean): SettingsSnapshot {
 }
 
 /** Script the seed commands every screen mount issues. */
-function seed(m: MockTransport, overrides: { info?: typeof BACKEND_INFO; connection?: typeof CONNECTION_CONNECTED } = {}): void {
+function seed(m: MockTransport, overrides: { info?: typeof BACKEND_INFO; connection?: typeof CONNECTION_CONNECTED; ready?: typeof READY } = {}): void {
   m.respond('install_status', null)
     .respond('install_probe', PLAN)
     .respond('get_backend_info', overrides.info ?? BACKEND_INFO)
     .respond('get_connection_state', overrides.connection ?? CONNECTION_CONNECTED)
-    .respond('get_ready_info', READY)
+    .respond('get_ready_info', overrides.ready ?? READY)
+    .respond('list_models', CATALOG)
     .respond('backend_settings_read', settingsSnapshot(false));
 }
 
@@ -425,15 +448,20 @@ describe('OnboardingScreen (UI-level, over MockTransport)', () => {
       expect(body.querySelector('select#onboarding-model-select')).not.toBeNull();
     });
     const select = body.querySelector('select#onboarding-model-select') as HTMLSelectElement;
-    expect(select.options.length).toBe(3);
-    expect(select.value).toBe('claude-opus-4-6');
-    expect(body.querySelector('[data-testid="model-desc"]')?.textContent).toContain('Most capable');
+    await vi.waitFor(() => {
+      expect(select.options.length).toBe(2);
+    });
+    expect(select.disabled).toBe(false);
+    // The catalog drives the options: display name rendered, model id carried.
+    expect([...select.options].map((o) => o.textContent)).toEqual([
+      'GLM 5.3 Flash',
+      'DeepSeek 4.1 Flash',
+    ]);
 
-    select.value = 'glm-5.3 (melious)';
+    select.value = 'deepseek-v4.1-flash';
     select.dispatchEvent(new Event('change', { bubbles: true }));
     flushSync();
-    expect(localStorage.getItem('chibi-onboard-model')).toBe('glm-5.3 (melious)');
-    expect(body.querySelector('[data-testid="model-desc"]')?.textContent).toContain('Fast and cheap');
+    expect(localStorage.getItem('chibi-onboard-model')).toBe('deepseek-v4.1-flash');
 
     (body.querySelector('[data-testid="start-chatting"]') as HTMLButtonElement).click();
     flushSync();

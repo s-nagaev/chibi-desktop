@@ -100,6 +100,11 @@
   .subagents-body {
     display: flex;
     flex-direction: column;
+    /* The panel is `flex: none`: with the page no longer scrolling, a long
+       run list must scroll inside itself or it clips the composer. */
+    max-height: 30vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .sub-row {

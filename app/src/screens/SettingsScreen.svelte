@@ -933,9 +933,14 @@
 
 <style>
   .settings-page {
-    min-height: 100vh;
+    /* The shell no longer scrolls as a page: settings own their scroller, so
+       the sticky topbar and the section navigation keep working. */
+    height: 100%;
+    min-height: 0;
     display: flex;
     flex-direction: column;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .topbar {
     display: flex;

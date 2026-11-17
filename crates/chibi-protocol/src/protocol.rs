@@ -3,9 +3,10 @@
 //! One JSON object per line; every message carries a string `type` tag
 //! (serde internally-tagged enums, matching the canonical fixtures).
 //!
-//! Client → server: [`ClientMessage`] — `initialize` / `request` / `cancel` /
-//! `shutdown`. Server → client: [`ServerMessage`] — `ready` / `status` /
-//! `agent_event` / `delta` / `result` / `error`.
+//! Client → server: [`ClientMessage`] — `initialize` / `request` / `models` /
+//! `get_cwd` / `cancel` / `shutdown`. Server → client: [`ServerMessage`] —
+//! `ready` / `status` / `agent_event` / `delta` / `result` / `message` /
+//! `cwd_update` / `models_result` / `error`.
 //!
 //! Protocol-version enforcement is part of the type contract:
 //! [`ProtocolVersion`] only deserializes from the literal `1`, so a handshake
@@ -88,10 +89,19 @@ pub struct ServerInfo {
     pub version: String,
 }
 
-/// Slash-command set advertised by the backend in `ready`.
+/// Backend capabilities advertised in `ready`.
+///
+/// `commands` is the slash-command set; `models` is the feature flag for the
+/// structured `models`/`models_result` pair (a backend that does not advertise
+/// it answers `unknown_message` to a `models` request). The flag parses
+/// leniently (`default`): a `ready` frame from a backend that predates the
+/// discovery pair simply yields `false`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub commands: Vec<String>,
+    /// Advertises support for `models` requests answered by `models_result`.
+    #[serde(default)]
+    pub models: bool,
 }
 
 /// Feature flags the client advertises during the handshake. The backend
@@ -208,6 +218,24 @@ pub enum ClientMessage {
         cursor_position: Option<CursorPosition>,
         #[serde(default)]
         language_id: Option<String>,
+        /// Optional per-request model override. The value uses the id space
+        /// the `models_result` listing reports (`name` within a `provider`).
+        /// Absent on parse and omitted on serialize when `None`, so a request
+        /// frame without a selection stays exactly as it was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// Structured model catalog request, answered by one `models_result`
+    /// frame. Advertised by `ready.capabilities.models` (a backend that does
+    /// not carry the flag answers `unknown_message`). `request_id` is
+    /// mandatory: the answer is correlated to it and a frame without one is
+    /// rejected as `malformed_request`. `thread_id` is optional and picks
+    /// which thread the answer's `active` flag is computed for; when absent
+    /// the backend uses thread `0`.
+    Models {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<i64>,
     },
     /// Lightweight catch-up: ask the backend to re-emit the effective
     /// working directory of a thread as a `cwd_update` frame (opt-in via
@@ -242,6 +270,29 @@ impl fmt::Display for StatusState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// One entry of a `models_result` catalog. Field names travel as
+/// `snake_case` on the wire, matching the backend's listing schema.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelEntry {
+    /// Model id within its provider (the value a `request.model` carries).
+    pub name: String,
+    pub provider: String,
+    /// Human-readable label without the active-selection marker.
+    pub display_name: String,
+    /// `true` for the model currently selected on the answering thread.
+    pub active: bool,
+    /// Whether the model can serve image generation.
+    pub image_generation: bool,
+}
+
+/// Account-level default chat selection reported by `models_result`.
+/// It is the fallback a fresh thread would run on, never a thread override.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultModel {
+    pub provider: String,
+    pub model: String,
 }
 
 /// Messages the backend writes to stdout.
@@ -328,6 +379,19 @@ pub enum ServerMessage {
     /// backend's `get_effective_working_dir` chain resolves to (thread
     /// override → user default → application default, expanduser-normalized).
     CwdUpdate { thread_id: i64, cwd: String },
+    /// Answer to one `models` request: the structured model catalog.
+    /// `models` is the same listing, in the same order, that the bare
+    /// `/model` command renders as text, with the active-selection marker
+    /// turned into the `active` flag. `default` is the account-level fallback
+    /// (never the thread override) and is `null` when no chat provider is
+    /// configured; the key is always written, and a frame that omits it still
+    /// parses (→ `None`).
+    ModelsResult {
+        request_id: String,
+        models: Vec<ModelEntry>,
+        #[serde(default)]
+        default: Option<DefaultModel>,
+    },
     /// Failure for a request or a global failure (`request_id: null`).
     Error {
         /// `None` serializes as explicit `request_id: null` (global error),
@@ -591,6 +655,7 @@ mod tests {
             selection: None,
             cursor_position: None,
             language_id: None,
+            model: None,
         };
         let line = serde_json::to_string(&msg).expect("request serializes");
         assert!(
@@ -962,5 +1027,129 @@ mod tests {
             ClientMessage::GetCwd { thread_id } => assert_eq!(thread_id, 7),
             other => panic!("expected GetCwd, got {other:?}"),
         }
+    }
+
+    /// The `models` request frame carries a mandatory `request_id` and an
+    /// optional `thread_id`: it is omitted from the wire when absent, parses
+    /// back to `None`, and the mandatory field is enforced by the type.
+    #[test]
+    fn models_request_frame_serializes_and_parses() {
+        let bare = ClientMessage::Models {
+            request_id: "m1".into(),
+            thread_id: None,
+        };
+        let line = serde_json::to_string(&bare).expect("models serializes");
+        assert_eq!(line, r#"{"type":"models","request_id":"m1"}"#);
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(&line).expect("parses"),
+            bare
+        );
+
+        let threaded = ClientMessage::Models {
+            request_id: "m2".into(),
+            thread_id: Some(7),
+        };
+        let line = serde_json::to_string(&threaded).expect("models serializes");
+        assert_eq!(line, r#"{"type":"models","request_id":"m2","thread_id":7}"#);
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(&line).expect("parses"),
+            threaded
+        );
+
+        // `request_id` is required: a frame without it fails at the type
+        // level (the backend answers `malformed_request`).
+        assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"models"}"#).is_err());
+    }
+
+    /// The `models_result` frame parses exactly and round-trips with
+    /// `models_result` as the type tag: listing entries keep every field and
+    /// the account default keeps its provider/model pair.
+    #[test]
+    fn models_result_frame_parses_and_round_trips() {
+        let frame = r#"{"type":"models_result","request_id":"m1","models":[{"name":"gpt-example","provider":"openai","display_name":"GPT-Example","active":true,"image_generation":false}],"default":{"provider":"openai","model":"gpt-example"}}"#;
+        let msg: ServerMessage = serde_json::from_str(frame).expect("models_result parses");
+        assert_eq!(
+            msg,
+            ServerMessage::ModelsResult {
+                request_id: "m1".into(),
+                models: vec![ModelEntry {
+                    name: "gpt-example".into(),
+                    provider: "openai".into(),
+                    display_name: "GPT-Example".into(),
+                    active: true,
+                    image_generation: false,
+                }],
+                default: Some(DefaultModel {
+                    provider: "openai".into(),
+                    model: "gpt-example".into(),
+                }),
+            }
+        );
+        let line = serde_json::to_string(&msg).expect("serializes");
+        assert_eq!(line, frame);
+    }
+
+    /// `models_result.default` is `null` when no chat provider is configured;
+    /// the explicit `null` and an omitted key both parse to `None`.
+    #[test]
+    fn models_result_default_null_and_absent_parse() {
+        for frame in [
+            r#"{"type":"models_result","request_id":"m1","models":[],"default":null}"#,
+            r#"{"type":"models_result","request_id":"m1","models":[]}"#,
+        ] {
+            match serde_json::from_str::<ServerMessage>(frame).expect("parses") {
+                ServerMessage::ModelsResult {
+                    models, default, ..
+                } => {
+                    assert!(models.is_empty());
+                    assert_eq!(default, None);
+                }
+                other => panic!("expected ModelsResult, got {other:?}"),
+            }
+        }
+    }
+
+    /// `ready.capabilities.models` is a lenient flag: absent means `false`
+    /// (old backend), `true` parses as advertised.
+    #[test]
+    fn capabilities_models_flag_is_lenient() {
+        let legacy =
+            r#"{"type":"ready","protocol_version":1,"capabilities":{"commands":["/model"]}}"#;
+        match serde_json::from_str::<ServerMessage>(legacy).expect("legacy ready parses") {
+            ServerMessage::Ready { capabilities, .. } => {
+                assert!(!capabilities.expect("caps present").models);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        let modern = r#"{"type":"ready","protocol_version":1,"capabilities":{"commands":["/model"],"models":true}}"#;
+        match serde_json::from_str::<ServerMessage>(modern).expect("modern ready parses") {
+            ServerMessage::Ready { capabilities, .. } => {
+                assert!(capabilities.expect("caps present").models);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
+    /// `request.model` is optional: it stays off the wire when absent and
+    /// tolerates an explicit `null` on parse (both mean "no override").
+    #[test]
+    fn request_model_field_is_optional() {
+        let without = r#"{"type":"request","request_id":"r1","thread_id":1,"prompt":"p","workspace_root":"/w"}"#;
+        let with_null = r#"{"type":"request","request_id":"r1","thread_id":1,"prompt":"p","workspace_root":"/w","model":null}"#;
+        for frame in [without, with_null] {
+            match serde_json::from_str::<ClientMessage>(frame).expect("parses") {
+                ClientMessage::Request { model, .. } => assert_eq!(model, None),
+                other => panic!("expected Request, got {other:?}"),
+            }
+        }
+
+        let mut msg: ClientMessage = serde_json::from_str(without).expect("parses");
+        if let ClientMessage::Request { model, .. } = &mut msg {
+            *model = Some("gpt-example".into());
+        }
+        let line = serde_json::to_string(&msg).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(value["model"], "gpt-example");
     }
 }

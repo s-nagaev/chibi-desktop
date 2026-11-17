@@ -1,9 +1,13 @@
 /* App-specific tweaks on top of the lifted mockup styles (styles.css + themes.css). */
 
+/* The shell owns the viewport: no page-level scrolling anywhere. Content that
+   does not fit scrolls inside its own lane (conversation, thread list, …). */
 #app {
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 
 /* Custom font-size knob the settings store applies (§6.1). */

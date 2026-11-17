@@ -71,6 +71,18 @@ A ``get_cwd`` request is always answered with a ``cwd_update`` frame for its
 thread when the handshake declared ``capabilities.cwd_updates`` (no flag
 needed: that is the protocol's catch-up path), and with the global
 ``unknown_message`` error otherwise.
+
+A ``models`` request is likewise always answered with a ``models_result``
+frame (the structured catalog the bare ``/model`` command renders as text)
+when the handshake declared ``capabilities.models``, and with the global
+``unknown_message`` error otherwise; a ``models`` frame without a
+``request_id`` is rejected as ``malformed_request``. The catalog is
+deterministic: three entries, exactly one of them ``active``.
+``--without-models-capability``  withhold ``capabilities.models`` from the
+                         ready frame, so the capability gate (client side) is
+                         provable against a backend that lacks the feature
+``--result-delay`` seconds between a request's status running and its result
+
 ``--with-global-error``  one ``error`` frame with ``request_id: null``
                          (global backend-level error, no capability gate)
                          is emitted mid-turn after the statuses; drives the
@@ -158,6 +170,33 @@ USAGE_CONTEXT_WINDOW = 131072
 
 # Effective cwd reported by --with-cwd-update frames (deterministic).
 CWD_UPDATE_VALUE = "/home/dev/chibi"
+# Structured model catalog answered by a `models` request (deterministic
+# shape: three entries, exactly the first one active, one image model, plus
+# the account-level default the real backend reports).
+MODELS_CATALOG = (
+    {
+        "name": "gpt-example",
+        "provider": "openai",
+        "display_name": "GPT Example",
+        "active": True,
+        "image_generation": False,
+    },
+    {
+        "name": "claude-example",
+        "provider": "anthropic",
+        "display_name": "Claude Example",
+        "active": False,
+        "image_generation": False,
+    },
+    {
+        "name": "image-example",
+        "provider": "openai",
+        "display_name": "Image Example",
+        "active": False,
+        "image_generation": True,
+    },
+)
+MODELS_DEFAULT = {"provider": "openai", "model": "gpt-example"}
 # Global error payload emitted by --with-global-error mid-turn.
 GLOBAL_ERROR_CODE = "backend_error"
 GLOBAL_ERROR_MESSAGE = "overloaded"
@@ -197,24 +236,27 @@ def emit(obj):
         print(json.dumps(obj), flush=True)
 
 
-def ready_frame():
+def ready_frame(with_models_capability: bool = True):
+    capabilities = {
+        "commands": [
+            "/reset",
+            "/stop",
+            "/new_thread_with_current_context",
+            "/model",
+            "/imagine",
+            "/info",
+            "/help",
+            "/quit",
+            "/exit",
+        ]
+    }
+    if with_models_capability:
+        capabilities["models"] = True
     return {
         "type": "ready",
         "protocol_version": 1,
         "server": {"name": "chibi", "version": "1.0.0"},
-        "capabilities": {
-            "commands": [
-                "/reset",
-                "/stop",
-                "/new_thread_with_current_context",
-                "/model",
-                "/imagine",
-                "/info",
-                "/help",
-                "/quit",
-                "/exit",
-            ]
-        },
+        "capabilities": capabilities,
     }
 
 
@@ -326,6 +368,13 @@ def main() -> int:
         help="emit one global error frame (request_id: null) mid-turn, "
         "after the statuses (desktop bridge backend_error event mapping)",
     )
+    parser.add_argument(
+        "--without-models-capability",
+        action="store_true",
+        help="withhold capabilities.models from the ready frame, so a "
+        "client's capability gate (no `models` frame on the wire) is "
+        "exercised against a backend that lacks the feature",
+    )
     args = parser.parse_args()
     if args.usage_windowless:
         args.with_usage = True
@@ -361,6 +410,11 @@ def main() -> int:
     caps_background_messages = False
     caps_streaming = False
     caps_cwd_updates = False
+    caps_models = False
+    # request id -> model the client selected for that request: the result
+    # frame names the model that answered, so a test can prove an override
+    # travelled the whole way (the real backend reports the same way).
+    selected_models = {}
     # thread id of the latest request, used by the --with-background-message
     # continuation timer (the frame carries no request id, only the thread)
     last_request_thread = None
@@ -383,7 +437,7 @@ def main() -> int:
             "content": RESULT_CONTENT,
         }
         if not args.result_without_model:
-            result["model"] = "gpt-example"
+            result["model"] = selected_models.get(request_id) or "gpt-example"
             result["provider"] = "openai"
         if args.with_usage:
             result["usage"] = {
@@ -486,9 +540,51 @@ def main() -> int:
         if isinstance(thread_id, int):
             emit_cwd_update_for(thread_id)
 
+    def handle_models(obj) -> None:
+        """Protocol v1 ``models``: the structured model catalog.
+
+        Mirrors the real backend's contract: the answer is correlated by the
+        mandatory ``request_id`` (a frame without one is rejected as
+        ``malformed_request``), the optional ``thread_id`` picks the thread the
+        ``active`` flag describes (absent -> the backend's default thread 0),
+        and the whole message is gated on ``capabilities.models``: a client
+        that never saw the flag gets the global ``unknown_message`` error
+        instead of a frame it did not ask for.
+        """
+        if not caps_models:
+            emit(
+                {
+                    "type": "error",
+                    "request_id": None,
+                    "code": "unknown_message",
+                    "message": "Unknown message type: models.",
+                }
+            )
+            return
+        request_id = obj.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            emit(
+                {
+                    "type": "error",
+                    "request_id": None,
+                    "code": "malformed_request",
+                    "message": "Missing required request_id.",
+                }
+            )
+            return
+        emit(
+            {
+                "type": "models_result",
+                "request_id": request_id,
+                "models": [dict(entry) for entry in MODELS_CATALOG],
+                "default": dict(MODELS_DEFAULT),
+            }
+        )
+
     def handle_initialize(obj) -> None:
         nonlocal initialized, caps_thoughts, caps_subagents
         nonlocal caps_background_messages, caps_streaming, caps_cwd_updates
+        nonlocal caps_models
         version = obj.get("protocol_version")
         if version != 1:
             emit(
@@ -511,8 +607,13 @@ def main() -> int:
         caps_background_messages = caps.get("background_messages") is True
         caps_streaming = caps.get("streaming") is True
         caps_cwd_updates = caps.get("cwd_updates") is True
+        # Server-side capability, not a client opt-in: the ready frame
+        # advertises it and a `models` frame is only answered when it did
+        # (--without-models-capability withholds it, so the client-side gate
+        # is provable).
+        caps_models = not args.without_models_capability
 
-        emit(ready_frame())
+        emit(ready_frame(caps_models))
         if args.garbage_on_start:
             print("this is not json", flush=True)
         initialized = True
@@ -647,6 +748,11 @@ def main() -> int:
             return
 
         inflight.add(request_id)
+        # Optional per-request model override: remembered so the result frame
+        # can name the model that answered (wire proof for the selection).
+        requested_model = obj.get("model")
+        if isinstance(requested_model, str) and requested_model:
+            selected_models[request_id] = requested_model
         time.sleep(0.05)
         emit({"type": "status", "request_id": request_id, "state": "queued"})
         time.sleep(0.10)
@@ -783,6 +889,8 @@ def main() -> int:
                 handle_cancel(obj)
             elif message_type == "get_cwd":
                 handle_get_cwd(obj)
+            elif message_type == "models":
+                handle_models(obj)
             elif message_type == "shutdown":
                 sys.stdout.flush()
                 return 0

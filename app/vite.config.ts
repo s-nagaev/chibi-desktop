@@ -24,5 +24,9 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     include: ['src/**/*.test.ts'],
+    // The layout-containment guard reads the stylesheet sources (`?raw`);
+    // without CSS processing vitest stubs every `.css` import to an empty
+    // string, including the raw ones.
+    css: true,
   },
 });

@@ -30,11 +30,51 @@
 
   let conversation: HTMLElement | undefined = $state();
 
-  // Keep the newest content in view while messages arrive or stream.
+  /** Distance from the bottom (px) that still counts as "reading the newest". */
+  const NEAR_BOTTOM = 40;
+
+  /** True while the view follows the newest content; false once the user scrolls up. */
+  let pinned = $state(true);
+  /** User-turn count and thread as of the last effect run (own-send detection). */
+  let userTurns = -1;
+  let lastThreadId = '';
+
+  function isNearBottom(el: HTMLElement): boolean {
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM;
+  }
+
+  // A cheap, passive proximity probe: the reader's position decides whether
+  // arriving content is allowed to move the viewport.
   $effect(() => {
-    void chat.messages.length;
-    void chat.messages[chat.messages.length - 1]?.content.length;
-    if (conversation) conversation.scrollTop = conversation.scrollHeight;
+    const el = conversation;
+    if (!el) return;
+    const onScroll = (): void => {
+      pinned = isNearBottom(el);
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    onScroll();
+    return () => el.removeEventListener('scroll', onScroll);
+  });
+
+  // Keep the newest content in view while messages arrive or stream, but only
+  // when the reader is at/near the bottom. A prompt this user just sent always
+  // scrolls; streaming deltas never yank a scrolled-up reading position.
+  $effect(() => {
+    const messages = chat.messages;
+    const last = messages[messages.length - 1];
+    const threadId = chat.threadId;
+    void messages.length;
+    void last?.content.length;
+    if (!conversation) return;
+
+    const turns = messages.reduce((n, m) => n + (m.role === 'user' ? 1 : 0), 0);
+    const ownSend = turns > userTurns;
+    // A different thread (or a loaded conversation) always opens at the bottom.
+    const switched = threadId !== lastThreadId;
+    userTurns = turns;
+    lastThreadId = threadId;
+
+    if (ownSend || switched || pinned) conversation.scrollTop = conversation.scrollHeight;
   });
 </script>
 
@@ -84,7 +124,7 @@
           <span>{activity}</span>
         </div>
       {/if}
-      <Composer {chat} {advertised} />
+      <Composer {chat} {advertised} models={chat.models} />
     </div>
   </div>
 </div>
@@ -144,6 +184,7 @@
     flex: 1;
     overflow-y: auto;
     min-height: 0;
+    overscroll-behavior: contain;
   }
 
   .conv {

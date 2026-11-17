@@ -130,6 +130,7 @@ pub fn run() {
             commands::send_request,
             commands::cancel_request,
             commands::get_cwd,
+            commands::list_models,
             commands::shutdown_backend,
             commands::reconnect,
             commands::get_connection_state,

@@ -1,0 +1,45 @@
+# Plan: Model Selection end-to-end (desktop → backend)
+
+## Goal
+Make the model selector in chibi-desktop real: the UI shows the actual list of models available to the user, the chosen model is sent with chat requests, and the backend honors it per thread. Remove all hardcoded demo model lists.
+
+## Context (from investigation 2026-11-16 + plan review iteration 1)
+- Single stdio JSONL protocol in backend (`chibi/interfaces/stdio_runner.py`): `request` has no `model` field; model selection lives in per-thread persisted state via `set_active_model` (`chibi/services/user.py:50`), same path as the `/model <n>` slash branch (`stdio_runner.py:1042-1065`).
+- Models list: `get_models_available(...)` (`chibi/services/user.py:2479`) returns `list[ModelChangeSchema]` (`chibi/schemas/app.py:43-54`: provider, name, display_name, image_generation, video_generation).
+- Ready-made specs: `.project/protocol_v11/v11_01_discovery_task.md` (models/models_result) and `v11_01b_select_model_task.md`. We implement discovery + model-in-request; `select_model` frame is NOT implemented (explicit deviation: request field covers switching; null/absent model = no-op, not "clear override").
+- Version policy: PROTOCOL_VERSION stays 1; features via `capabilities` map (`.project/protocol_v11/README.md:22`).
+- **Backend compat fact (review H1)**: the backend REJECTS unknown message types with `{"type":"error","code":"unknown_message"}` (`stdio_runner.py:1273-1275`); the desktop pipeline then drops the unmatched error silently. ⇒ the client MUST send `models` only when `ready.capabilities.models === true`. Hard requirement, not optional.
+
+## Repos / branches (review C1)
+- Backend `/Users/sergio/Develop/personal/chibi`: NEW branch `feat/stdio-model-selection` off current main (26db23f). Worktree is DIRTY (`chibi/services/providers/melious.py` modified) — executors MUST NOT commit, revert, or touch pre-existing changes; PM commits only new/changed task files after review.
+- Desktop `/Users/sergio/Develop/personal/chibi-desktop`: branch `feat/model-selection` based on **`feat/v1-client2` (9b07ec2)** — NOT main (main is scaffold-only fec278b; all v1 code lives on feat/v1-client2, PR #1 open). T6 PR: base `feat/v1-client2` (stacked on PR #1). If PR #1 merges before our PR opens, rebase onto main and target main instead.
+- Backend cleanup block (GOOGLE_SEARCH_*, HIDE_* removal etc.) stays FROZEN.
+
+## Tasks (in execution order)
+
+### T1: backend-model-field (chibi repo)
+In `stdio_runner.py`: accept optional `model` (string|null) in `_valid_request` (return block ~:846-859); in `_run_request` (:984+), before `handle_user_prompt`, if `message["model"]` is a non-empty string, resolve + activate it via the logic factored OUT of the `/model <arg>` branch (:1042-1065) into a shared helper. Semantics (review H3, recorded deviation from spec 1b): the field is the model id (`name`), exact match; unknown/invalid → `invalid_argument` error frame (existing path); null/absent = no-op (NOT "clear override"). Do NOT match on `display_name` (it is mutated with the 🟢 active marker at `user.py:2502-2504`). Must include: regression test that bare `/model` text listing and `/model <n>` behavior is byte-unchanged (spec invariant). Tests: model honored, absent = no-op, invalid → error. Gates (chibi AGENTS.md §4): `task lint && task test` (or `ruff format --check . && ruff check . && mypy chibi/ && pytest -q`). New IDE-protocol tests in `tests/runners/test_ide_*.py` (pattern: `test_ide_cwd_updates.py`); wire fixtures under `tests/fixtures/ide_protocol/` (14 files currently) + README scenario entry. CHANGELOG: append under the existing latest released heading style — create `## [Unreleased]` at top per Keep-a-Changelog (confirm with owner at PR time). Dependencies: none.
+
+### T2: backend-models-frame (chibi repo, sequential with T1 — same file)
+Add `models` message branch → `models_result` per `v11_01_discovery_task.md`: `{type:"models_result", request_id, models:[{name,provider,display_name,active,image_generation}], default:{provider,model}}`. Validate `request_id` (missing/invalid → error frame; README invariant #3). `active` from existing `"🟢" in display_name` logic (:1040-1041). `default` semantics (review H4): the account-level fallback from `chibi/models.py:756-778` chain (`gpt_settings.default_provider` → `first_chat_ready_provider_name`) — NOT the thread override. **hide_models/hide_imagine filtering (review H2): at the new stdio branch only (opt-in param or local filter), NOT inside `get_models_available`** — shared helper feeds `/model` and `/info` whose text output must stay byte-compatible. Add `capabilities.models: true` to ready frame (:1222-224; keep `commands` key). Recorded deviation (review L6): top-level `agent: {name}` in ready is NOT implemented (desktop doesn't need it). Tests + fixtures + README scenario + CHANGELOG. Same gates. Dependencies: T1.
+
+### T3: protocol-crate (chibi-desktop, branch feat/model-selection)
+`crates/chibi-protocol/src/protocol.rs`: `Request` gains `model: Option<String>` (+ optional `provider: Option<String>`, review H3) — serde default, skip-none (:196-216); `ClientMessage::Models { request_id }`; `ServerMessage::ModelsResult { request_id, models: Vec<ModelEntry{name,provider,display_name,active,image_generation}>, default: Option<DefaultModel{provider,model}> }`; `Capabilities` gains `#[serde(default)] models: bool` (:92-95); export types in `lib.rs`. New frozen fixtures in `crates/chibi-protocol/tests/fixtures/ide_protocol/` byte-identical to the backend set; update `round_trip.rs`/`protocol_fixtures.rs`. Gate note (review L5): `fixture_drift.rs` is `#[ignore]`d — run `cargo test -p chibi-protocol --test fixture_drift -- --ignored` with `CHIBI_REPO` env pointed at the chibi checkout. Dependencies: T1, T2.
+
+### T4: client-bridge (chibi-desktop)
+`crates/chibi-client/src/request_pipeline.rs`: `RequestArgs` gains `model`/`provider: Option<String>` + builder setters (:177-206); forward into `ClientMessage::Request` (:856-865). `Models` send path + `models_result` channel (like `cwd_tx`/`agent_tx` :501-508) surfaced as event; store advertised Capabilities (extend `commands()` accessor). **Capability gating is mandatory (H1): expose `models_advertised()` and send `Models` only if true.** `src-tauri/src/bridge.rs`: `SendRequestSpec` gains `model`/`provider` (:200-207), set on RequestArgs (:912-921); new `list_models` command mirroring `get_cwd` (:1010-1035) including a `BridgeMode::Mock` arm (review M3); capabilities plumbed through `ReadyInfo` (:241-244, :718-721). `src-tauri/src/commands.rs`: `send_request` signature (:561) + `list_models` command. `tests/fake_backend.py` (review M3): `models` handler + scenario (pattern: `handle_get_cwd` :467-490). Dependencies: T3.
+
+### T5: desktop-ui (chibi-desktop, app/src)
+Identifier-space unification (review M1): selector options are `{value,label}[]` where value = model id (`name`), label = display_name; extend `ModelSelector.svelte` contract (currently `options: string[]`, value==label :15-21). Delete placeholder `App.svelte:24-26` (dev harness) and Composer fallback (`Composer.svelte:33-36`); wiring point is `ChatScreen.svelte:87` — pass real models to Composer (review M4); selection writes `chat.model` (the id). `state.svelte.ts:221` invoke gains `model: this.model ?? null` (+provider if adopted); `lastModel` now stores the id (wire-meaningful; `state.svelte.ts:309` already sets `message.model` from result id — same space, review M1). Transport contract (review M2): `app/src/transport/types.ts` — `EVENT_*` constant (:14-27), `BackendEventName` union (:29-40), `EventPayloadMap`, `CommandMap` (:309-335, cf. get_cwd :312), `SendRequestArgs` (:280-286), + `app/src/transport/tauri.ts`. UI sends Models only when ready capability flag is true; otherwise selector shows a disabled/empty state (graceful, no silent failure). Gates: svelte-check + vitest green. Dependencies: T4.
+
+### T6: pr-model-selection (chibi-desktop)
+PR `feat/model-selection` → **base `feat/v1-client2`** (stacked on PR #1; if #1 merged by then, rebase onto main and target main). Title per convention, e.g. "Feat: Wire real model selection through the desktop client". Assignee s-nagaev. Gates green incl. fixture_drift --ignored. Changelog entry per repo style. Backend branch stays local (no push — owner decides). Dependencies: T1-T5. PR description/commits follow pm_extension_pull_requests.md (no long dash, no banned phrases).
+
+## Open Questions
+- None blocking. Assumptions: (A1) per-thread persisted selection via `set_active_model`; (A2) models/models_result per v11_01 spec; (A3) no PROTOCOL_VERSION bump.
+
+## Notes
+- Executors never commit; PM commits after APPROVED review.
+- Chibi worktree dirty (`melious.py`) — untouched by executors.
+- TUI repo untouched; fixtures are chibi-repo-owned, byte-parity enforced by fixture_drift.
+- Review iteration 1 resolved: C1 (branch base), H1-H4, M1-M5, L1-L7 (changelog Unreleased heading; tests placement; request_id validation; agent:name deviation recorded).

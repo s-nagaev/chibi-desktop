@@ -175,6 +175,7 @@
     overflow-y: auto;
     padding: 0 var(--sp-3);
     min-height: 0;
+    overscroll-behavior: contain;
   }
 
   .thread-group {

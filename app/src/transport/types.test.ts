@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   EVENT_INSTALL_PROGRESS,
+  EVENT_MODELS,
+  type CommandMap,
   type EventPayloadMap,
   type InstallProgressEvent,
 } from './types';
@@ -63,5 +65,38 @@ describe('InstallProgressEvent shape', () => {
           break;
       }
     }
+  });
+});
+
+describe('model catalog payload', () => {
+  it('accepts the list_models answer and the backend://models payload', () => {
+    // Compile-time check: the fixture must satisfy the event-map entry for
+    // backend://models, and the command's resolve type carries the same shape.
+    const catalog: EventPayloadMap[typeof EVENT_MODELS] = {
+      models: [
+        {
+          name: 'glm-5.3-flash',
+          provider: 'Melious',
+          displayName: 'GLM 5.3 Flash',
+          active: true,
+          imageGeneration: false,
+        },
+      ],
+      default: { provider: 'Melious', model: 'glm-5.3-flash' },
+    };
+    const command: CommandMap['list_models'][0] = { threadId: null };
+
+    expect(catalog.models[0].name).toBe(command.threadId ?? 'glm-5.3-flash');
+    expect(catalog.default?.model).toBe('glm-5.3-flash');
+  });
+
+  it('omits nothing but default when no chat provider is configured', () => {
+    // The event strips a null `default` (bridge `no_nulls`), the command
+    // answers `null`: both shapes must be assignable.
+    const fromEvent: EventPayloadMap[typeof EVENT_MODELS] = { models: [] };
+    const fromCommand: CommandMap['list_models'][1] = { models: [], default: null };
+
+    expect(fromEvent.default).toBeUndefined();
+    expect(fromCommand.default).toBeNull();
   });
 });

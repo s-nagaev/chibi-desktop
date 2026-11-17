@@ -1,65 +1,210 @@
-import { describe, expect, it } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { parseMarkdown, renderInline } from './markdown';
+import MessageBubble from './MessageBubble.svelte';
+import { handleCodeCopyClick, renderMarkdown, sanitizeHtml } from './markdown';
+import type { ChatMessage } from './state.svelte';
 
-describe('renderInline', () => {
-  it('escapes HTML before applying markup', () => {
-    expect(renderInline('<script>alert(1)</script>')).toBe(
-      '&lt;script&gt;alert(1)&lt;/script&gt;',
+/** Parse rendered HTML the way the bubble consumes it (`{@html}` on a div). */
+function dom(html: string): HTMLElement {
+  const host = document.createElement('div');
+  host.innerHTML = html;
+  return host;
+}
+
+function message(overrides: Partial<ChatMessage> = {}): ChatMessage {
+  return { id: 'm1', role: 'assistant', content: '', createdAt: 0, streaming: false, lost: false, ...overrides };
+}
+
+afterEach(() => {
+  document.body.innerHTML = '';
+  vi.restoreAllMocks();
+});
+
+describe('renderMarkdown: blocks', () => {
+  it('renders a markdown table as a real table', () => {
+    const host = dom(
+      renderMarkdown('| name | qty |\n| --- | --- |\n| bolts | 4 |\n| nuts | 12 |'),
     );
+
+    const wrap = host.querySelector('.table-wrap');
+    expect(wrap).not.toBeNull();
+    const table = wrap?.querySelector('table');
+    expect(table).not.toBeNull();
+    expect([...table!.querySelectorAll('th')].map((th) => th.textContent)).toEqual([
+      'name',
+      'qty',
+    ]);
+    expect(
+      [...table!.querySelectorAll('tbody tr')].map((tr) =>
+        [...tr.querySelectorAll('td')].map((td) => td.textContent?.trim()).join('/'),
+      ),
+    ).toEqual(['bolts/4', 'nuts/12']);
   });
 
-  it('renders inline code and shields it from other rules', () => {
-    expect(renderInline('run `cargo **test**` now')).toBe(
-      'run <code>cargo **test**</code> now',
-    );
+  it('renders paragraphs, headings, lists, quotes and rules', () => {
+    const host = dom(renderMarkdown('# Title\n\nIntro\n\n- one\n- two\n\n1. first\n2. second\n\n> quoted\n\n---'));
+
+    expect(host.querySelector('h1')?.textContent).toBe('Title');
+    expect(host.querySelector('p')?.textContent).toBe('Intro');
+    expect([...host.querySelectorAll('ul li')].map((li) => li.textContent)).toEqual(['one', 'two']);
+    expect([...host.querySelectorAll('ol li')].map((li) => li.textContent)).toEqual(['first', 'second']);
+    expect(host.querySelector('blockquote')?.textContent).toContain('quoted');
+    expect(host.querySelector('hr')).not.toBeNull();
   });
 
-  it('renders bold and italic', () => {
-    expect(renderInline('**bold** and *italic* and _also_')).toBe(
-      '<strong>bold</strong> and <em>italic</em> and <em>also</em>',
-    );
+  it('renders inline formatting and safe links', () => {
+    const host = dom(renderMarkdown('**bold** and *italic* and `cargo **test**` and [docs](https://example.com)'));
+
+    expect(host.querySelector('strong')?.textContent).toBe('bold');
+    expect(host.querySelector('em')?.textContent).toBe('italic');
+    // Inline code keeps its content verbatim, unformatted.
+    expect(host.querySelector('p > code')?.textContent).toBe('cargo **test**');
+    expect(host.querySelector('p > code strong')).toBeNull();
+
+    const link = host.querySelector('a');
+    expect(link?.getAttribute('href')).toBe('https://example.com');
+    expect(link?.getAttribute('target')).toBe('_blank');
+    expect(link?.getAttribute('rel')).toBe('noopener noreferrer');
   });
 
-  it('renders only safe links', () => {
-    expect(renderInline('[docs](https://example.com)')).toBe(
-      '<a href="https://example.com" target="_blank" rel="noopener noreferrer">docs</a>',
-    );
-    expect(renderInline('[x](javascript:alert(1))')).toBe('[x](javascript:alert(1))');
+  it('linkifies bare urls', () => {
+    const host = dom(renderMarkdown('see https://example.com/docs for details'));
+    expect(host.querySelector('a')?.getAttribute('href')).toBe('https://example.com/docs');
   });
 });
 
-describe('parseMarkdown', () => {
-  it('parses paragraphs, headings and lists', () => {
-    const blocks = parseMarkdown('# Title\n\nIntro text\n\n- one\n- two\n\n1. first\n2. second');
-    expect(blocks).toEqual([
-      { type: 'h1', text: 'Title' },
-      { type: 'p', text: 'Intro text' },
-      { type: 'ul', items: ['one', 'two'] },
-      { type: 'ol', items: ['first', 'second'] },
-    ]);
+describe('renderMarkdown: fenced code', () => {
+  const RUST = '```rust\nfn main() {\n    let x: u32 = 1; // hi\n}\n```';
+
+  it('highlights the code with theme token classes', () => {
+    const host = dom(renderMarkdown(RUST));
+
+    const code = host.querySelector('pre > code.hljs.language-rust');
+    expect(code).not.toBeNull();
+    expect(code!.querySelector('.hljs-keyword')?.textContent).toBe('fn');
+    expect(code!.querySelector('.hljs-comment')?.textContent).toBe('// hi');
+    expect(code!.textContent).toContain('let x: u32 = 1;');
   });
 
-  it('parses fenced code blocks with their language', () => {
-    const blocks = parseMarkdown('```rust\nfn main() {}\n```');
-    expect(blocks).toEqual([{ type: 'code', lang: 'rust', code: 'fn main() {}' }]);
+  it('labels the block and exposes the raw source to the copy button', () => {
+    const host = dom(renderMarkdown(RUST));
+
+    expect(host.querySelector('.code-lang')?.textContent).toBe('rust');
+    const button = host.querySelector<HTMLButtonElement>('.code-copy');
+    expect(button?.textContent).toBe('Copy');
+    // The payload is the unhighlighted source, not the highlighted markup.
+    expect(decodeURIComponent(button!.dataset.code!)).toBe('fn main() {\n    let x: u32 = 1; // hi\n}\n');
   });
 
-  it('treats an unclosed fence as code to the end', () => {
-    const blocks = parseMarkdown('text\n\n```\ncode line');
-    expect(blocks).toEqual([
-      { type: 'p', text: 'text' },
-      { type: 'code', lang: '', code: 'code line' },
-    ]);
+  it('falls back to escaped text without a language', () => {
+    const host = dom(renderMarkdown('```\n<script>alert(1)</script>\n```'));
+
+    expect(host.querySelector('script')).toBeNull();
+    const code = host.querySelector('pre > code');
+    expect(code?.textContent?.trim()).toBe('<script>alert(1)</script>');
+    expect(host.querySelector('.hljs-keyword')).toBeNull();
+    expect(host.querySelector('.code-lang')?.textContent).toBe('text');
   });
 
-  it('caps heading depth at h3 and supports blockquotes and rules', () => {
-    const blocks = parseMarkdown('#### deep\n> quoted\n---');
-    expect(blocks.map((b) => b.type)).toEqual(['h3', 'blockquote', 'hr']);
+  it('degrades to plain text for a language outside the bundle', () => {
+    const host = dom(renderMarkdown('```fortran\nprogram x\nend\n```'));
+
+    const code = host.querySelector('pre > code');
+    expect(code?.querySelector('span')).toBeNull();
+    expect(code?.textContent).toContain('program x');
+    expect(host.querySelector('.code-lang')?.textContent).toBe('fortran');
   });
 
-  it('escapes html inside code fences at render time (raw text kept)', () => {
-    const blocks = parseMarkdown('```\n<script>x</script>\n```');
-    expect(blocks[0]).toMatchObject({ type: 'code', code: '<script>x</script>' });
+  it('covers the languages the backend emits', () => {
+    for (const [lang, src] of [
+      ['python', 'def f(x):\n    return x + 1'],
+      ['typescript', 'const a: string = "x";'],
+      ['json', '{"a": 1}'],
+      ['bash', 'echo "$HOME"'],
+    ] as const) {
+      const host = dom(renderMarkdown('```' + lang + '\n' + src + '\n```'));
+      const code = host.querySelector('pre > code.hljs');
+      expect(code?.querySelector('span[class^="hljs-"]'), lang).not.toBeNull();
+    }
+  });
+});
+
+describe('sanitization', () => {
+  it('strips scripts, frames and event handlers', () => {
+    const cleaned = sanitizeHtml(
+      '<p onclick="alert(1)">ok</p><script>alert(1)</script><iframe src="https://evil.test"></iframe>',
+    );
+
+    const host = dom(cleaned);
+    expect(host.querySelector('script')).toBeNull();
+    expect(host.querySelector('iframe')).toBeNull();
+    expect(host.querySelector('p')?.getAttribute('onclick')).toBeNull();
+    expect(host.querySelector('p')?.textContent).toBe('ok');
+  });
+
+  it('keeps the markup the pipeline produces (token classes, copy payload)', () => {
+    const host = dom(renderMarkdown('```rust\nfn main() {}\n```'));
+
+    expect(host.querySelector('.hljs-keyword')).not.toBeNull();
+    expect(host.querySelector('.code-copy')?.getAttribute('data-code')).not.toBeNull();
+  });
+
+  it('never renders raw html in a message', () => {
+    const host = dom(renderMarkdown('<img src=x onerror="alert(1)"> and <b>not bold</b>'));
+
+    expect(host.querySelector('img')).toBeNull();
+    expect(host.querySelector('b')).toBeNull();
+    expect(host.textContent).toContain('<img src=x onerror="alert(1)">');
+  });
+
+  it('never renders images: a message does not fetch remote resources', () => {
+    const host = dom(renderMarkdown('![alt](https://evil.test/x.png)'));
+
+    expect(host.querySelector('img')).toBeNull();
+    expect(host.querySelector('pre, table')).toBeNull();
+  });
+});
+
+describe('code copy integration', () => {
+  it('copies the clicked block and flips its label', () => {
+    const host = dom(renderMarkdown('```rust\nfn main() {}\n```'));
+    const button = host.querySelector<HTMLButtonElement>('.code-copy')!;
+    const write = vi.fn();
+
+    expect(handleCodeCopyClick(button, write)).toBe(true);
+    expect(write).toHaveBeenCalledWith('fn main() {}\n');
+    expect(button.textContent).toBe('Copied');
+  });
+
+  it('ignores clicks outside a copy button', () => {
+    const host = dom(renderMarkdown('```rust\nfn main() {}\n```'));
+    const write = vi.fn();
+
+    expect(handleCodeCopyClick(host.querySelector('code'), write)).toBe(false);
+    expect(handleCodeCopyClick(null, write)).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('copies from the bubble through the delegated listener', () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = mount(MessageBubble, {
+      target,
+      props: { message: message({ content: '```bash\necho "$HOME"\n```' }) },
+    });
+    flushSync();
+
+    const button = target.querySelector<HTMLButtonElement>('.code-copy')!;
+    expect(button).not.toBeNull();
+    button.click();
+
+    expect(writeText).toHaveBeenCalledWith('echo "$HOME"\n');
+    expect(button.textContent).toBe('Copied');
+
+    unmount(instance);
   });
 });

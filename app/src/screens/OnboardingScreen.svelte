@@ -9,7 +9,7 @@
   import { onMount } from 'svelte';
   import { ModelSelector } from '../components';
   import { router } from '../lib/router.svelte';
-  import { MODEL_OPTIONS, OnboardingWizard, PROVIDER_KEYS } from './onboarding/wizard.svelte';
+  import { OnboardingWizard, PROVIDER_KEYS } from './onboarding/wizard.svelte';
 
   const wizard = new OnboardingWizard();
 
@@ -306,13 +306,17 @@
           <div class="model-row">
             <ModelSelector
               bind:value={wizard.model}
-              options={MODEL_OPTIONS.map((option) => option.id)}
+              options={wizard.modelOptions}
               label="Default model"
               id="onboarding-model-select"
+              disabled={wizard.modelOptions.length === 0}
             />
           </div>
-          {#if wizard.modelDescription(wizard.model)}
-            <p class="model-desc" data-testid="model-desc">{wizard.modelDescription(wizard.model)}</p>
+          {#if wizard.modelsLoaded && wizard.models.length === 0}
+            <p class="model-desc" data-testid="model-none">
+              This backend advertises no model catalog, so there is nothing to pick here. The
+              composer selector fills in once a provider is configured.
+            </p>
           {/if}
 
           {#if wizard.providerKeyRequired}
@@ -388,14 +392,22 @@
 <style>
   .onboarding {
     flex: 1;
+    min-height: 0;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: center;
     padding: var(--sp-6) var(--sp-5);
+    /* Same reason as settings: the wizard scrolls inside itself instead of
+       relying on a page scrollbar. */
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .wizard {
     width: 100%;
     max-width: 620px;
+    /* Auto margins center the wizard while there is room and keep its top
+       reachable when it is taller than the viewport. */
+    margin: auto 0;
   }
 
   .welcome {

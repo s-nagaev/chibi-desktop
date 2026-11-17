@@ -21,6 +21,7 @@ export const EVENT_BACKEND_ERROR = 'backend://backend_error';
 export const EVENT_MESSAGE = 'backend://message';
 export const EVENT_AGENT_EVENT = 'backend://agent_event';
 export const EVENT_CWD_UPDATE = 'backend://cwd_update';
+export const EVENT_MODELS = 'backend://models';
 export const EVENT_INSTALL_PROGRESS = 'backend://install_progress';
 
 export type BackendEventName =
@@ -34,6 +35,7 @@ export type BackendEventName =
   | typeof EVENT_MESSAGE
   | typeof EVENT_AGENT_EVENT
   | typeof EVENT_CWD_UPDATE
+  | typeof EVENT_MODELS
   | typeof EVENT_INSTALL_PROGRESS;
 
 /** `backend://connection` payload (`ConnectionState` + the stalled advisory extras). */
@@ -58,6 +60,12 @@ export interface ReadyInfo {
   serverVersion?: string;
   protocolVersion: number;
   commands: string[];
+  /**
+   * The backend advertises the model catalog (`capabilities.models`). Always
+   * present, `false` when unadvertised: the UI must not call `list_models`
+   * when it is false.
+   */
+  models: boolean;
 }
 
 export type StatusEvent = { requestId: string; threadId: string; state: 'queued' | 'running' };
@@ -114,6 +122,34 @@ export interface AgentEventEvent {
 export interface CwdUpdateEvent {
   threadId?: string;
   cwd: string;
+}
+
+/** One entry of the model catalog (`ModelWire` in bridge.rs). */
+export interface ModelEntry {
+  /** The model id a `send_request` selects. */
+  name: string;
+  provider: string;
+  /** Human-readable name for the selector label. */
+  displayName: string;
+  /** The model the requested thread currently uses. */
+  active: boolean;
+  imageGeneration: boolean;
+}
+
+/** Account-level default chat selection. */
+export interface DefaultModel {
+  provider: string;
+  model: string;
+}
+
+/**
+ * The model catalog: the `list_models` return value and the
+ * `backend://models` payload. `default` is absent/null when no chat provider
+ * is configured (the event omits it, the command answers `null`).
+ */
+export interface ModelsCatalog {
+  models: ModelEntry[];
+  default?: DefaultModel | null;
 }
 
 export type InstallProgressEvent = {
@@ -280,6 +316,8 @@ export interface InstallPlan {
 export interface SendRequestArgs {
   prompt: string;
   threadId: string;
+  /** Model id to run the turn on; omitted/null keeps the backend default. */
+  model?: string | null;
   workspaceRoot?: string | null;
   editorContext?: EditorContext | null;
 }
@@ -310,6 +348,12 @@ export interface CommandMap {
   send_request: [SendRequestArgs, SendRequestAck];
   cancel_request: [{ requestId: string }, void];
   get_cwd: [{ threadId: string }, void];
+  /**
+   * Model catalog for one thread (the frontend thread UUID; null asks for the
+   * backend default thread). Capability-gated: a backend whose ready frame
+   * does not advertise `models` fails instead of answering a catalog.
+   */
+  list_models: [{ threadId?: string | null }, ModelsCatalog];
   shutdown_backend: [undefined, void];
   reconnect: [undefined, void];
   get_connection_state: [undefined, ConnectionEvent];
@@ -362,6 +406,7 @@ export type EventPayloadMap = {
   [EVENT_MESSAGE]: BackgroundMessageEvent;
   [EVENT_AGENT_EVENT]: AgentEventEvent;
   [EVENT_CWD_UPDATE]: CwdUpdateEvent;
+  [EVENT_MODELS]: ModelsCatalog;
   [EVENT_INSTALL_PROGRESS]: InstallProgressEvent;
 };
 

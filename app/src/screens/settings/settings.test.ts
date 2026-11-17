@@ -48,7 +48,7 @@ function snapshot(values: [string, KeyValueWire][], path = '/Users/tester/chibi-
 function seedBase(): void {
   mock()
     .respond('get_connection_state', { state: 'connected', mock: true })
-    .respond('get_ready_info', { protocolVersion: 1, commands: [] })
+    .respond('get_ready_info', { protocolVersion: 1, commands: [], models: false })
     .respond('get_app_settings', APP_SETTINGS)
     .respond('app_version', '0.1.0')
     .respond('get_backend_info', { mock: true, resolvedProgram: '/usr/bin/chibi-bot', protocolVersion: 1, serverVersion: '0.9.2' })

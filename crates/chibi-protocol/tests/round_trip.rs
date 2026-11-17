@@ -4,7 +4,8 @@
 
 use chibi_protocol::{
     AgentEventKind, Capabilities, ClientCapabilities, ClientInfo, ClientMessage, CursorPosition,
-    ErrorCode, ProtocolVersion, Selection, ServerInfo, ServerMessage, StatusState, Usage,
+    DefaultModel, ErrorCode, ModelEntry, ProtocolVersion, Selection, ServerInfo, ServerMessage,
+    StatusState, Usage,
 };
 
 /// Every client → server frame type defined in protocol.rs, as a canonical
@@ -41,6 +42,29 @@ fn client_frames() -> Vec<ClientMessage> {
                 character: 8,
             }),
             language_id: Some("rust".into()),
+            model: Some("gpt-example".into()),
+        },
+        // Same request without a model selection: the optional field stays
+        // off the wire and round-trips through `None`.
+        ClientMessage::Request {
+            request_id: "01HXY9K1NOMODEL0".into(),
+            thread_id: 4,
+            prompt: "plain".into(),
+            workspace_root: "/tmp".into(),
+            active_file: None,
+            selection: None,
+            cursor_position: None,
+            language_id: None,
+            model: None,
+        },
+        ClientMessage::Models {
+            request_id: "01HXY9K5MODELS0".into(),
+            thread_id: Some(3),
+        },
+        // The thread selector is optional and omitted when absent.
+        ClientMessage::Models {
+            request_id: "01HXY9K5MODELS1".into(),
+            thread_id: None,
         },
         ClientMessage::GetCwd { thread_id: 42 },
         ClientMessage::Cancel {
@@ -62,6 +86,7 @@ fn server_frames() -> Vec<ServerMessage> {
             }),
             capabilities: Some(Capabilities {
                 commands: vec!["/reset".into(), "/model".into()],
+                models: true,
             }),
         },
         ServerMessage::Status {
@@ -102,6 +127,36 @@ fn server_frames() -> Vec<ServerMessage> {
         ServerMessage::CwdUpdate {
             thread_id: 42,
             cwd: "/Users/dev/chibi".into(),
+        },
+        ServerMessage::ModelsResult {
+            request_id: "01HXY9K5MODELS0".into(),
+            models: vec![
+                ModelEntry {
+                    name: "gpt-example".into(),
+                    provider: "openai".into(),
+                    display_name: "GPT-Example".into(),
+                    active: true,
+                    image_generation: false,
+                },
+                ModelEntry {
+                    name: "qwen-fake".into(),
+                    provider: "alibaba".into(),
+                    display_name: "Qwen-Fake".into(),
+                    active: false,
+                    image_generation: true,
+                },
+            ],
+            default: Some(DefaultModel {
+                provider: "openai".into(),
+                model: "gpt-example".into(),
+            }),
+        },
+        // No configured chat provider: `default` is null on the wire and
+        // parses back to `None`.
+        ServerMessage::ModelsResult {
+            request_id: "01HXY9K5MODELS1".into(),
+            models: vec![],
+            default: None,
         },
         ServerMessage::Error {
             request_id: Some("01HXY9K1ABCDEFGH".into()),
@@ -195,5 +250,87 @@ fn protocol_version_rejects_everything_but_one() {
             serde_json::from_str::<ClientMessage>(&line).is_err(),
             "protocol version {bad} must not parse"
         );
+    }
+}
+
+/// The `models` request frame serializes the exact wire shape: `request_id`
+/// always present, `thread_id` only when a thread is named. A frame without a
+/// selection round-trips byte-for-byte against the canonical fixture shape.
+#[test]
+fn models_request_frame_wire_shape() {
+    let with_thread = ClientMessage::Models {
+        request_id: "01HXY9K5MODELS0".into(),
+        thread_id: Some(3),
+    };
+    assert_eq!(
+        serde_json::to_string(&with_thread).unwrap(),
+        r#"{"type":"models","request_id":"01HXY9K5MODELS0","thread_id":3}"#
+    );
+
+    let without_thread = ClientMessage::Models {
+        request_id: "01HXY9K5MODELS0".into(),
+        thread_id: None,
+    };
+    let line = serde_json::to_string(&without_thread).unwrap();
+    assert_eq!(line, r#"{"type":"models","request_id":"01HXY9K5MODELS0"}"#);
+    assert_eq!(
+        serde_json::from_str::<ClientMessage>(&line).unwrap(),
+        without_thread
+    );
+}
+
+/// The optional `request.model` field: present when a selection is made,
+/// absent (not `null`) when there is none, and both spellings parse.
+#[test]
+fn request_model_field_serializes_only_when_selected() {
+    let with_model = ClientMessage::Request {
+        request_id: "R".into(),
+        thread_id: 1,
+        prompt: "hi".into(),
+        workspace_root: "/w".into(),
+        active_file: None,
+        selection: None,
+        cursor_position: None,
+        language_id: None,
+        model: Some("gpt-example".into()),
+    };
+    let without_model = ClientMessage::Request {
+        request_id: "R".into(),
+        thread_id: 1,
+        prompt: "hi".into(),
+        workspace_root: "/w".into(),
+        active_file: None,
+        selection: None,
+        cursor_position: None,
+        language_id: None,
+        model: None,
+    };
+
+    let value = serde_json::to_value(&with_model).unwrap();
+    assert_eq!(value["model"], "gpt-example");
+    let value = serde_json::to_value(&without_model).unwrap();
+    assert!(
+        value.get("model").is_none(),
+        "an absent selection must stay off the wire: {value}"
+    );
+
+    // A frame carrying the key, one carrying an explicit `null`, and one
+    // omitting it all parse: the first yields the selection, the other two
+    // yield `None`.
+    let with_key = r#"{"type":"request","request_id":"R","thread_id":1,"prompt":"hi","workspace_root":"/w","model":"gpt-example"}"#;
+    match serde_json::from_str::<ClientMessage>(with_key).unwrap() {
+        ClientMessage::Request { model, .. } => assert_eq!(model.as_deref(), Some("gpt-example")),
+        other => panic!("expected Request, got {other:?}"),
+    }
+    let with_null = r#"{"type":"request","request_id":"R","thread_id":1,"prompt":"hi","workspace_root":"/w","model":null}"#;
+    match serde_json::from_str::<ClientMessage>(with_null).unwrap() {
+        ClientMessage::Request { model, .. } => assert_eq!(model, None),
+        other => panic!("expected Request, got {other:?}"),
+    }
+    let omitted =
+        r#"{"type":"request","request_id":"R","thread_id":1,"prompt":"hi","workspace_root":"/w"}"#;
+    match serde_json::from_str::<ClientMessage>(omitted).unwrap() {
+        ClientMessage::Request { model, .. } => assert_eq!(model, None),
+        other => panic!("expected Request, got {other:?}"),
     }
 }
