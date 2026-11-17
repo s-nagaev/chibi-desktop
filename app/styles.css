@@ -290,6 +290,25 @@ pre code.hljs { color: var(--text-secondary); }
 
 .md strong { color: var(--text-primary); font-weight: 600; }
 
+/* Collapsible details (raw HTML kept by the sanitizer): a framed panel with
+   the disclosure marker visible and a padded body. */
+.md details {
+  margin: var(--sp-3) 0;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+
+.md summary {
+  cursor: pointer;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.md details[open] > summary { margin-bottom: var(--sp-2); }
+.md details > :last-child { margin-bottom: 0; }
+
 .md blockquote {
   margin: var(--sp-3) 0;
   padding: var(--sp-1) 0 var(--sp-1) var(--sp-4);

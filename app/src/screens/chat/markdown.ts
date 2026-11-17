@@ -33,8 +33,9 @@ function escapeHtml(src: string): string {
 }
 
 const md = new MarkdownIt({
-  // Raw HTML in a message stays text: only markdown syntax becomes markup.
-  html: false,
+  // Raw HTML in a message becomes real markup; the sanitizer below is the
+  // security boundary, markdown-it only turns it on.
+  html: true,
   // Bare URLs become links, as in every chat client.
   linkify: true,
   // A single newline is a soft break; model prose is not a poem.
@@ -107,6 +108,42 @@ function decodeCode(payload: string): string {
 }
 
 /**
+ * Tags a chat message has no business carrying. A denylist on top of the
+ * DOMPurify default html profile, not a custom allowlist: the profile keeps
+ * the markup the pipeline and plugins produce (KaTeX spans, footnote links,
+ * `details`/`summary`), while these entries only drop what could execute,
+ * navigate, or fetch remote resources (`img` included, so a message never
+ * loads remote images).
+ *
+ * `button` is deliberately absent: the pipeline's own copy control
+ * (`renderCodeBlock`) is a `<button>`, so forbidding the tag would break it.
+ * A message-authored `<button>` is inert anyway — event handlers are stripped
+ * and `form` is forbidden, so there is nothing to submit or trigger.
+ */
+const FORBIDDEN_TAGS = [
+  'script',
+  'iframe',
+  'object',
+  'embed',
+  'form',
+  'input',
+  'select',
+  'textarea',
+  'link',
+  'meta',
+  'base',
+  'img',
+];
+
+/**
+ * Attributes a chat message has no business carrying. Event-handler
+ * attributes (`on*`) never appear here because DOMPurify's default html
+ * allowlist does not permit any of them (see the `onclick` test); `srcdoc`
+ * is denied explicitly as the iframe inline-document escape hatch.
+ */
+const FORBIDDEN_ATTRS = ['srcdoc'];
+
+/**
  * Final pipeline stage: drops anything a message has no business carrying
  * (scripts, event handlers, frames) while keeping the markup markdown-it and
  * highlight.js produced, including the token classes and the copy payload.
@@ -114,6 +151,8 @@ function decodeCode(payload: string): string {
 export function sanitizeHtml(html: string): string {
   return DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
+    FORBID_TAGS: FORBIDDEN_TAGS,
+    FORBID_ATTR: FORBIDDEN_ATTRS,
     ADD_ATTR: ['target', 'rel', 'data-code'],
   });
 }

@@ -150,19 +150,60 @@ describe('sanitization', () => {
     expect(host.querySelector('.code-copy')?.getAttribute('data-code')).not.toBeNull();
   });
 
-  it('never renders raw html in a message', () => {
-    const host = dom(renderMarkdown('<img src=x onerror="alert(1)"> and <b>not bold</b>'));
-
-    expect(host.querySelector('img')).toBeNull();
-    expect(host.querySelector('b')).toBeNull();
-    expect(host.textContent).toContain('<img src=x onerror="alert(1)">');
-  });
-
   it('never renders images: a message does not fetch remote resources', () => {
     const host = dom(renderMarkdown('![alt](https://evil.test/x.png)'));
 
     expect(host.querySelector('img')).toBeNull();
     expect(host.querySelector('pre, table')).toBeNull();
+  });
+});
+
+describe('renderMarkdown: raw html', () => {
+  it('renders details/summary as real elements, open and closed', () => {
+    const openHost = dom(
+      renderMarkdown('<details open><summary>Expand me</summary>Hidden body</details>'),
+    );
+    expect(openHost.querySelector('details[open]')).not.toBeNull();
+    expect(openHost.querySelector('summary')?.textContent).toBe('Expand me');
+    expect(openHost.querySelector('details')?.textContent).toContain('Hidden body');
+
+    const closedHost = dom(
+      renderMarkdown('<details><summary>Expand me</summary>Hidden body</details>'),
+    );
+    expect(closedHost.querySelector('details')).not.toBeNull();
+    expect(closedHost.querySelector('details[open]')).toBeNull();
+    expect(closedHost.querySelector('summary')?.textContent).toBe('Expand me');
+  });
+
+  it('removes html comments silently', () => {
+    const host = dom(renderMarkdown('text <!-- hidden --> more'));
+
+    expect(host.innerHTML).not.toContain('<!--');
+    expect(host.innerHTML).not.toContain('hidden');
+    expect(host.textContent).not.toContain('hidden');
+  });
+
+  it('strips script tags with their content', () => {
+    const host = dom(renderMarkdown('<script>alert(1)</script>'));
+
+    expect(host.querySelector('script')).toBeNull();
+    expect(host.textContent).not.toContain('alert(1)');
+  });
+
+  it('strips img tags and event-handler attributes', () => {
+    const host = dom(renderMarkdown('before <img src=x onerror="alert(1)"> after'));
+
+    expect(host.querySelector('img')).toBeNull();
+    expect(host.innerHTML).not.toContain('onerror');
+    expect(host.textContent).toContain('before');
+    expect(host.textContent).toContain('after');
+  });
+
+  it('keeps harmless inline html', () => {
+    const host = dom(renderMarkdown('plain <b>bold</b> <em>italic</em>'));
+
+    expect(host.querySelector('b')?.textContent).toBe('bold');
+    expect(host.querySelector('em')?.textContent).toBe('italic');
   });
 });
 
