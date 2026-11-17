@@ -369,6 +369,35 @@ pre code.hljs { color: var(--text-secondary); }
   font-size: 1.05em;
 }
 
+/* Mermaid diagrams. The pipeline leaves an empty `.mermaid` placeholder with
+   a reserved min-height, so the bubble does not collapse and jump while the
+   (lazy-loaded, async) parser works or while the message is still streaming.
+   The finished SVG is centered and shrinks to the bubble, never overflows. */
+.md .mermaid {
+  display: flex;
+  justify-content: center;
+  min-height: 3rem;
+  margin: var(--sp-3) 0;
+}
+
+.md .mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.md .mermaid-error {
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--danger-border);
+  border-radius: var(--r-md);
+  background: var(--danger-bg);
+  color: var(--text-primary);
+  font-size: var(--fs-sm);
+}
+
+.md .mermaid-error pre {
+  margin: var(--sp-2) 0 0;
+}
+
 .md hr {
   border: none;
   border-top: 1px solid var(--border);

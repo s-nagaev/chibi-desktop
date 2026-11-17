@@ -7,6 +7,7 @@
    */
   import type { ChatMessage } from './state.svelte';
   import { handleCodeCopyClick, renderMarkdown } from './markdown';
+  import { renderMermaidPlaceholders } from './mermaid-render';
 
   let { message }: { message: ChatMessage } = $props();
 
@@ -31,6 +32,18 @@
     };
     el.addEventListener('click', onClick);
     return () => el.removeEventListener('click', onClick);
+  });
+
+  // Mermaid post-render: runs only when the delta stream has settled
+  // (`streaming` false), so the parser never sees a half-received diagram;
+  // while streaming, the placeholder keeps its reserved min-height. Re-runs
+  // are safe: placeholders already carrying `data-mermaid-state` are skipped,
+  // and finished diagrams come back from the render cache instantly.
+  $effect(() => {
+    if (message.streaming) return;
+    const el = bubble;
+    if (!el || !html.includes('class="mermaid"')) return;
+    void renderMermaidPlaceholders(el);
   });
 </script>
 

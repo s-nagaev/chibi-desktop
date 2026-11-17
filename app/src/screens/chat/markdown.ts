@@ -118,8 +118,16 @@ function renderCodeBlock(code: string, lang: string): string {
   );
 }
 
+// Mermaid diagrams bypass the code-block path entirely: the fence rule leaves
+// a placeholder div carrying the percent-encoded source, and the async
+// post-render step in mermaid-render.ts swaps it for a sanitised SVG once the
+// bubble is idle. The value is encoded explicitly, so the attribute can never
+// break out of its quotes, however exotic the diagram source is.
 md.renderer.rules.fence = (tokens, idx) => {
   const token = tokens[idx];
+  if (languageOf(token.info) === 'mermaid') {
+    return `<div class="mermaid" data-src="${encodeURIComponent(token.content)}"></div>\n`;
+  }
   return renderCodeBlock(token.content, languageOf(token.info));
 };
 
