@@ -392,14 +392,22 @@
 <style>
   .onboarding {
     flex: 1;
+    min-height: 0;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: center;
     padding: var(--sp-6) var(--sp-5);
+    /* Same reason as settings: the wizard scrolls inside itself instead of
+       relying on a page scrollbar. */
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .wizard {
     width: 100%;
     max-width: 620px;
+    /* Auto margins center the wizard while there is room and keep its top
+       reachable when it is taller than the viewport. */
+    margin: auto 0;
   }
 
   .welcome {

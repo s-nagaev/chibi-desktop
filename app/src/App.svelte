@@ -68,7 +68,9 @@
   .app-shell {
     display: flex;
     flex-direction: column;
-    min-height: 100vh;
+    height: 100vh;
+    min-height: 0;
+    overflow: hidden;
   }
 
   .app-nav {
@@ -116,9 +118,12 @@
   main {
     flex: 1;
     display: flex;
+    min-height: 0;
+    overflow: hidden;
   }
 
   main > :global(*) {
     flex: 1;
+    min-height: 0;
   }
 </style>
