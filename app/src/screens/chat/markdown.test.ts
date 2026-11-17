@@ -275,6 +275,74 @@ describe('renderMarkdown: raw html', () => {
   });
 });
 
+describe('renderMarkdown: math (katex)', () => {
+  const MATH_CASES = [
+    ['inline dollars', 'energy is $E=mc^2$ in physics', '.katex'],
+    ['inline brackets', 'energy is \\(E=mc^2\\) in physics', '.katex'],
+    ['display dollars', '$$\\int_0^1 x \\, dx$$', '.katex-display'],
+    ['display brackets', '\\[\\int_0^1 x \\, dx\\]', '.katex-display'],
+  ] as const;
+
+  it('renders katex markup for all four delimiter forms', () => {
+    for (const [name, src, cls] of MATH_CASES) {
+      const host = dom(renderMarkdown(src));
+      expect(host.querySelector(cls), name).not.toBeNull();
+      // `output: 'html'` only: MathML would be stripped by the sanitizer.
+      expect(host.querySelector('math'), name).toBeNull();
+    }
+  });
+
+  it('keeps katex spans with class and inline style through the sanitizer', () => {
+    const host = dom(renderMarkdown('$\\alpha\\beta$'));
+
+    const katexRoot = host.querySelector('.katex')!;
+    expect(katexRoot.querySelector('.katex-html')).not.toBeNull();
+    // KaTeX positions glyphs with inline `style` attributes; the denylist
+    // sanitizer keeps them, otherwise formulas collapse into mush.
+    expect(katexRoot.querySelector('[style]')).not.toBeNull();
+  });
+
+  it('wraps display math in a section the sanitizer keeps', () => {
+    const host = dom(renderMarkdown('$$E=mc^2$$'));
+
+    const section = host.querySelector('section');
+    expect(section).not.toBeNull();
+    expect(section!.querySelector('.katex-display')).not.toBeNull();
+  });
+
+  it('renders malformed formulas as degraded markup without throwing', () => {
+    const src = 'broken: $\\frac{1}{2$ and \\(\\sqrt{\\) end';
+
+    expect(() => dom(renderMarkdown(src))).not.toThrow();
+    const host = dom(renderMarkdown(src));
+    // KaTeX's throwOnError:false path emits `katex-error` spans carrying the
+    // source in red instead of raising, so one bad formula cannot take the
+    // whole bubble down.
+    const errors = host.querySelectorAll('.katex-error');
+    expect(errors.length).toBe(2);
+    expect(errors[0]!.getAttribute('style')).toContain('#cc0000');
+    expect(errors[0]!.textContent).toContain('\\frac{1}{2');
+    expect(host.textContent).toContain('broken:');
+    expect(host.textContent).toContain('end');
+  });
+
+  it('does not swallow currency-like text as math', () => {
+    const host = dom(renderMarkdown('$100 and $200'));
+
+    // texmath's dollars rule requires a non-space character right after the
+    // opening `$` and before the closing one, so prices stay text.
+    expect(host.querySelector('.katex')).toBeNull();
+    expect(host.textContent).toContain('$100 and $200');
+  });
+
+  it('does not turn a lone dollar sign into math', () => {
+    const host = dom(renderMarkdown('that costs $5, give me $2'));
+
+    expect(host.querySelector('.katex')).toBeNull();
+    expect(host.textContent).toContain('$5, give me $2');
+  });
+});
+
 describe('code copy integration', () => {
   it('copies the clicked block and flips its label', () => {
     const host = dom(renderMarkdown('```rust\nfn main() {}\n```'));

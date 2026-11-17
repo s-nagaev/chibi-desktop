@@ -352,6 +352,23 @@ pre code.hljs { color: var(--text-secondary); }
 .md .footnote-ref > a { font-size: var(--fs-sm); }
 .md .footnote-backref { margin-left: var(--sp-1); }
 
+/* Math. texmath wraps display formulas in a bare `<section>`; KaTeX's own
+   stylesheet centers the `.katex-display` box, these rules give the wrapper
+   the block rhythm and let a wide formula scroll instead of overflowing
+   the bubble. Inline math keeps no special styling: it flows with text. */
+.md section:has(> .katex-display) {
+  margin: var(--sp-3) 0;
+  overflow-x: auto;
+}
+
+.md section:has(> .katex-display) > :last-child {
+  margin-bottom: 0;
+}
+
+.md .katex {
+  font-size: 1.05em;
+}
+
 .md hr {
   border: none;
   border-top: 1px solid var(--border);

@@ -11,10 +11,13 @@
  * `{@html}`.
  */
 import DOMPurify from 'dompurify';
+import katex from 'katex';
 import hljs from 'highlight.js/lib/common';
 import MarkdownIt, { type RendererRule } from 'markdown-it';
 import footnote from 'markdown-it-footnote';
 import githubAlerts from 'markdown-it-github-alerts';
+import texmath from 'markdown-it-texmath';
+import 'katex/dist/katex.min.css';
 
 /** Fenced block with no usable info string falls back to this label. */
 const PLAIN_TEXT = 'text';
@@ -69,6 +72,17 @@ md.renderer.rules.link_open = (tokens, idx, options, env) => {
 md.use(footnote);
 md.use(githubAlerts, {
   icons: { note: '', tip: '', important: '', warning: '', caution: '' },
+});
+
+// TeX math in all four conventional delimiter forms ($...$, $$...$$,
+// \(...\), \[...\]). `output: 'html'` only: the sanitizer below strips
+// `<math>` markup, so MathML would be dead weight; `throwOnError: false`
+// renders malformed formulas as red source text instead of raising, which
+// keeps a bad model output from breaking the whole bubble render.
+md.use(texmath, {
+  engine: katex,
+  delimiters: ['dollars', 'brackets'],
+  katexOptions: { output: 'html', throwOnError: false, trust: false },
 });
 
 /** First token of a fence info string, lowercased (`rust`, `js`, `bash`). */
