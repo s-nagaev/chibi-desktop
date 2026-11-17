@@ -1,21 +1,24 @@
 /**
- * Markdown-lite renderer for assistant output (design-doc §4: "bundled
- * markdown renderer", dependency-light). Produces a block model the bubble
- * component renders directly; every inline fragment is HTML-escaped before
- * any markup is added, so backend text can never inject HTML.
+ * Chat-message markdown pipeline (design-doc §4 and §7).
+ *
+ * markdown-it renders the message body (paragraphs, headings, lists, quotes,
+ * tables, links, fences); highlight.js colours fenced code with semantic token
+ * classes that the active theme turns into colours through the `--syn-*`
+ * tokens, so code restyles with the chrome in every palette; DOMPurify is the
+ * last stage, because message text is model output and therefore untrusted.
+ *
+ * Nothing here touches the DOM: the caller injects the sanitised string with
+ * `{@html}`.
  */
+import DOMPurify from 'dompurify';
+import hljs from 'highlight.js/lib/common';
+import MarkdownIt, { type RendererRule } from 'markdown-it';
 
-export interface MdBlock {
-  type: 'p' | 'h1' | 'h2' | 'h3' | 'code' | 'ul' | 'ol' | 'blockquote' | 'hr';
-  /** Inline HTML (p, h1-h3, blockquote). */
-  text?: string;
-  /** Inline HTML per list item (ul, ol). */
-  items?: string[];
-  /** Fenced-block info language (code). */
-  lang?: string;
-  /** Raw fenced-block text, escaped at render time (code). */
-  code?: string;
-}
+/** Fenced block with no usable info string falls back to this label. */
+const PLAIN_TEXT = 'text';
+
+/** How long the copy button reads "Copied" before it flips back. */
+const COPIED_LABEL_MS = 1200;
 
 const ESCAPES: Record<string, string> = {
   '&': '&amp;',
@@ -29,126 +32,114 @@ function escapeHtml(src: string): string {
   return src.replace(/[&<>"']/g, (ch) => ESCAPES[ch]);
 }
 
-/** Only http(s) and mailto targets become links; anything else stays text. */
-function safeHref(url: string): boolean {
-  return /^(https?:\/\/|mailto:)/i.test(url);
+const md = new MarkdownIt({
+  // Raw HTML in a message stays text: only markdown syntax becomes markup.
+  html: false,
+  // Bare URLs become links, as in every chat client.
+  linkify: true,
+  // A single newline is a soft break; model prose is not a poem.
+  breaks: false,
+});
+
+// Images would pull remote resources into the webview, which a chat message has
+// no business doing: the image rule is off, so `![alt](url)` keeps its text
+// (the URL surviving as an ordinary link) instead of becoming an `<img>`.
+md.disable('image');
+
+// Wide tables scroll on their own instead of stretching the bubble.
+md.renderer.rules.table_open = () => '<div class="table-wrap"><table>\n';
+md.renderer.rules.table_close = () => '</table></div>\n';
+
+// External links leave through the OS browser, never inside the app webview.
+const renderToken: RendererRule = (tokens, idx, options, _env, renderer) =>
+  renderer.renderToken(tokens, idx, options);
+
+md.renderer.rules.link_open = (tokens, idx, options, env) => {
+  tokens[idx].attrSet('target', '_blank');
+  tokens[idx].attrSet('rel', 'noopener noreferrer');
+  return renderToken(tokens, idx, options, env, md.renderer);
+};
+
+/** First token of a fence info string, lowercased (`rust`, `js`, `bash`). */
+function languageOf(info: string): string {
+  const [first = ''] = info.trim().split(/\s+/);
+  return first.toLowerCase();
+}
+
+function highlight(code: string, lang: string): string {
+  if (lang !== PLAIN_TEXT && hljs.getLanguage(lang)) {
+    try {
+      return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value;
+    } catch {
+      // Registered language that still refuses the input: plain text is fine.
+    }
+  }
+  return escapeHtml(code);
 }
 
 /**
- * Inline markdown on top of already-escaped text: `` `code` ``, `**bold**`,
- * `*italic*`/`_italic_`, `[label](url)`.
+ * One fenced block: a header with the language and a copy button, then the
+ * highlighted body. The button carries the raw source in `data-code` so the
+ * bubble can stay a single sanitised HTML island and still copy code.
  */
-export function renderInline(src: string): string {
-  let out = escapeHtml(src);
-  // Inline code first: its content must not be re-processed.
-  out = out.replace(/`([^`]+)`/g, (_, code: string) => `<code>${code}</code>`);
-  // Protect code-span output from bold/italic/link passes.
-  const stash: string[] = [];
-  out = out.replace(/<code>[\s\S]*?<\/code>/g, (m) => {
-    stash.push(m);
-    return `\u0000${stash.length - 1}\u0000`;
-  });
-  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
-  out = out.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
-  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label: string, url: string) => {
-    if (!safeHref(url)) return match;
-    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-  });
-  out = out.replace(/\u0000(\d+)\u0000/g, (_, i: string) => stash[Number(i)]);
-  return out;
+function renderCodeBlock(code: string, lang: string): string {
+  const label = lang || PLAIN_TEXT;
+  return (
+    '<div class="code-head">' +
+    `<span class="code-lang">${escapeHtml(label)}</span>` +
+    `<button type="button" class="code-copy" data-code="${escapeHtml(encodeURIComponent(code))}">Copy</button>` +
+    '</div>\n' +
+    `<pre><code class="hljs language-${escapeHtml(label)}">${highlight(code, lang)}</code></pre>\n`
+  );
 }
 
-/** Parse a markdown-lite document into renderable blocks. */
-export function parseMarkdown(src: string): MdBlock[] {
-  const lines = src.replace(/\r\n/g, '\n').split('\n');
-  const blocks: MdBlock[] = [];
-  let paragraph: string[] = [];
+md.renderer.rules.fence = (tokens, idx) => {
+  const token = tokens[idx];
+  return renderCodeBlock(token.content, languageOf(token.info));
+};
 
-  const flushParagraph = (): void => {
-    if (paragraph.length > 0) {
-      blocks.push({ type: 'p', text: renderInline(paragraph.join('\n')) });
-      paragraph = [];
-    }
-  };
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-
-    // Fenced code block.
-    const fence = line.match(/^```(\w*)\s*$/);
-    if (fence) {
-      flushParagraph();
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
-        codeLines.push(lines[i]);
-        i++;
-      }
-      blocks.push({ type: 'code', lang: fence[1] || '', code: codeLines.join('\n') });
-      continue;
-    }
-
-    // Heading, any depth rendered up to h3.
-    const heading = line.match(/^(#{1,6})\s+(.*)$/);
-    if (heading) {
-      flushParagraph();
-      const level = Math.min(heading[1].length, 3);
-      const type: MdBlock['type'] = level === 1 ? 'h1' : level === 2 ? 'h2' : 'h3';
-      blocks.push({ type, text: renderInline(heading[2]) });
-      continue;
-    }
-
-    if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) {
-      flushParagraph();
-      blocks.push({ type: 'hr' });
-      continue;
-    }
-
-    // Blockquote.
-    if (/^>\s?/.test(line)) {
-      flushParagraph();
-      const quoteLines: string[] = [];
-      while (i < lines.length && /^>\s?/.test(lines[i])) {
-        quoteLines.push(lines[i].replace(/^>\s?/, ''));
-        i++;
-      }
-      i--;
-      blocks.push({ type: 'blockquote', text: renderInline(quoteLines.join('\n')) });
-      continue;
-    }
-
-    // Lists (unordered / ordered), items may wrap without a marker.
-    if (/^\s*[-*]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
-      flushParagraph();
-      const ordered = /^\s*\d+\.\s+/.test(line);
-      const items: string[] = [];
-      while (i < lines.length) {
-        const marker = lines[i].match(ordered ? /^\s*\d+\.\s+(.*)$/ : /^\s*[-*]\s+(.*)$/);
-        if (marker) {
-          items.push(marker[1]);
-        } else if (/^\s+\S/.test(lines[i]) && items.length > 0) {
-          items[items.length - 1] += ` ${lines[i].trim()}`;
-        } else {
-          break;
-        }
-        i++;
-      }
-      i--;
-      blocks.push({
-        type: ordered ? 'ol' : 'ul',
-        items: items.map((item) => renderInline(item)),
-      });
-      continue;
-    }
-
-    if (/^\s*$/.test(line)) {
-      flushParagraph();
-      continue;
-    }
-
-    paragraph.push(line);
+function decodeCode(payload: string): string {
+  try {
+    return decodeURIComponent(payload);
+  } catch {
+    return payload;
   }
-  flushParagraph();
-  return blocks;
+}
+
+/**
+ * Final pipeline stage: drops anything a message has no business carrying
+ * (scripts, event handlers, frames) while keeping the markup markdown-it and
+ * highlight.js produced, including the token classes and the copy payload.
+ */
+export function sanitizeHtml(html: string): string {
+  return DOMPurify.sanitize(html, {
+    USE_PROFILES: { html: true },
+    ADD_ATTR: ['target', 'rel', 'data-code'],
+  });
+}
+
+/** Render one assistant message body to sanitised HTML for `{@html}`. */
+export function renderMarkdown(src: string): string {
+  return sanitizeHtml(md.render(src));
+}
+
+/**
+ * Delegated click handler for the rendered code buttons: `write` receives the
+ * raw source of the block that was clicked and the label flips to "Copied".
+ * Returns whether the click belonged to a copy button.
+ */
+export function handleCodeCopyClick(
+  target: EventTarget | null,
+  write: (text: string) => void,
+): boolean {
+  if (!(target instanceof Element)) return false;
+  const button = target.closest('.code-copy') as HTMLElement | null;
+  if (!button) return false;
+
+  write(decodeCode(button.dataset.code ?? ''));
+  button.textContent = 'Copied';
+  setTimeout(() => {
+    button.textContent = 'Copy';
+  }, COPIED_LABEL_MS);
+  return true;
 }

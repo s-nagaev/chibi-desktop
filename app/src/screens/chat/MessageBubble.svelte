@@ -1,25 +1,37 @@
 <script lang="ts">
   /**
-   * One chat bubble (mockup `.msg`): user text or markdown-lite assistant
-   * output, streaming caret, generating pill and inline terminal-error strip
-   * (`code: "cancelled"` renders as a clean "Cancelled", per design-doc §3.2).
+   * One chat bubble (mockup `.msg`): user text or markdown assistant output
+   * (tables, highlighted code, sanitised HTML), streaming caret, generating
+   * pill and inline terminal-error strip (`code: "cancelled"` renders as a
+   * clean "Cancelled", per design-doc §3.2).
    */
   import type { ChatMessage } from './state.svelte';
-  import { parseMarkdown } from './markdown';
+  import { handleCodeCopyClick, renderMarkdown } from './markdown';
 
   let { message }: { message: ChatMessage } = $props();
 
-  const blocks = $derived(message.role === 'assistant' ? parseMarkdown(message.content) : []);
+  const html = $derived(message.role === 'assistant' ? renderMarkdown(message.content) : '');
 
-  let copied = $state(false);
+  let bubble: HTMLDivElement | null = $state(null);
 
-  function copyCode(code: string): void {
+  function writeClipboard(text: string): void {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      navigator.clipboard.writeText(code).catch(() => {});
-      copied = true;
-      setTimeout(() => (copied = false), 1200);
+      navigator.clipboard.writeText(text).catch(() => {});
     }
   }
+
+  // The message body is one sanitised HTML island, so its copy buttons cannot
+  // carry Svelte handlers: one delegated listener on the bubble covers them all
+  // (and every re-render of the island).
+  $effect(() => {
+    const el = bubble;
+    if (!el) return;
+    const onClick = (event: MouseEvent): void => {
+      handleCodeCopyClick(event.target, writeClipboard);
+    };
+    el.addEventListener('click', onClick);
+    return () => el.removeEventListener('click', onClick);
+  });
 </script>
 
 <article class="msg {message.role}" data-testid="msg-{message.role}">
@@ -38,45 +50,11 @@
     {/if}
   </div>
 
-  <div class="bubble" class:md={message.role === 'assistant'}>
+  <div class="bubble" class:md={message.role === 'assistant'} bind:this={bubble}>
     {#if message.role === 'user'}
       {message.content}
     {:else}
-      {#each blocks as block}
-        {#if block.type === 'p'}
-          <p>{@html block.text}</p>
-        {:else if block.type === 'h3'}
-          <h3>{@html block.text}</h3>
-        {:else if block.type === 'h2'}
-          <h2>{@html block.text}</h2>
-        {:else if block.type === 'h1'}
-          <h1>{@html block.text}</h1>
-        {:else if block.type === 'code'}
-          <div class="code-head">
-            <span class="code-lang">{block.lang || 'text'}</span>
-            <button type="button" class="code-copy" onclick={() => copyCode(block.code ?? '')}>
-              {copied ? 'Copied' : 'Copy'}
-            </button>
-          </div>
-          <pre><code>{block.code}</code></pre>
-        {:else if block.type === 'ul'}
-          <ul>
-            {#each block.items as item}
-              <li>{@html item}</li>
-            {/each}
-          </ul>
-        {:else if block.type === 'ol'}
-          <ol>
-            {#each block.items as item}
-              <li>{@html item}</li>
-            {/each}
-          </ol>
-        {:else if block.type === 'blockquote'}
-          <blockquote>{@html block.text}</blockquote>
-        {:else if block.type === 'hr'}
-          <hr />
-        {/if}
-      {/each}
+      {@html html}
       {#if message.streaming}
         <span class="caret" aria-hidden="true" data-testid="stream-caret"></span>
       {/if}
