@@ -13,6 +13,8 @@
 import DOMPurify from 'dompurify';
 import hljs from 'highlight.js/lib/common';
 import MarkdownIt, { type RendererRule } from 'markdown-it';
+import footnote from 'markdown-it-footnote';
+import githubAlerts from 'markdown-it-github-alerts';
 
 /** Fenced block with no usable info string falls back to this label. */
 const PLAIN_TEXT = 'text';
@@ -60,6 +62,14 @@ md.renderer.rules.link_open = (tokens, idx, options, env) => {
   tokens[idx].attrSet('rel', 'noopener noreferrer');
   return renderToken(tokens, idx, options, env, md.renderer);
 };
+
+// GitHub-style alerts (`> [!NOTE]`) and footnotes. Alert icons are disabled:
+// the plugin's inline SVGs would be stripped by the sanitizer below anyway, so
+// the title is rendered as plain text (`[!NOTE]` → "Note" with the type class).
+md.use(footnote);
+md.use(githubAlerts, {
+  icons: { note: '', tip: '', important: '', warning: '', caution: '' },
+});
 
 /** First token of a fence info string, lowercased (`rust`, `js`, `bash`). */
 function languageOf(info: string): string {

@@ -74,6 +74,74 @@ describe('renderMarkdown: blocks', () => {
   });
 });
 
+describe('renderMarkdown: github alerts', () => {
+  const CASES = [
+    ['NOTE', 'markdown-alert-note', 'Note'],
+    ['TIP', 'markdown-alert-tip', 'Tip'],
+    ['IMPORTANT', 'markdown-alert-important', 'Important'],
+    ['WARNING', 'markdown-alert-warning', 'Warning'],
+    ['CAUTION', 'markdown-alert-caution', 'Caution'],
+  ] as const;
+
+  it('renders each of the five alert types with its class and title', () => {
+    for (const [marker, cls, title] of CASES) {
+      const host = dom(renderMarkdown(`> [!${marker}]\n> mind the gap`));
+      const alert = host.querySelector(`.markdown-alert.${cls}`);
+      expect(alert, marker).not.toBeNull();
+      expect(alert!.querySelector('.markdown-alert-title')?.textContent).toBe(title);
+      // Icons are text-only markers: no inline svg survives the pipeline.
+      expect(alert!.querySelector('svg')).toBeNull();
+      expect(alert!.textContent).toContain('mind the gap');
+    }
+  });
+
+  it('renders nested markdown inside an alert', () => {
+    const host = dom(renderMarkdown('> [!NOTE]\n> **bold** and:\n>\n> - one\n> - two'));
+
+    const alert = host.querySelector('.markdown-alert');
+    expect(alert).not.toBeNull();
+    expect(alert!.querySelector('strong')?.textContent).toBe('bold');
+    expect([...alert!.querySelectorAll('li')].map((li) => li.textContent)).toEqual(['one', 'two']);
+  });
+
+  it('leaves a plain blockquote as a blockquote', () => {
+    const host = dom(renderMarkdown('> just a quote'));
+
+    expect(host.querySelector('.markdown-alert')).toBeNull();
+    expect(host.querySelector('blockquote')?.textContent).toContain('just a quote');
+  });
+});
+
+describe('renderMarkdown: footnotes', () => {
+  const FOOTNOTES = 'Here is a ref[^1].\n\n[^1]: the footnote body';
+
+  it('renders the reference with its anchor', () => {
+    const host = dom(renderMarkdown(FOOTNOTES));
+
+    const ref = host.querySelector('sup.footnote-ref a');
+    expect(ref).not.toBeNull();
+    expect(ref!.getAttribute('href')).toBe('#fn1');
+    expect(ref!.getAttribute('id')).toBe('fnref1');
+    expect(ref!.textContent).toBe('[1]');
+  });
+
+  it('renders the footnotes section, item and backref', () => {
+    const host = dom(renderMarkdown(FOOTNOTES));
+
+    const section = host.querySelector('section.footnotes');
+    expect(section).not.toBeNull();
+    expect(section!.querySelector('ol.footnotes-list')).not.toBeNull();
+
+    const item = section!.querySelector('li.footnote-item');
+    expect(item?.id).toBe('fn1');
+    expect(item!.textContent).toContain('the footnote body');
+
+    const backref = item!.querySelector('a.footnote-backref');
+    expect(backref).not.toBeNull();
+    expect(backref!.getAttribute('href')).toBe('#fnref1');
+  });
+});
+
 describe('renderMarkdown: fenced code', () => {
   const RUST = '```rust\nfn main() {\n    let x: u32 = 1; // hi\n}\n```';
 
