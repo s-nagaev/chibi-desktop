@@ -16,6 +16,21 @@
 
   type Popover = '' | 'theme' | 'about';
 
+  /**
+   * Static copy of the swatch colors from `app/src/themes.css` (theme id ->
+   * app background + accent). Parsed by hand, never at runtime: the popover
+   * renders each option in that theme's own palette regardless of the
+   * currently applied document theme. Keep in sync with themes.css.
+   */
+  const SWATCH: Record<string, { bg: string; accent: string }> = {
+    claude: { bg: '#1b1917', accent: '#d97757' },
+    light: { bg: '#faf9f5', accent: '#bd5d3a' },
+    'tokyo-night': { bg: '#1a1b26', accent: '#7aa2f7' },
+    'github-dark': { bg: '#0d1117', accent: '#58a6ff' },
+    dracula: { bg: '#282a36', accent: '#bd93f9' },
+    monokai: { bg: '#272822', accent: '#fd971f' },
+  };
+
   let open = $state<Popover>('');
   let version = $state('');
   let popRoot = $state<HTMLElement | undefined>(undefined);
@@ -98,7 +113,17 @@
             data-testid={`theme-option-${t}`}
             onclick={() => pickTheme(t)}
           >
-            <span>{themeLabel(t)}</span>
+            <span
+              class="swatch"
+              style={`background: ${SWATCH[t]?.bg ?? 'transparent'}`}
+              aria-hidden="true"
+            >
+              <span
+                class="swatch-dot"
+                style={`background: ${SWATCH[t]?.accent ?? 'transparent'}`}
+              ></span>
+            </span>
+            <span class="label">{themeLabel(t)}</span>
             {#if t === currentTheme}<span class="check" aria-hidden="true">✓</span>{/if}
           </button>
         {/each}
@@ -231,10 +256,33 @@
     color: var(--text-primary);
   }
   .popover-item.selected {
-    color: var(--accent-text);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+  .popover-item .label {
+    flex: 1;
   }
   .popover-item .check {
     font-size: var(--fs-xs);
+  }
+
+  /* Miniature of the theme itself: app background pill + accent dot. */
+  .swatch {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    width: 28px;
+    height: 16px;
+    flex: none;
+    border-radius: var(--r-full);
+    border: 1px solid var(--border-strong);
+    padding-right: 3px;
+    box-sizing: border-box;
+  }
+  .swatch-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
   }
 
   .hint {

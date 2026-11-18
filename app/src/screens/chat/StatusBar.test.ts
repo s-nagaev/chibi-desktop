@@ -64,8 +64,15 @@ describe('StatusBar controls', () => {
     const options = popover?.querySelectorAll('[role="menuitemradio"]');
     expect(options?.length).toBe(6);
     expect(
-      Array.from(options ?? []).map((o) => o.querySelector('span')?.textContent?.trim()),
+      Array.from(options ?? []).map((o) => o.querySelector('span.label')?.textContent?.trim()),
     ).toEqual(['Claude', 'Light', 'Tokyo Night', 'Github Dark', 'Dracula', 'Monokai']);
+
+    // Each option carries a swatch rendered in that theme's own colors
+    // (jsdom serializes inline styles to rgb()).
+    const swatch = document.body.querySelector('[data-testid="theme-option-claude"] .swatch') as HTMLElement;
+    expect(swatch?.getAttribute('style')).toContain('rgb(27, 25, 23)');
+    const swatchDot = swatch?.querySelector('.swatch-dot') as HTMLElement;
+    expect(swatchDot?.getAttribute('style')).toContain('rgb(217, 119, 87)');
 
     // Current theme highlighted (aria-checked + selected class).
     const current = document.body.querySelector('[data-testid="theme-option-claude"]');
