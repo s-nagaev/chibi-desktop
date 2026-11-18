@@ -101,6 +101,7 @@ export const SECTIONS: SectionDef[] = [
   {
     id: 'routing',
     title: 'Model Routing',
+    searchable: true,
     desc: 'Which provider and model serve each capability, and how requests fail over when a provider is unavailable.',
     keys: [
       { k: 'DEFAULT_PROVIDER', kind: 'str', def: '', ex: 'Melious', desc: 'Provider used when a request doesn\'t specify one.' },
@@ -122,6 +123,7 @@ export const SECTIONS: SectionDef[] = [
   {
     id: 'behavior',
     title: 'Behavior',
+    searchable: true,
     desc: 'Sampling, retry and persona knobs applied to every LLM call.',
     keys: [
       { k: 'TEMPERATURE', kind: 'float', def: '1.0', min: 0, max: 2, desc: 'Sampling temperature; higher is more random.' },
@@ -140,6 +142,7 @@ export const SECTIONS: SectionDef[] = [
   {
     id: 'capabilities',
     title: 'Capabilities',
+    searchable: true,
     desc: 'What the agent may do on this machine and which MCP transports are enabled.',
     keys: [
       { k: 'FILESYSTEM_ACCESS', kind: 'bool', def: true, desc: 'Let the agent read and write the filesystem. Forced ON by desktop onboarding (mirrors TUI generation).' },
@@ -157,6 +160,7 @@ export const SECTIONS: SectionDef[] = [
   {
     id: 'memory',
     title: 'Memory & Context',
+    searchable: true,
     desc: 'Long-term vector memory and conversation-context management. ChromaDB runs embedded (local) by default; switch its location to remote to expose the server connection fields.',
     keys: [
       { k: 'MAX_HISTORY_TOKENS', kind: 'int', def: '200000', min: 1, desc: 'Prompt-size threshold that triggers proactive summarization.' },
@@ -179,6 +183,7 @@ export const SECTIONS: SectionDef[] = [
   {
     id: 'storage',
     title: 'Storage',
+    searchable: true,
     desc: 'Where conversations, uploaded files and vector data live. Pick local file storage or Redis; DynamoDB support is being removed from the backend.',
     keys: [
       {
@@ -195,6 +200,7 @@ export const SECTIONS: SectionDef[] = [
   {
     id: 'search',
     title: 'Search & Web',
+    searchable: true,
     desc: 'Credentials for tool-backed web search and reader access.',
     keys: [
       { k: 'JINA_API_KEY', kind: 'secret', def: '', desc: 'Jina Reader/search; enables Jina-first hybrid web routing (500 RPM free tier).' },
@@ -203,6 +209,7 @@ export const SECTIONS: SectionDef[] = [
   {
     id: 'imagegen',
     title: 'Image Generation',
+    searchable: true,
     desc: 'Defaults for the image-generation tools and per-provider sizing.',
     keys: [
       { k: 'IMAGE_GENERATIONS_LIMIT', kind: 'int', def: '0', min: 0, desc: 'Monthly image limit per user; 0 = unlimited.' },
@@ -218,6 +225,7 @@ export const SECTIONS: SectionDef[] = [
   {
     id: 'scheduler',
     title: 'Scheduler',
+    searchable: true,
     desc: 'Background scheduled tasks: what they may do and how failures are reported.',
     keys: [
       { k: 'SCHEDULER_TOOL_ENABLED', kind: 'bool', def: true, desc: 'Expose the scheduler tool to the agent.' },
@@ -231,6 +239,7 @@ export const SECTIONS: SectionDef[] = [
   {
     id: 'advanced',
     title: 'Advanced',
+    searchable: true,
     desc: 'Model and tool restrictions. Leave empty to allow everything.',
     keys: [
       { k: 'MODELS_WHITELIST', kind: 'csv', def: '', ex: 'glm-5.3, deepseek-chat', desc: 'Allowed models; when set, the blacklist is ignored.' },
