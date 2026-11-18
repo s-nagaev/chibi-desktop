@@ -4,6 +4,12 @@
   // `any` and test files that mount components report false implicit-any errors.
   // `pnpm -C app check` (svelte-check) is what type-checks tests against the real
   // component props, so this config covers the non-test sources only.
+  // noEmit is mandatory: without it tsc drops compiled .js shadows next to the
+  // .ts sources, and Vite resolves .js before .ts — the app would then run the
+  // stale shadows instead of the sources.
   "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
   "exclude": ["src/**/*.test.ts", "src/**/*.test.svelte.ts"]
 }
