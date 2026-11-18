@@ -526,10 +526,10 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     mock().respond('thread_list', []);
     (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
     flushSync();
-    // The first click only arms the inline confirmation.
+    // The first click only opens the confirmation dialog.
     expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(0);
-    expect(document.body.querySelector('[data-testid="thread-delete-confirm"]')).not.toBeNull();
-    (document.body.querySelector('[data-testid="thread-delete-confirm"]') as HTMLButtonElement).click();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
     await vi.waitFor(() => {
       const deletes = mock().invocations.filter((i) => i.cmd === 'thread_delete');
       expect(deletes.length).toBe(1);
@@ -580,7 +580,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
     flushSync();
     expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
-    (document.body.querySelector('[data-testid="thread-delete-confirm"]') as HTMLButtonElement).click();
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
     await vi.waitFor(() => {
       const deletes = mock().invocations.filter((i) => i.cmd === 'thread_delete');
       expect(deletes.length).toBe(delBaseline + 1);
@@ -618,41 +618,69 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       );
     });
 
-    // First click only arms the inline confirm UI.
-    (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
-    flushSync();
-    expect(document.body.querySelector('[data-testid="thread-delete-confirm"]')).not.toBeNull();
-    expect(document.body.querySelector('[data-testid="thread-delete-cancel"]')).not.toBeNull();
+    const openDialog = (): HTMLElement => {
+      (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+      flushSync();
+      return document.body.querySelector('[data-testid="confirm-dialog"]') as HTMLElement;
+    };
+
+    // The delete click opens the modal with the thread title; the transport
+    // is untouched.
+    const dialog = openDialog();
+    expect(dialog.textContent).toContain('Cancel me');
+    expect(dialog.textContent).toContain('cannot be undone');
     expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
 
-    // Cancel returns the row to its normal state, thread untouched.
-    (document.body.querySelector('[data-testid="thread-delete-cancel"]') as HTMLButtonElement).click();
+    // The safe action takes focus on open.
+    expect(document.activeElement).toBe(
+      document.body.querySelector('[data-testid="confirm-cancel"]'),
+    );
+
+    // Cancel closes the dialog, the thread stays.
+    (document.body.querySelector('[data-testid="confirm-cancel"]') as HTMLButtonElement).click();
     flushSync();
-    expect(document.body.querySelector('[data-testid="thread-delete-confirm"]')).toBeNull();
-    expect(document.body.querySelector('[data-testid="thread-delete"]')).not.toBeNull();
-    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
     expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
       'Cancel me',
     );
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
 
-    // Escape also cancels an armed confirmation.
-    (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
-    flushSync();
-    expect(document.body.querySelector('[data-testid="thread-delete-confirm"]')).not.toBeNull();
+    // Escape also closes the dialog.
+    expect(openDialog()).not.toBeNull();
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     flushSync();
-    expect(document.body.querySelector('[data-testid="thread-delete-confirm"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
     expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    // A backdrop click closes the dialog too.
+    expect(openDialog()).not.toBeNull();
+    (document.body.querySelector('[data-testid="confirm-dialog"]') as HTMLElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    // Confirm then deletes the thread.
+    mock().respond('thread_delete', true);
+    mock().respond('thread_list', []);
+    openDialog();
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      const deletes = mock().invocations.filter((i) => i.cmd === 'thread_delete');
+      expect(deletes.length).toBe(delBaseline + 1);
+      expect((deletes[deletes.length - 1].args as { threadId: string }).threadId).toBe('t-cancel');
+      expect(document.body.querySelector('[data-testid="thread-item"]')).toBeNull();
+    });
 
     unmount(instance);
   });
 
-  it('disarms the delete confirmation on pointerdown outside, but not inside the row', async () => {
+  it('keeps the dialog open on clicks inside the card and exposes the full title', async () => {
+    const longTitle = 'A very long thread title that must truncate inside the dialog card';
     seed({
       threadList: [
         {
-          id: 't-outside',
-          title: 'Outside chat',
+          id: 't-long',
+          title: longTitle,
           createdAt: 0,
           updatedAt: Date.now(),
           messageCount: 1,
@@ -664,54 +692,31 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     flushSync();
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
-        'Outside chat',
+        longTitle,
       );
     });
 
-    const arm = (): HTMLElement => {
-      (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
-      flushSync();
-      return document.body.querySelector('[data-testid="thread-delete-confirm"]') as HTMLElement;
-    };
-    expect(arm()).not.toBeNull();
-
-    // A pointerdown elsewhere (task-2 behaviour) must return the row to its
-    // normal state without touching the transport.
-    document
-      .querySelector('[data-testid="new-chat"]')!
-      .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
     flushSync();
-    expect(document.body.querySelector('[data-testid="thread-delete-confirm"]')).toBeNull();
-    expect(document.body.querySelector('[data-testid="thread-delete"]')).not.toBeNull();
-    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
 
-    // A pointerdown inside the armed row must NOT disarm it: pointerdown
-    // fires before the click, so an unconditional reset would unmount the
-    // confirm button before its click could land.
-    expect(arm()).not.toBeNull();
-    document
-      .querySelector('[data-testid="thread-delete-confirm"]')!
-      .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    // The quoted title is truncated visually but carries the full text in a
+    // title attribute for hover/assistive access.
+    const quoted = document.body.querySelector('.del-title') as HTMLElement;
+    expect(quoted.textContent).toContain(longTitle);
+    expect(quoted.getAttribute('title')).toBe(longTitle);
+
+    // A click inside the card (not on the backdrop itself) must not close
+    // the dialog nor reach the transport.
+    (document.body.querySelector('.dialog') as HTMLElement).click();
     flushSync();
-    expect(document.body.querySelector('[data-testid="thread-delete-confirm"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
     expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
-
-    // The confirm path still works after a pointerdown inside the row.
-    mock().respond('thread_delete', true);
-    mock().respond('thread_list', []);
-    (document.body.querySelector('[data-testid="thread-delete-confirm"]') as HTMLButtonElement).click();
-    await vi.waitFor(() => {
-      const deletes = mock().invocations.filter((i) => i.cmd === 'thread_delete');
-      expect(deletes.length).toBe(delBaseline + 1);
-      expect((deletes[deletes.length - 1].args as { threadId: string }).threadId).toBe(
-        't-outside',
-      );
-    });
 
     unmount(instance);
   });
 
-  it('keeps only one thread in the confirming state at a time', async () => {
+  it('targets the dialog at the clicked thread and re-targets on a second delete click', async () => {
     seed({
       threadList: [
         {
@@ -737,23 +742,22 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
     });
 
-    // Arm the first row, then arm the second: the first must drop out.
+    // The dialog names the thread whose delete button was clicked.
     const deletes = document.body.querySelectorAll('[data-testid="thread-delete"]');
     (deletes[0] as HTMLButtonElement).click();
     flushSync();
-    expect(
-      document.body.querySelector('[aria-label="Confirm delete thread First chat"]'),
-    ).not.toBeNull();
+    let dialog = document.body.querySelector('[data-testid="confirm-dialog"]');
+    expect(dialog?.textContent).toContain('First chat');
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
 
+    // Clicking delete on the other row re-targets the dialog; only one
+    // dialog exists at a time.
     (deletes[1] as HTMLButtonElement).click();
     flushSync();
-    expect(
-      document.body.querySelector('[aria-label="Confirm delete thread First chat"]'),
-    ).toBeNull();
-    expect(
-      document.body.querySelector('[aria-label="Confirm delete thread Second chat"]'),
-    ).not.toBeNull();
-    expect(document.body.querySelectorAll('[data-testid="thread-delete-confirm"]').length).toBe(1);
+    dialog = document.body.querySelector('[data-testid="confirm-dialog"]');
+    expect(dialog?.textContent).toContain('Second chat');
+    expect(dialog?.textContent).not.toContain('First chat');
+    expect(document.body.querySelectorAll('[data-testid="confirm-dialog"]').length).toBe(1);
     expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
 
     unmount(instance);
@@ -789,7 +793,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     // Script the post-delete refresh AFTER the seeded list was consumed, so
     // the sidebar emptying stays observable.
     mock().respond('thread_list', []);
-    (document.body.querySelector('[data-testid="thread-delete-confirm"]') as HTMLButtonElement).click();
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
     await vi.waitFor(() => {
       const calls = mock().invocations.filter((i) => i.cmd === 'thread_delete');
       expect(calls.length).toBe(delBaseline + 1);

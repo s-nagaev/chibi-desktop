@@ -1,12 +1,13 @@
 <script lang="ts">
   /**
    * Thread sidebar (mockup `.sidebar`): list from the threads store, day
-   * grouping, new chat, open, delete (inline confirm) and rename (context
+   * grouping, new chat, open, delete (modal confirm) and rename (context
    * menu + inline edit). The store owns persistence CRUD; this component
    * only calls it.
    */
   import { onMount } from 'svelte';
 
+  import ConfirmDialog from '../../components/ConfirmDialog.svelte';
   import { threads } from '../../stores/threads.svelte';
   import type { ThreadMeta } from '../../transport/types';
   import type { ChatState } from './state.svelte';
@@ -52,20 +53,23 @@
     await chat.openThread(id);
   }
 
-  // --- Inline delete confirmation -----------------------------------------
+  // --- Delete confirmation (modal) -----------------------------------------
 
-  let confirmingId = $state<string | null>(null);
+  let pendingDelete = $state<ThreadMeta | null>(null);
 
-  function askDelete(id: string): void {
-    confirmingId = id;
+  function askDelete(thread: ThreadMeta): void {
+    closeMenu();
+    pendingDelete = thread;
   }
 
   function cancelDelete(): void {
-    confirmingId = null;
+    pendingDelete = null;
   }
 
-  async function remove(id: string): Promise<void> {
-    confirmingId = null;
+  async function remove(): Promise<void> {
+    const id = pendingDelete?.id;
+    pendingDelete = null;
+    if (id === undefined) return;
     try {
       await threads.delete(id);
     } catch {
@@ -149,15 +153,10 @@
     if (menuFor !== null && !target?.closest('[data-thread-menu]')) {
       menuFor = null;
     }
-    // A pointerdown inside the armed row must not disarm it: pointerdown
-    // fires before the click that lands on the confirm/cancel buttons.
-    if (target?.closest('[data-confirming]')) return;
-    confirmingId = null;
   }}
   onkeydown={(event) => {
     if (event.key !== 'Escape' || editingId !== null) return;
     menuFor = null;
-    confirmingId = null;
   }}
 />
 
@@ -176,7 +175,7 @@
     {#each groups as group (group.label)}
       <div class="thread-group">{group.label}</div>
       {#each group.items as thread (thread.id)}
-        <div class="thread" class:active={thread.id === chat.threadId} data-confirming={confirmingId === thread.id ? 'true' : undefined}>
+        <div class="thread" class:active={thread.id === chat.threadId}>
           <button
             type="button"
             class="thread-open"
@@ -205,39 +204,16 @@
             {/if}
             <span class="t-meta">{meta(thread)}</span>
           </button>
-          {#if confirmingId === thread.id}
-            <button
-              type="button"
-              class="thread-confirm-del"
-              title="Delete thread"
-              aria-label="Confirm delete thread {thread.title}"
-              onclick={() => remove(thread.id)}
-              data-testid="thread-delete-confirm"
-            >
-              <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 5.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-            </button>
-            <button
-              type="button"
-              class="thread-cancel-del"
-              title="Keep thread"
-              aria-label="Cancel delete thread {thread.title}"
-              onclick={() => cancelDelete()}
-              data-testid="thread-delete-cancel"
-            >
-              <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 5.5h7M5.5 2v7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-            </button>
-          {:else}
-            <button
-              type="button"
-              class="thread-delete"
-              title="Delete thread"
-              aria-label="Delete thread {thread.title}"
-              onclick={() => askDelete(thread.id)}
-              data-testid="thread-delete"
-            >
-              <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-            </button>
-          {/if}
+          <button
+            type="button"
+            class="thread-delete"
+            title="Delete thread"
+            aria-label="Delete thread {thread.title}"
+            onclick={() => askDelete(thread)}
+            data-testid="thread-delete"
+          >
+            <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
         </div>
       {/each}
     {/each}
@@ -267,6 +243,16 @@
       Rename
     </button>
   </div>
+{/if}
+
+{#if pendingDelete !== null}
+  <ConfirmDialog title="Delete thread" onconfirm={() => void remove()} oncancel={cancelDelete}>
+    <p class="del-text">
+      Delete thread
+      <span class="del-title" title={pendingDelete.title}>"{pendingDelete.title}"</span>?
+    </p>
+    <p>This action cannot be undone.</p>
+  </ConfirmDialog>
 {/if}
 
 <style>
@@ -405,9 +391,7 @@
     outline: none;
   }
 
-  .thread-delete,
-  .thread-confirm-del,
-  .thread-cancel-del {
+  .thread-delete {
     flex: none;
     padding: 6px;
     border-radius: var(--r-sm);
@@ -417,9 +401,7 @@
   }
 
   .thread:hover .thread-delete,
-  .thread.active .thread-delete,
-  .thread[data-confirming] .thread-confirm-del,
-  .thread[data-confirming] .thread-cancel-del {
+  .thread.active .thread-delete {
     visibility: visible;
   }
 
@@ -428,18 +410,18 @@
     background: var(--danger-bg);
   }
 
-  .thread-confirm-del {
-    color: var(--danger);
-  }
-
-  .thread-confirm-del:hover {
-    color: var(--danger);
-    background: var(--danger-bg);
-  }
-
-  .thread-cancel-del:hover {
+  .del-text {
     color: var(--text-primary);
-    background: var(--bg-panel);
+  }
+
+  .del-title {
+    display: inline-block;
+    max-width: 260px;
+    vertical-align: bottom;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
   }
 
   .ctx-menu {
