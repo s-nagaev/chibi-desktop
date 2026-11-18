@@ -1,0 +1,9 @@
+{
+  // CI-only TypeScript config for the bare `tsc` gate in .github/workflows/ci.yml.
+  // Plain tsc cannot read `*.svelte` modules, so every Svelte import resolves to
+  // `any` and test files that mount components report false implicit-any errors.
+  // `pnpm -C app check` (svelte-check) is what type-checks tests against the real
+  // component props, so this config covers the non-test sources only.
+  "extends": "./tsconfig.json",
+  "exclude": ["src/**/*.test.ts", "src/**/*.test.svelte.ts"]
+}

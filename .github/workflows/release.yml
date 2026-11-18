@@ -1,0 +1,184 @@
+name: Release
+
+# Build per-platform archives of the Tauri bundles and attach them, together
+# with SHA256SUMS.txt, to the published GitHub Release.
+# workflow_dispatch acts as a smoke path: archives are built and summarized,
+# but nothing is attached to a release.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: "Release: ${{ matrix.leg }}"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-22.04 for broader glibc compatibility of the produced bundles.
+          - leg: linux
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
+            checksum_cmd: sha256sum
+          - leg: macos-arm
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+            # macOS has no GNU sha256sum binary.
+            checksum_cmd: shasum -a 256
+          # Intel macOS bundle is cross-built on the ARM runner: the Xcode
+          # toolchain links both architectures.
+          - leg: macos-intel
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+            checksum_cmd: shasum -a 256
+          - leg: windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Tauri Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libfuse2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The beforeBuildCommand in src-tauri/tauri.conf.json builds the frontend
+      # bundle, and the bundle target list is passed per leg because the
+      # configured list spans all three platforms.
+      - name: Build (Tauri bundles)
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          RAW_TAG="${{ github.event.release.tag_name || github.ref_name }}"
+          VERSION="${RAW_TAG#v}"
+          # Fallback for non-tag refs (e.g. workflow_dispatch on a branch).
+          if [[ -z "$VERSION" || "$VERSION" == */* ]]; then
+            VERSION="0.0.0-dev-${GITHUB_SHA:0:7}"
+          fi
+          NAME="chibi-desktop-${VERSION}-${{ matrix.target }}"
+          ARCHIVE="${NAME}.tar.gz"
+          STAGE="pkg/${NAME}"
+          BUNDLE="target/${{ matrix.target }}/release/bundle"
+          mkdir -p "$STAGE"
+          cp -R "$BUNDLE"/*/. "$STAGE"/
+          cp README.md "$STAGE/"
+          tar -C pkg -czf "$ARCHIVE" "$NAME"
+          ${{ matrix.checksum_cmd }} "$ARCHIVE" > "$ARCHIVE.sha256"
+
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rawTag = "${{ github.event.release.tag_name || github.ref_name }}"
+          $version = $rawTag -replace '^v', ''
+          # Fallback for non-tag refs (e.g. workflow_dispatch on a branch).
+          if ([string]::IsNullOrEmpty($version) -or $version -match '/') {
+            $version = "0.0.0-dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $name = "chibi-desktop-$version-${{ matrix.target }}"
+          $archive = "$name.zip"
+          $stage = "pkg/$name"
+          $bundle = "target/${{ matrix.target }}/release/bundle"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Get-ChildItem -Path $bundle -Directory | ForEach-Object {
+            Copy-Item -Path (Join-Path $_.FullName '*') -Destination $stage -Recurse
+          }
+          Copy-Item README.md -Destination $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath $archive
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          "$hash  $archive" | Set-Content -Path "$archive.sha256"
+
+      - name: Upload per-leg artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.target }}
+          path: chibi-desktop-*
+          if-no-files-found: error
+
+  finalize:
+    name: "Release: Finalize"
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download per-leg artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS.txt
+        run: |
+          cd dist
+          # Per-leg .sha256 files already contain "<sha256>  <archive-filename>".
+          # sed strips a trailing CR (Windows pwsh writes CRLF) so every line is
+          # strictly "<sha256>  <archive-filename>".
+          sed 's/\r$//' ./*.sha256 > SHA256SUMS.txt
+          {
+            echo "### SHA256SUMS.txt"
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Dispatch smoke summary (no attach)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          echo "workflow_dispatch run: artifacts built, nothing attached to a release."
+          ls -la dist
