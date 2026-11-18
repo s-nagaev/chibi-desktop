@@ -1,0 +1,528 @@
+/* ============================================================
+   chibi desktop — shared structural styles
+   Color tokens (surfaces, text, accent, status, syntax) live in
+   themes.css as per-theme sets switched via html[data-theme].
+   This file keeps only theme-independent tokens + components.
+   ============================================================ */
+
+:root {
+  /* --- Spacing scale (4px base) --- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --sp-7: 48px;
+  --sp-8: 64px;
+
+  /* --- Radii --- */
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-full: 999px;
+
+  /* --- Typography --- */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+               "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas,
+               "Liberation Mono", monospace;
+  --fs-xs:  11px;
+  --fs-sm:  12px;
+  --fs-md:  14px;
+  --fs-lg:  16px;
+  --fs-xl:  20px;
+  --fs-2xl: 26px;
+
+  /* --- Layout --- */
+  --sidebar-w: 268px;
+  --topbar-h: 52px;
+}
+
+/* ---------- Reset ---------- */
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+/* The webview never scrolls as a page: every lane scrolls inside itself. */
+html, body { height: 100%; overflow: hidden; }
+
+body {
+  font-family: var(--font-sans);
+  font-size: var(--fs-md);
+  line-height: 1.55;
+  color: var(--text-primary);
+  background: var(--bg-app);
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+input, textarea, select {
+  font: inherit;
+  color: inherit;
+}
+
+a { color: var(--accent-text); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
+}
+
+::selection { background: var(--selection); }
+
+/* ---------- Scrollbars ---------- */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: var(--r-full);
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--text-faint); }
+
+/* ---------- Buttons ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 7px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  transition: background 0.12s ease, border-color 0.12s ease;
+  white-space: nowrap;
+}
+.btn:hover { background: var(--bg-panel); border-color: var(--text-faint); }
+.btn:active { transform: translateY(1px); }
+.btn:disabled { opacity: 0.45; cursor: default; transform: none; }
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn-primary:active { background: var(--accent-press); }
+
+.btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+.btn-ghost:hover { background: var(--bg-elevated); color: var(--text-primary); }
+
+.btn-danger {
+  color: var(--danger);
+  border-color: var(--danger-border);
+}
+.btn-danger:hover { background: var(--danger-bg); border-color: var(--danger); }
+
+/* ---------- Small shared bits ---------- */
+.kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  display: inline-block;
+}
+.dot-ok   { background: var(--success); box-shadow: 0 0 6px var(--ok-glow); }
+.dot-warn { background: var(--warning); }
+.dot-err  { background: var(--danger); }
+.dot-pulse { animation: pulse 2s ease-in-out infinite; }
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.35; }
+}
+
+/* ---------- Code & syntax highlighting (hand-rolled) ---------- */
+code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+.inline-code,
+p > code, li > code, h1 > code, h2 > code, h3 > code, h4 > code,
+th > code, td > code, blockquote > code {
+  padding: 1px 6px;
+  background: var(--bg-code);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--inline-code-fg);
+  white-space: nowrap;
+}
+
+pre {
+  background: var(--bg-code);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: var(--sp-4);
+  overflow-x: auto;
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+}
+
+pre code {
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  white-space: pre;
+}
+
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-bottom: none;
+  border-radius: var(--r-md) var(--r-md) 0 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.code-head + pre { border-top-left-radius: 0; border-top-right-radius: 0; }
+.code-lang { text-transform: uppercase; letter-spacing: 0.08em; }
+
+.code-copy {
+  font-family: var(--font-sans);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  padding: 2px 8px;
+  border-radius: var(--r-sm);
+}
+.code-copy:hover { background: var(--bg-elevated); color: var(--text-primary); }
+
+/* token classes */
+.tk-kw   { color: var(--syn-kw); }
+.tk-str  { color: var(--syn-str); }
+.tk-fn   { color: var(--syn-fn); }
+.tk-num  { color: var(--syn-num); }
+.tk-com  { color: var(--syn-com); font-style: italic; }
+.tk-type { color: var(--syn-type); }
+.tk-pn   { color: var(--syn-punct); }
+.tk-var  { color: var(--text-primary); }
+
+/* highlight.js token classes, mapped onto the same --syn-* palette. None of
+   highlight's own stylesheets is imported: the app ships six palettes
+   (including a light one) and the chrome has to carry the colors (§7), so the
+   mapping is semantic scope -> theme token. */
+pre code.hljs { color: var(--text-secondary); }
+
+.hljs-comment, .hljs-quote { color: var(--syn-com); font-style: italic; }
+
+.hljs-keyword, .hljs-literal, .hljs-doctag, .hljs-selector-tag,
+.hljs-meta .hljs-keyword, .hljs-name { color: var(--syn-kw); }
+
+.hljs-string, .hljs-regexp, .hljs-symbol, .hljs-bullet, .hljs-template-tag,
+.hljs-meta .hljs-string, .hljs-char.escape_, .hljs-char { color: var(--syn-str); }
+
+.hljs-number { color: var(--syn-num); }
+
+.hljs-title, .hljs-title.function_, .hljs-title.class_, .hljs-section,
+.hljs-built_in { color: var(--syn-fn); }
+
+.hljs-type, .hljs-class .hljs-title, .hljs-attr, .hljs-attribute, .hljs-meta,
+.hljs-selector-class, .hljs-selector-id, .hljs-selector-attr,
+.hljs-selector-pseudo { color: var(--syn-type); }
+
+.hljs-punctuation, .hljs-operator, .hljs-subst, .hljs-template-variable,
+.hljs-variable.language_, .hljs-property { color: var(--syn-punct); }
+
+.hljs-variable, .hljs-params { color: var(--text-primary); }
+
+.hljs-tag { color: var(--syn-punct); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 600; }
+
+/* Diff fences: keep the line classification, not just the string color. */
+.hljs-addition { color: var(--success); }
+.hljs-deletion { color: var(--danger); }
+
+/* ---------- Markdown content ---------- */
+/* Message bodies are markdown-it output (app/src/screens/chat/markdown.ts);
+   only token-driven colors here, so every palette restyles with the chrome. */
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+  margin: var(--sp-5) 0 var(--sp-2);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+
+.md h1 { font-size: var(--fs-xl); }
+.md h2 { font-size: var(--fs-lg); }
+.md h3 { font-size: var(--fs-lg); }
+.md h4, .md h5, .md h6 { font-size: var(--fs-md); }
+
+/* The bubble owns the top margin, not the first block inside it. */
+.md > :first-child { margin-top: 0; }
+
+.md p { margin: var(--sp-2) 0; color: var(--text-primary); }
+
+.md ul, .md ol { margin: var(--sp-2) 0; padding-left: var(--sp-5); }
+.md li { margin: var(--sp-1) 0; color: var(--text-secondary); }
+.md li::marker { color: var(--text-faint); }
+
+.md strong { color: var(--text-primary); font-weight: 600; }
+
+/* Collapsible details (raw HTML kept by the sanitizer): a framed panel with
+   the disclosure marker visible and a padded body. */
+.md details {
+  margin: var(--sp-3) 0;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+
+.md summary {
+  cursor: pointer;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.md details[open] > summary { margin-bottom: var(--sp-2); }
+.md details > :last-child { margin-bottom: 0; }
+
+.md blockquote {
+  margin: var(--sp-3) 0;
+  padding: var(--sp-1) 0 var(--sp-1) var(--sp-4);
+  border-left: 3px solid var(--accent);
+  color: var(--text-secondary);
+}
+
+/* GitHub-style alerts (`> [!NOTE]` etc.): a panel tinted with the type hue,
+   one shared custom property so the bar, wash and title restyle together. */
+.md .markdown-alert {
+  --alert-color: var(--accent-text);
+  margin: var(--sp-3) 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-left: 3px solid var(--alert-color);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--alert-color) 8%, transparent);
+}
+
+.md .markdown-alert > :last-child { margin-bottom: 0; }
+
+.md .markdown-alert-title {
+  margin: 0 0 var(--sp-1);
+  font-weight: 600;
+  color: var(--alert-color);
+}
+
+.md .markdown-alert-tip { --alert-color: var(--success); }
+.md .markdown-alert-important { --alert-color: var(--accent); }
+.md .markdown-alert-warning { --alert-color: var(--warning); }
+.md .markdown-alert-caution { --alert-color: var(--danger); }
+
+/* Footnotes: the trailing section reads as a compact appendix. */
+.md .footnotes {
+  margin: var(--sp-3) 0 0;
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+
+.md .footnotes-list { margin: var(--sp-2) 0; }
+.md .footnote-item { margin: var(--sp-1) 0; }
+.md .footnote-ref > a { font-size: var(--fs-sm); }
+.md .footnote-backref { margin-left: var(--sp-1); }
+
+/* Math. texmath wraps display formulas in a bare `<section>`; KaTeX's own
+   stylesheet centers the `.katex-display` box, these rules give the wrapper
+   the block rhythm and let a wide formula scroll instead of overflowing
+   the bubble. Inline math keeps no special styling: it flows with text. */
+.md section:has(> .katex-display) {
+  margin: var(--sp-3) 0;
+  overflow-x: auto;
+}
+
+.md section:has(> .katex-display) > :last-child {
+  margin-bottom: 0;
+}
+
+.md .katex {
+  font-size: 1.05em;
+}
+
+/* Mermaid diagrams. The pipeline leaves an empty `.mermaid` placeholder with
+   a reserved min-height, so the bubble does not collapse and jump while the
+   (lazy-loaded, async) parser works or while the message is still streaming.
+   The finished SVG is centered and shrinks to the bubble, never overflows. */
+.md .mermaid {
+  display: flex;
+  justify-content: center;
+  min-height: 3rem;
+  margin: var(--sp-3) 0;
+}
+
+.md .mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.md .mermaid-error {
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--danger-border);
+  border-radius: var(--r-md);
+  background: var(--danger-bg);
+  color: var(--text-primary);
+  font-size: var(--fs-sm);
+}
+
+.md .mermaid-error pre {
+  margin: var(--sp-2) 0 0;
+}
+
+.md hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: var(--sp-4) 0;
+}
+
+/* Tables. The renderer wraps each one in `.table-wrap` so a wide table
+   scrolls inside the bubble instead of stretching the lane. */
+.md .table-wrap {
+  margin: var(--sp-3) 0;
+  overflow-x: auto;
+}
+
+.md table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: var(--fs-sm);
+}
+
+.md th, .md td {
+  border: 1px solid var(--border);
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.md th {
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.md td { color: var(--text-secondary); }
+.md tbody tr:nth-child(even) { background: var(--bg-elevated); }
+
+/* ---------- Toggle switch ---------- */
+.switch {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  flex: none;
+  cursor: pointer;
+}
+.switch input { position: absolute; opacity: 0; inset: 0; cursor: pointer; }
+.switch .track {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--r-full);
+  background: var(--border-strong);
+  transition: background 0.15s ease;
+}
+.switch .thumb {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+.switch input:checked ~ .track { background: var(--accent); }
+.switch input:checked ~ .thumb { transform: translateX(16px); background: var(--accent-ink); }
+
+/* ---------- Segmented control ---------- */
+.segmented {
+  display: inline-flex;
+  padding: 3px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  gap: 2px;
+}
+.segmented button {
+  padding: 5px 14px;
+  border-radius: 7px;
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+.segmented button.active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-active);
+}
+.segmented button:not(.active):hover { color: var(--text-primary); }
+
+/* ---------- Progress bar ---------- */
+.progress {
+  height: 6px;
+  background: var(--bg-input);
+  border-radius: var(--r-full);
+  overflow: hidden;
+}
+.progress .bar {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  border-radius: var(--r-full);
+  transition: width 0.4s ease;
+}
+.progress.indeterminate .bar {
+  width: 40%;
+  animation: slide 1.2s ease-in-out infinite;
+}
+@keyframes slide {
+  0%   { margin-left: -40%; }
+  100% { margin-left: 100%; }
+}
+
+/* ---------- Text inputs ---------- */
+.text-input {
+  width: 100%;
+  padding: 8px 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text-primary);
+  transition: border-color 0.12s ease;
+}
+.text-input:hover { border-color: var(--text-faint); }
+.text-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-dim);
+}
+.text-input::placeholder { color: var(--text-faint); }

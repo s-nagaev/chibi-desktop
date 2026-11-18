@@ -1,0 +1,47 @@
+/**
+ * Thread state store: the sidebar list plus load/save/delete access to the
+ * thread snapshot store (task 4's `thread_store.rs`, via the command surface).
+ * Message-by-message turn handling is lane 6's job; this store only owns the
+ * persisted-thread CRUD.
+ */
+import { transport } from '../transport';
+import type { StoredThread, ThreadMeta } from '../transport/types';
+
+class ThreadsStore {
+  list = $state<ThreadMeta[]>([]);
+  loading = $state(false);
+
+  /** Refresh the sidebar list (newest first, per `thread_list`). */
+  async refresh(): Promise<void> {
+    this.loading = true;
+    try {
+      this.list = await transport.invoke('thread_list');
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  async load(threadId: string): Promise<StoredThread> {
+    return transport.invoke('thread_load', { threadId });
+  }
+
+  async save(thread: StoredThread): Promise<ThreadMeta> {
+    const meta = await transport.invoke('thread_save', { thread });
+    await this.refresh();
+    return meta;
+  }
+
+  async delete(threadId: string): Promise<boolean> {
+    const existed = await transport.invoke('thread_delete', { threadId });
+    await this.refresh();
+    return existed;
+  }
+
+  /** Patch one sidebar entry's title in place (`backend://thread_renamed`). */
+  applyRename(threadId: string, title: string): void {
+    const entry = this.list.find((t) => t.id === threadId);
+    if (entry) entry.title = title;
+  }
+}
+
+export const threads = new ThreadsStore();

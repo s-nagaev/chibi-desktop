@@ -92,12 +92,13 @@ chibi-desktop/
 | From chibi-tui | Action | Justification |
 |---|---|---|
 | `src/protocol.rs` (966 L) | Pure move, becomes `chibi-protocol/src/lib.rs` | serde/serde_json only, no UI deps, no tokio. Own unit tests move with it (round-trip, newline-escaping, partial-capability round-trip). |
-| `tests/fixtures/ide_protocol/` + `tests/protocol_fixtures.rs` | Move, using the 14-file union from the chibi repo | chibi carries 14 fixtures, chibi-tui 12 (missing `valid_thread_renamed_*`). The union keeps `thread_renamed` conformance tests conditional on the declared capability. |
+| `tests/fixtures/ide_protocol/` + `tests/protocol_fixtures.rs` | Move, using the 14-file union from the chibi repo | chibi carries 14 fixtures, chibi-tui 12 (missing `valid_thread_renamed_*`). The union covers the full protocol; with the `thread_renames` capability now declared (section 8.4), the `thread_renamed` fixture tests run unconditionally. |
 
 The crate exposes `ClientMessage`, `ServerMessage`, `ProtocolVersion` (single-variant
 type that accepts only literal `1`), `ErrorCode`, `Usage`, `Selection`,
-`ClientCapabilities`, `Capabilities`. No changes to types in v1; adding a
-`ThreadRenamed` variant belongs to a later capability-completion change (section 8.4).
+`ClientCapabilities`, `Capabilities`. The only v1 type change beyond the pure
+move is the rename completion (section 8.4): the `ThreadRenamed` variant plus
+the `thread_renames` capability flag the desktop declares.
 
 Dependencies: `serde`, `serde_json` only.
 
@@ -106,7 +107,8 @@ Dependencies: `serde`, `serde_json` only.
 | From chibi-tui | Action | Justification |
 |---|---|---|
 | `src/request_pipeline.rs` (1314 L) | Pure move | Actor model, pending map, targeted cancel, broadcast fan-out, broken-pipe latch, reconnect. Channel-based public API (`mpsc`/`broadcast`/`oneshot`) maps onto Tauri without changes. One adaptation (v1): forward global `error` frames (`request_id: null`) on a broadcast instead of dropping them (research gap #12, section 9). |
-| `src/backend_client.rs` (968 L) | Move with one seam | Spawn/handshake/`BackendError`/stderr capture are framework-neutral. Replace the hard `diag` dependency with an injected sink trait so the crate stays log-agnostic. Client identity: `CLIENT_NAME = "chibi-desktop"`, version from `CARGO_PKG_VERSION`. Capability set: all five flags `true` (`thoughts`, `subagents`, `background_messages`, `cwd_updates`, `streaming`); `thread_renames` stays undeclared in v1 (section 8.4). |
+| `src/backend_client.rs` (968 L) | Move with one seam | Spawn/handshake/`BackendError`/stderr capture are framework-neutral. Replace the hard `diag` dependency with an injected sink trait so the crate stays log-agnostic. Client identity: `CLIENT_NAME = "chibi-desktop"`, version from `CARGO_PKG_VERSION`. Capability set: all six flags `true` (`thoughts`, `subagents`,
+`background_messages`, `cwd_updates`, `streaming`, `thread_renames`), section 8.4. |
 | `src/backend_store.rs` (133 L) | Move, adapted root | Same file format (`backend.json`, key `backend_path`, atomic temp+rename). Desktop reads its own root `<data>/chibi-desktop/backend.json`; on first run, if absent, it also probes the TUI's `<data>/chibi-tui/backend.json` so an existing TUI install is detected without reinstalling. Writes always go to the desktop root. |
 | `src/backend_settings.rs` (1814 L) | Pure move of the engine | The lossless dotenv engine (line-preserving parse/render, key registry mechanics, redacted Debug, atomic save with `settings.tmp` → `settings.bak`, chmod 0600, mtime+length external-change guard) is explicitly free of UI/IO-side deps. The TUI's 79-key `REGISTRY` moves with it unchanged (chibi-tui still consumes it); the desktop's 100-key registry is defined separately in `src-tauri/settings_registry.rs` (section 6.2). |
 | `src/backend_install.rs` (1270 L) | Move with a tiny seam | Only foreign type is `setup_screen::TargetOs`; define `TargetOs` inside `chibi-client` and delete the TUI-side copy later. Ladder (Pipx → Venv → PipUser → BreakSystemPackages), PyPI package `chibi-bot`, Python probe by execution for `>=3.11,<4`, 10 s probe timeout, piped installer children: all reused as-is. |
@@ -215,7 +217,7 @@ bridge. `threadId` is the frontend UUID string; `requestId` is the wire UUID str
 | `message` | `backend://message` | `{ threadId, content, model?, provider?, thoughts? }`. Out-of-band background tool answers and scheduler delivery. Never resolves a request. |
 | `agent_event` | `backend://agent_event` | `{ requestId, threadId, event: "started" \| "finished", active, total, name? }`. Feeds the subagent panel (section 8.1). |
 | `cwd_update` | `backend://cwd_update` | `{ threadId, cwd }`. Emitted on a thread's first request and on `get_cwd`. |
-| `thread_renamed` | `backend://thread_renamed` | Not delivered in v1: the desktop does not declare the `thread_renames` capability and `chibi-protocol` has no variant for it (verified: zero matches in chibi-tui). Slot reserved; see section 8.4. |
+| `thread_renamed` | `backend://thread_renamed` | `{ threadId, name }`. Delivered: the desktop declares `thread_renames`, the pipeline routes the `ThreadRenamed` variant on a broadcast, and the bridge resolves the wire thread id to the local thread uuid at emission (unknown ids drop with a diagnostics event, never forwarded). Section 8.4. |
 | `master_activity` (proposed, deferred) | `backend://master_activity` | Not in protocol v1. Section 8.2 defines the deferred proposal; the UI slot exists. |
 
 Post-handshake duplicate `ready` frames remain a no-op (dropped by the pipeline, as
@@ -531,8 +533,8 @@ them:
 Two mockup states are not representable in protocol v1 and are dropped rather than
 faked: per-subagent **error** (no error variant exists in `agent_event`) and
 per-row **Retry**. A per-request terminal `backend://error` greys the whole panel
-for that request. Extending `agent_event` with an error state belongs to the same
-future protocol-revision batch as section 8.2/8.4.
+for that request. Extending `agent_event` with an error state belongs to the
+same future protocol-revision batch as section 8.2.
 
 ### 8.2 Master-agent activity line (deferred protocol extension)
 
@@ -581,15 +583,31 @@ The activity-line element ships in v1 wired only to honest v1 signals (status,
 deltas, agent events) so the layout is stable and the extension lands as a data
 change, not a layout change.
 
-### 8.4 Related deferred capability: `thread_renamed`
+### 8.4 Thread renames (`thread_renamed`)
 
 The backend supports `thread_renamed` frames behind the `thread_renames`
-capability; the TUI never declares it and `chibi-protocol` has no variant for it.
-The desktop keeps the same posture in v1 (undeclared; slot reserved in the event
-map, section 3.2). Declaring it plus adding the variant is a small, safe follow-up
-(useful once desktop thread renaming syncs names into backend storage), batched
-with the v1.1 work above. Decision deferred to keep v1 protocol surface identical
-to chibi-tui's.
+capability; the TUI never declares it and `chibi-protocol` had no variant for
+it. The desktop declares the capability in its ready handshake and delivers the
+frame end to end:
+
+- `chibi-protocol` carries the `ServerMessage::ThreadRenamed { thread_id, name }`
+  variant and the `thread_renames` capability flag; the `valid_thread_renamed_*`
+  fixture pair from the chibi repo ships with the desktop crate and its tests
+  run unconditionally.
+- `chibi-client` routes the variant on a broadcast channel in the same style as
+  `cwd_update`.
+- The bridge subscribes with its own pump and resolves the frame's wire thread
+  id to the local thread uuid via the reverse wire map at emission time; frames
+  with an unknown wire id are dropped with a diagnostics event (never forwarded
+  with a null `threadId`, unlike `cwd_update`). Renames only arrive for the
+  current in-session thread, which is the backend's own contract for
+  `rename_thread`.
+- The frontend keeps the backend-provided name as a title override on the chat
+  state: the `title` getter prefers it over the first-user-message derivation,
+  `openThread` restores it from the stored snapshot (renames survive
+  reload/restart), `newThread`/`clearConversation` reset it, and `thread_save`
+  persists it. The sidebar list entry is patched in place on the event, so the
+  list never shows a stale title while waiting for a save.
 
 ---
 
@@ -704,8 +722,8 @@ Layered, reusing the proven assets:
    (round-trips, newline escaping, partial-capability round-trip, version
    rejection) plus the JSONL fixture suite over the 14-file union set from the
    chibi repo (chibi-tui's 12 lack the `thread_renamed` pair). Fixtures stay
-   byte-frozen; the `thread_renamed` tests run conditionally on the declared
-   capability.
+   byte-frozen; with the declared `thread_renames` capability (section 8.4) the
+   `thread_renamed` tests run unconditionally.
 2. **chibi-client (integration via fake backend).** `tests/fake_backend.py`
    (stdlib-only protocol-v1 peer with its behavior flags:
    `--garbage-on-start`, `--crash-after-running`, `--with-usage`,
@@ -741,9 +759,10 @@ by comparing bytes in CI, which both repos can run.
   enrichment ("current activity" field); this doc proposes a dedicated
   `master_activity` frame. Both are deferred v1.1 candidates; final choice at
   extension time (section 8.2).
-- **`thread_renames`:** backend-gated capability that no existing client declares;
-  the desktop keeps it undeclared in v1 (section 8.4), consistent with chibi-tui
-  and with the 12-vs-14 fixture difference in the repos.
+- **`thread_renames`:** backend-gated capability that chibi-tui never declares;
+  the desktop declares it and delivers the rename end to end (section 8.4),
+  which is why the desktop crate carries the full 14-fixture set while the TUI
+  carries 12.
 - **`server.version` in the `ready` frame** is a hardcoded `"1.0.0"` literal; the
   desktop uses `capabilities.commands` for feature detection and never trusts it
   (research gap #7).

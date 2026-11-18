@@ -4,6 +4,27 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>chibi-desktop</title>
+    <script>
+      // Pre-paint theme application (no flash of the wrong palette): the
+      // authoritative settings arrive via async `get_app_settings` IPC, which
+      // cannot finish before first paint, so this inline script applies the
+      // last theme the settings store mirrored to localStorage (kept in sync
+      // by stores/settings.svelte.ts on every write). Unknown ids fall back
+      // to the app default, mirroring lib/theme.ts and the Rust THEMES list.
+      (function () {
+        "use strict";
+        var THEMES = ["claude", "light", "tokyo-night", "github-dark", "dracula", "monokai"];
+        var DEFAULT = "claude";
+        var theme = null;
+        try {
+          theme = localStorage.getItem("chibi-theme");
+        } catch (e) { /* private mode: default applies */ }
+        document.documentElement.setAttribute(
+          "data-theme",
+          THEMES.indexOf(theme) !== -1 ? theme : DEFAULT
+        );
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

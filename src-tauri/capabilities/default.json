@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Main window IPC access. Without a matching capability the webview has no IPC at all (Tauri 2 ACL). core:default carries the core event bus permissions (core:event:allow-listen/emit/unlisten) the backend://* bridge needs. The app-defined commands (send_request, thread_list, ...) are registered via invoke_handler and are not part of the core permission namespace, so they need no per-command entries here.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

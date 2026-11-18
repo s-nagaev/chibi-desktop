@@ -4,8 +4,26 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lints.clippy]
+# The modules in this crate are moved from chibi-tui (edition 2021, clippy
+# clean there under the same `-D warnings` gate) and must stay recognizable
+# against their originals: design-doc section 2.2 mandates "move + adapt,
+# not rewrite" and section 2.5 keeps a later chibi-tui swap to these
+# published crates possible. Compiled under this workspace's edition 2024,
+# stable let-chains make `collapsible_if` fire on the moved nested-if /
+# if-let shapes (16 sites), and `let_and_return` fires on one moved test
+# helper; collapsing them would rewrite proven transport code for no
+# behavioral gain. Allowed at crate level per clippy.toml ("individual
+# lints may be allowed at the crate level where justified").
+collapsible_if = "allow"
+let_and_return = "allow"
+
 [dependencies]
+chibi-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+uuid = { workspace = true }
+dirs = { workspace = true }
+

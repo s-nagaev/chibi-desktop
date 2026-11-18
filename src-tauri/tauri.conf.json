@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "app.chibi.desktop",
   "build": {
-    "beforeDevCommand": "pnpm -C ../app dev",
+    "beforeDevCommand": "pnpm -C app dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm -C ../app build",
+    "beforeBuildCommand": "pnpm -C app build",
     "frontendDist": "../app/dist"
   },
   "app": {

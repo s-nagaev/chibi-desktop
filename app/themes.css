@@ -1,0 +1,377 @@
+/* ============================================================
+   chibi desktop — theme palettes
+   Every theme is a set of CSS custom properties applied via a
+   data-theme attribute on <html>. Structural tokens (spacing,
+   radii, fonts, layout) live in styles.css and are theme-
+   independent; everything color-related lives here.
+
+   Switching: document.documentElement.dataset.theme = "tokyo-night"
+   (see theme.js). Persistence: localStorage["chibi-theme"].
+
+   How to add a theme:
+   1. Copy any block below.
+   2. Replace the values with the new palette (keep token names).
+   3. Add its id to THEMES in theme.js and to the pickers in
+      index.html / settings.html / README.md.
+   ============================================================ */
+
+/* ---------- claude (default — warm dark, clay accent) ---------- */
+:root,
+html[data-theme="claude"] {
+  color-scheme: dark;
+
+  --shadow-active: rgba(0, 0, 0, 0.3);
+
+  --bg-app:      #1b1917;
+  --bg-sidebar:  #14120f;
+  --bg-panel:    #211e1b;
+  --bg-elevated: #282420;
+  --bg-input:    #262220;
+  --bg-code:     #131110;
+  --bg-user-msg: #27231f;
+
+  --border:        #2e2a25;
+  --border-strong: #443d35;
+
+  --text-primary:   #ede8df;
+  --text-secondary: #b3ab9e;
+  --text-muted:     #999182;
+  --text-faint:     #8b8377;
+
+  --accent:       #d97757;
+  --accent-hover: #e28b6d;
+  --accent-press: #c2643f;
+  --accent-dim:   rgba(217, 119, 87, 0.13);
+  --accent-ring:  rgba(217, 119, 87, 0.30);
+  --accent-text:  #f0a380;
+  --accent-ink:   #1b110c;
+  --accent-shadow: rgba(217, 119, 87, 0.25);
+
+  --success: #8fb573;
+  --warning: #d9a55f;
+  --danger:  #e0685c;
+
+  --ok-glow:        rgba(143, 181, 115, 0.5);
+  --success-border: rgba(143, 181, 115, 0.4);
+  --danger-bg:      rgba(224, 104, 92, 0.10);
+  --danger-border:  rgba(224, 104, 92, 0.35);
+  --warn-bg:        rgba(217, 165, 95, 0.08);
+  --warn-border:    rgba(217, 165, 95, 0.35);
+
+  --selection: rgba(217, 119, 87, 0.32);
+  --app-glow:  rgba(217, 119, 87, 0.07);
+  --scrim:     rgba(0, 0, 0, 0.45);
+
+  --syn-kw:    #e78a4e;
+  --syn-str:   #a9b665;
+  --syn-fn:    #7daea3;
+  --syn-num:   #d3869b;
+  --syn-com:   #8a7f72;
+  --syn-type:  #d8a657;
+  --syn-punct: #a89984;
+
+  --inline-code-fg: #e3c9a6;
+  --check-ink:      #16200f;
+
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+/* ---------- light (warm light, clay accent darkened for AA) ---------- */
+html[data-theme="light"] {
+  color-scheme: light;
+
+  --shadow-active: rgba(31, 29, 24, 0.18);
+
+  --bg-app:      #faf9f5;
+  --bg-sidebar:  #f0eee6;
+  --bg-panel:    #ffffff;
+  --bg-elevated: #f0eee6;
+  --bg-input:    #ffffff;
+  --bg-code:     #f4f2ec;
+  --bg-user-msg: #f0eee6;
+
+  --border:        #e5e1d8;
+  --border-strong: #d3cec2;
+
+  --text-primary:   #201f1c;
+  --text-secondary: #494640;
+  --text-muted:     #5f5b52;
+  --text-faint:     #6b675c;
+
+  --accent:       #bd5d3a;
+  --accent-hover: #a8532e;
+  --accent-press: #964822;
+  --accent-dim:   rgba(189, 93, 58, 0.12);
+  --accent-ring:  rgba(189, 93, 58, 0.30);
+  --accent-text:  #a04f2c;
+  --accent-ink:   #ffffff;
+  --accent-shadow: rgba(189, 93, 58, 0.20);
+
+  --success: #3a7d44;
+  --warning: #b45309;
+  --danger:  #c93c2e;
+
+  --ok-glow:        rgba(58, 125, 68, 0.35);
+  --success-border: rgba(58, 125, 68, 0.4);
+  --danger-bg:      rgba(201, 60, 46, 0.08);
+  --danger-border:  rgba(201, 60, 46, 0.4);
+  --warn-bg:        rgba(180, 83, 9, 0.08);
+  --warn-border:    rgba(180, 83, 9, 0.4);
+
+  --selection: rgba(189, 93, 58, 0.22);
+  --app-glow:  rgba(189, 93, 58, 0.05);
+  --scrim:     rgba(31, 29, 24, 0.35);
+
+  --syn-kw:    #a53c2c;
+  --syn-str:   #4d7c0f;
+  --syn-fn:    #0f766e;
+  --syn-num:   #8250df;
+  --syn-com:   #8a8578;
+  --syn-type:  #9a6700;
+  --syn-punct: #6e6a5e;
+
+  --inline-code-fg: #9d4a2a;
+  --check-ink:      #ffffff;
+
+  --shadow-pop: 0 12px 32px rgba(31, 29, 24, 0.18), 0 2px 8px rgba(31, 29, 24, 0.10);
+}
+
+/* ---------- tokyo-night (foreground #c0caf5 on #1a1b26, blue accent) ---------- */
+html[data-theme="tokyo-night"] {
+  color-scheme: dark;
+
+  --shadow-active: rgba(0, 0, 0, 0.3);
+
+  --bg-app:      #1a1b26;
+  --bg-sidebar:  #16161e;
+  --bg-panel:    #1f2335;
+  --bg-elevated: #24283b;
+  --bg-input:    #1b1d2b;
+  --bg-code:     #13131c;
+  --bg-user-msg: #21243a;
+
+  --border:        #2a2e42;
+  --border-strong: #3b4261;
+
+  --text-primary:   #c0caf5;
+  --text-secondary: #a9b1d6;
+  --text-muted:     #8a92c4;
+  --text-faint:     #7d85b0;
+
+  --accent:       #7aa2f7;
+  --accent-hover: #8aa9f8;
+  --accent-press: #6183bb;
+  --accent-dim:   rgba(122, 162, 247, 0.13);
+  --accent-ring:  rgba(122, 162, 247, 0.35);
+  --accent-text:  #9db4f8;
+  --accent-ink:   #16161e;
+  --accent-shadow: rgba(122, 162, 247, 0.25);
+
+  --success: #9ece6a;
+  --warning: #e0af68;
+  --danger:  #f7768e;
+
+  --ok-glow:        rgba(158, 206, 106, 0.5);
+  --success-border: rgba(158, 206, 106, 0.4);
+  --danger-bg:      rgba(247, 118, 142, 0.10);
+  --danger-border:  rgba(247, 118, 142, 0.35);
+  --warn-bg:        rgba(224, 175, 104, 0.08);
+  --warn-border:    rgba(224, 175, 104, 0.35);
+
+  --selection: rgba(122, 162, 247, 0.28);
+  --app-glow:  rgba(122, 162, 247, 0.07);
+  --scrim:     rgba(0, 0, 0, 0.45);
+
+  --syn-kw:    #bb9af7;
+  --syn-str:   #9ece6a;
+  --syn-fn:    #7aa2f7;
+  --syn-num:   #ff9e64;
+  --syn-com:   #565f89;
+  --syn-type:  #2ac3de;
+  --syn-punct: #89ddff;
+
+  --inline-code-fg: #7dcfff;
+  --check-ink:      #16161e;
+
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+/* ---------- github-dark (primer dark: #0d1117 canvas, #58a6ff accent) ---------- */
+html[data-theme="github-dark"] {
+  color-scheme: dark;
+
+  --shadow-active: rgba(0, 0, 0, 0.3);
+
+  --bg-app:      #0d1117;
+  --bg-sidebar:  #010409;
+  --bg-panel:    #161b22;
+  --bg-elevated: #21262d;
+  --bg-input:    #0d1117;
+  --bg-code:     #0a0d12;
+  --bg-user-msg: #161b22;
+
+  --border:        #30363d;
+  --border-strong: #484f58;
+
+  --text-primary:   #e6edf3;
+  --text-secondary: #b6c2cf;
+  --text-muted:     #8b949e;
+  --text-faint:     #7d8590;
+
+  --accent:       #58a6ff;
+  --accent-hover: #79c0ff;
+  --accent-press: #388bfd;
+  --accent-dim:   rgba(88, 166, 255, 0.14);
+  --accent-ring:  rgba(88, 166, 255, 0.40);
+  --accent-text:  #79c0ff;
+  --accent-ink:   #0d1117;
+  --accent-shadow: rgba(88, 166, 255, 0.25);
+
+  --success: #3fb950;
+  --warning: #d29922;
+  --danger:  #f85149;
+
+  --ok-glow:        rgba(63, 185, 80, 0.4);
+  --success-border: rgba(63, 185, 80, 0.45);
+  --danger-bg:      rgba(248, 81, 73, 0.10);
+  --danger-border:  rgba(248, 81, 73, 0.40);
+  --warn-bg:        rgba(210, 153, 34, 0.10);
+  --warn-border:    rgba(210, 153, 34, 0.40);
+
+  --selection: rgba(56, 139, 253, 0.40);
+  --app-glow:  rgba(88, 166, 255, 0.06);
+  --scrim:     rgba(0, 0, 0, 0.45);
+
+  --syn-kw:    #ff7b72;
+  --syn-str:   #a5d6ff;
+  --syn-fn:    #d2a8ff;
+  --syn-num:   #79c0ff;
+  --syn-com:   #8b949e;
+  --syn-type:  #ffa657;
+  --syn-punct: #c9d1d9;
+
+  --inline-code-fg: #a5d6ff;
+  --check-ink:      #ffffff;
+
+  --shadow-pop: 0 12px 32px rgba(1, 4, 9, 0.7), 0 2px 8px rgba(1, 4, 9, 0.5);
+}
+
+/* ---------- dracula (#282a36 bg, purple #bd93f9 accent) ---------- */
+html[data-theme="dracula"] {
+  color-scheme: dark;
+
+  --shadow-active: rgba(0, 0, 0, 0.3);
+
+  --bg-app:      #282a36;
+  --bg-sidebar:  #21222c;
+  --bg-panel:    #343746;
+  --bg-elevated: #44475a;
+  --bg-input:    #2c2e3d;
+  --bg-code:     #1e1f29;
+  --bg-user-msg: #343746;
+
+  --border:        #3c3f51;
+  --border-strong: #6272a4;
+
+  --text-primary:   #f8f8f2;
+  --text-secondary: #b6b8c9;
+  --text-muted:     #9399b5;
+  --text-faint:     #8b91b2;
+
+  --accent:       #bd93f9;
+  --accent-hover: #c8a6fb;
+  --accent-press: #9f7ce8;
+  --accent-dim:   rgba(189, 147, 249, 0.13);
+  --accent-ring:  rgba(189, 147, 249, 0.40);
+  --accent-text:  #c9a7fb;
+  --accent-ink:   #282a36;
+  --accent-shadow: rgba(189, 147, 249, 0.25);
+
+  --success: #50fa7b;
+  --warning: #ffb86c;
+  --danger:  #ff5555;
+
+  --ok-glow:        rgba(80, 250, 123, 0.4);
+  --success-border: rgba(80, 250, 123, 0.4);
+  --danger-bg:      rgba(255, 85, 85, 0.10);
+  --danger-border:  rgba(255, 85, 85, 0.40);
+  --warn-bg:        rgba(255, 184, 108, 0.08);
+  --warn-border:    rgba(255, 184, 108, 0.40);
+
+  --selection: rgba(68, 71, 90, 0.9);
+  --app-glow:  rgba(189, 147, 249, 0.07);
+  --scrim:     rgba(0, 0, 0, 0.45);
+
+  --syn-kw:    #ff79c6;
+  --syn-str:   #f1fa8c;
+  --syn-fn:    #50fa7b;
+  --syn-num:   #bd93f9;
+  --syn-com:   #6272a4;
+  --syn-type:  #8be9fd;
+  --syn-punct: #f8f8f2;
+
+  --inline-code-fg: #8be9fd;
+  --check-ink:      #282a36;
+
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+/* ---------- monokai (#272822 bg, orange #fd971f accent, pink #f92672) ---------- */
+html[data-theme="monokai"] {
+  color-scheme: dark;
+
+  --shadow-active: rgba(0, 0, 0, 0.3);
+
+  --bg-app:      #272822;
+  --bg-sidebar:  #1e1f1a;
+  --bg-panel:    #30312a;
+  --bg-elevated: #3a3b33;
+  --bg-input:    #2c2d26;
+  --bg-code:     #1d1e19;
+  --bg-user-msg: #30312a;
+
+  --border:        #3b3c33;
+  --border-strong: #57584a;
+
+  --text-primary:   #f8f8f2;
+  --text-secondary: #c6c4b8;
+  --text-muted:     #a3a08f;
+  --text-faint:     #948f7c;
+
+  --accent:       #fd971f;
+  --accent-hover: #ffab45;
+  --accent-press: #e0820e;
+  --accent-dim:   rgba(253, 151, 31, 0.13);
+  --accent-ring:  rgba(253, 151, 31, 0.40);
+  --accent-text:  #ffb45e;
+  --accent-ink:   #272822;
+  --accent-shadow: rgba(253, 151, 31, 0.25);
+
+  --success: #a6e22e;
+  --warning: #e6db74;
+  --danger:  #f92672;
+
+  --ok-glow:        rgba(166, 226, 46, 0.4);
+  --success-border: rgba(166, 226, 46, 0.45);
+  --danger-bg:      rgba(249, 38, 114, 0.10);
+  --danger-border:  rgba(249, 38, 114, 0.40);
+  --warn-bg:        rgba(253, 151, 31, 0.08);
+  --warn-border:    rgba(253, 151, 31, 0.40);
+
+  --selection: rgba(253, 151, 31, 0.22);
+  --app-glow:  rgba(253, 151, 31, 0.06);
+  --scrim:     rgba(0, 0, 0, 0.45);
+
+  --syn-kw:    #f92672;
+  --syn-str:   #e6db74;
+  --syn-fn:    #a6e22e;
+  --syn-num:   #ae81ff;
+  --syn-com:   #75715e;
+  --syn-type:  #66d9ef;
+  --syn-punct: #f8f8f2;
+
+  --inline-code-fg: #e6db74;
+  --check-ink:      #272822;
+
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+}

@@ -1,0 +1,250 @@
+<script lang="ts">
+  /**
+   * Chat screen (design-doc §4, task 6): thread sidebar, streaming
+   * conversation, subagent panel, master-activity v1 slot, lost-request
+   * banner and composer. All chat lives in `ChatState`; the screen is a
+   * rendering shell over the event stream.
+   */
+  import { onMount } from 'svelte';
+
+  import { connection } from '../stores/connection.svelte';
+  import { ChatState } from './chat/state.svelte';
+  import ThreadSidebar from './chat/ThreadSidebar.svelte';
+  import MessageBubble from './chat/MessageBubble.svelte';
+  import SubagentPanel from './chat/SubagentPanel.svelte';
+  import Composer from './chat/Composer.svelte';
+
+  const chat = new ChatState();
+
+  onMount(() => chat.attach());
+
+  // Backend-advertised slash commands (detection, not assumption, §3.3).
+  const advertised = $derived(connection.ready?.commands ?? []);
+
+  // Master-activity v1 slot (§8.3): honest signals only — no fake tool names.
+  const activity = $derived.by(() => {
+    if (!chat.inFlight) return null;
+    const running = chat.subagentSummary.running;
+    return running > 0 ? `Generating \u00b7 ${running} subagents running` : 'Generating\u2026';
+  });
+
+  let conversation: HTMLElement | undefined = $state();
+
+  /** Distance from the bottom (px) that still counts as "reading the newest". */
+  const NEAR_BOTTOM = 40;
+
+  /** True while the view follows the newest content; false once the user scrolls up. */
+  let pinned = $state(true);
+  /** User-turn count and thread as of the last effect run (own-send detection). */
+  let userTurns = -1;
+  let lastThreadId = '';
+
+  function isNearBottom(el: HTMLElement): boolean {
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM;
+  }
+
+  // A cheap, passive proximity probe: the reader's position decides whether
+  // arriving content is allowed to move the viewport.
+  $effect(() => {
+    const el = conversation;
+    if (!el) return;
+    const onScroll = (): void => {
+      pinned = isNearBottom(el);
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    onScroll();
+    return () => el.removeEventListener('scroll', onScroll);
+  });
+
+  // Keep the newest content in view while messages arrive or stream, but only
+  // when the reader is at/near the bottom. A prompt this user just sent always
+  // scrolls; streaming deltas never yank a scrolled-up reading position.
+  $effect(() => {
+    const messages = chat.messages;
+    const last = messages[messages.length - 1];
+    const threadId = chat.threadId;
+    void messages.length;
+    void last?.content.length;
+    if (!conversation) return;
+
+    const turns = messages.reduce((n, m) => n + (m.role === 'user' ? 1 : 0), 0);
+    const ownSend = turns > userTurns;
+    // A different thread (or a loaded conversation) always opens at the bottom.
+    const switched = threadId !== lastThreadId;
+    userTurns = turns;
+    lastThreadId = threadId;
+
+    if (ownSend || switched || pinned) conversation.scrollTop = conversation.scrollHeight;
+  });
+</script>
+
+<div class="chat" data-testid="chat-screen">
+  <ThreadSidebar {chat} />
+
+  <div class="main">
+    <header class="topbar">
+      <h1 data-testid="thread-title">{chat.title}</h1>
+      {#if chat.cwd}
+        <span class="chip" title="Working directory sent with every request">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M1.5 3.5A1 1 0 012.5 2.5h2.2l1.2 1.4h4.1a1 1 0 011 1v4.6a1 1 0 01-1 1h-7.5a1 1 0 01-1-1v-6z" stroke="currentColor" stroke-width="1.1"/></svg>
+          {chat.cwd}
+        </span>
+      {/if}
+    </header>
+
+    <div class="conversation" bind:this={conversation} data-testid="conversation">
+      <div class="conv">
+        {#if chat.messages.length === 0}
+          <p class="empty" data-testid="chat-empty">Start a new conversation, or pick a thread from the sidebar.</p>
+        {/if}
+        {#each chat.messages as message (message.id)}
+          <MessageBubble {message} />
+        {/each}
+      </div>
+    </div>
+
+    <SubagentPanel {chat} />
+
+    {#if chat.lostPrompt !== null}
+      <div class="lost-banner" role="alert" data-testid="lost-banner">
+        <span>
+          Connection lost &middot; {chat.lostCount}
+          {chat.lostCount === 1 ? 'request' : 'requests'} never completed.
+        </span>
+        <button type="button" class="btn" onclick={() => chat.resubmit()} data-testid="resubmit-btn">
+          Re-submit last prompt
+        </button>
+      </div>
+    {/if}
+
+    <div class="composer-wrap">
+      {#if activity}
+        <div class="activity-line" aria-live="polite" data-testid="activity-line">
+          <span class="activity-dot" aria-hidden="true"></span>
+          <span>{activity}</span>
+        </div>
+      {/if}
+      <Composer {chat} {advertised} models={chat.models} />
+    </div>
+  </div>
+</div>
+
+<style>
+  .chat {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    height: var(--topbar-h);
+    flex: none;
+    padding: 0 var(--sp-5);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-app);
+  }
+
+  .topbar h1 {
+    font-size: var(--fs-md);
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: var(--r-full);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .conversation {
+    flex: 1;
+    overflow-y: auto;
+    min-height: 0;
+    overscroll-behavior: contain;
+  }
+
+  .conv {
+    max-width: 780px;
+    margin: 0 auto;
+    padding: var(--sp-6) var(--sp-5) var(--sp-7);
+  }
+
+  .empty {
+    color: var(--text-faint);
+    font-size: var(--fs-sm);
+    text-align: center;
+    margin-top: var(--sp-7);
+  }
+
+  .lost-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    max-width: 780px;
+    margin: 0 auto var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--danger-border);
+    border-radius: var(--r-md);
+    background: var(--danger-bg);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+  }
+
+  .composer-wrap {
+    flex: none;
+    padding: 0 var(--sp-5) var(--sp-4);
+  }
+
+  .activity-line {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    max-width: 780px;
+    margin: 0 auto var(--sp-2);
+    padding: 5px 12px;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .activity-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex: none;
+    animation: activity-pulse 1.6s ease-in-out infinite;
+  }
+
+  @keyframes activity-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+</style>

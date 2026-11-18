@@ -1,0 +1,442 @@
+/**
+ * The transport contract (design-doc §4.2) and the wire types it carries.
+ *
+ * Every type below mirrors a Rust shape from `src-tauri/src/bridge.rs`,
+ * `commands.rs`, `app_settings.rs`, `install.rs` and `thread_store.rs`
+ * (serde `rename_all = "camelCase"`, `no_nulls` where noted). The frontend
+ * never calls Tauri APIs directly: everything goes through `ChibiTransport`.
+ */
+
+// ---------------------------------------------------------------------------
+// Events (`backend://*`, emitted by the bridge)
+// ---------------------------------------------------------------------------
+
+export const EVENT_CONNECTION = 'backend://connection';
+export const EVENT_READY = 'backend://ready';
+export const EVENT_STATUS = 'backend://status';
+export const EVENT_DELTA = 'backend://delta';
+export const EVENT_RESULT = 'backend://result';
+export const EVENT_ERROR = 'backend://error';
+export const EVENT_BACKEND_ERROR = 'backend://backend_error';
+export const EVENT_MESSAGE = 'backend://message';
+export const EVENT_AGENT_EVENT = 'backend://agent_event';
+export const EVENT_CWD_UPDATE = 'backend://cwd_update';
+export const EVENT_THREAD_RENAMED = 'backend://thread_renamed';
+export const EVENT_MODELS = 'backend://models';
+export const EVENT_INSTALL_PROGRESS = 'backend://install_progress';
+
+export type BackendEventName =
+  | typeof EVENT_CONNECTION
+  | typeof EVENT_READY
+  | typeof EVENT_STATUS
+  | typeof EVENT_DELTA
+  | typeof EVENT_RESULT
+  | typeof EVENT_ERROR
+  | typeof EVENT_BACKEND_ERROR
+  | typeof EVENT_MESSAGE
+  | typeof EVENT_AGENT_EVENT
+  | typeof EVENT_CWD_UPDATE
+  | typeof EVENT_THREAD_RENAMED
+  | typeof EVENT_MODELS
+  | typeof EVENT_INSTALL_PROGRESS;
+
+/** `backend://connection` payload (`ConnectionState` + the stalled advisory extras). */
+export interface ConnectionEvent {
+  /** connecting | connected | disconnected | reconnecting | stalled */
+  state: string;
+  detail?: string;
+  /**
+   * Mock mode flag. The live `backend://connection` event omits it (the
+   * bridge's `set_connection` emits only state+detail); the synchronous
+   * `get_connection_state` query always carries it.
+   */
+  mock?: boolean;
+  /** Present only on the stalled advisory (`bridge.rs` stall_ticker). */
+  requestId?: string;
+  threadId?: string;
+  idleSeconds?: number;
+}
+
+/** `backend://ready` payload and the `get_ready_info` return value. */
+export interface ReadyInfo {
+  serverVersion?: string;
+  protocolVersion: number;
+  commands: string[];
+  /**
+   * The backend advertises the model catalog (`capabilities.models`). Always
+   * present, `false` when unadvertised: the UI must not call `list_models`
+   * when it is false.
+   */
+  models: boolean;
+}
+
+export type StatusEvent = { requestId: string; threadId: string; state: 'queued' | 'running' };
+export type DeltaEvent = { requestId: string; threadId: string; text: string };
+
+export interface UsageWire {
+  inputTokens: number;
+  outputTokens: number;
+  contextWindow?: number;
+}
+
+export interface ResultEvent {
+  requestId: string;
+  threadId: string;
+  content: string;
+  model?: string;
+  provider?: string;
+  usage?: UsageWire;
+  thoughts?: string;
+}
+
+/** Per-request terminal failure (`backend://error`). */
+export interface RequestErrorEvent {
+  requestId: string;
+  threadId: string;
+  code: string;
+  message: string;
+}
+
+/** Global backend failure fan-out (`backend://backend_error`, §9.4 banner surface). */
+export interface BackendErrorEvent {
+  code: string;
+  message: string;
+}
+
+/** Background continuation answer (`backend://message`, thread-scoped). */
+export interface BackgroundMessageEvent {
+  threadId?: string;
+  content: string;
+  model?: string;
+  provider?: string;
+  thoughts?: string;
+}
+
+export interface AgentEventEvent {
+  requestId: string;
+  threadId: string;
+  event: string;
+  active: boolean;
+  total?: number;
+  name?: string;
+}
+
+export interface CwdUpdateEvent {
+  threadId?: string;
+  cwd: string;
+}
+
+/**
+ * Agent-initiated rename of the current thread (`backend://thread_renamed`).
+ * The bridge resolves the wire thread id to the local uuid at emission;
+ * unknown ids never reach the frontend, so `threadId` is always the thread
+ * the backend's `rename_thread` tool renamed.
+ */
+export interface ThreadRenamedEvent {
+  threadId: string;
+  name: string;
+}
+
+/** One entry of the model catalog (`ModelWire` in bridge.rs). */
+export interface ModelEntry {
+  /** The model id a `send_request` selects. */
+  name: string;
+  provider: string;
+  /** Human-readable name for the selector label. */
+  displayName: string;
+  /** The model the requested thread currently uses. */
+  active: boolean;
+  imageGeneration: boolean;
+}
+
+/** Account-level default chat selection. */
+export interface DefaultModel {
+  provider: string;
+  model: string;
+}
+
+/**
+ * The model catalog: the `list_models` return value and the
+ * `backend://models` payload. `default` is absent/null when no chat provider
+ * is configured (the event omits it, the command answers `null`).
+ */
+export interface ModelsCatalog {
+  models: ModelEntry[];
+  default?: DefaultModel | null;
+}
+
+export type InstallProgressEvent = {
+  phase: 'probe';
+  plan: InstallPlan;
+} | {
+  phase: 'starting';
+  rung: string;
+  label: string;
+} | {
+  phase: 'running';
+  rung: string;
+  tail: string[];
+} | {
+  phase: 'finished';
+  rung: string;
+  status: 'installed' | 'failed' | 'cancelled';
+  tail: string[];
+  /**
+   * Outcome extras, nested under `detail` on the wire (install.rs `finished`
+   * emitter, stripped when null by `no_nulls`): `{binary, binDir}` when
+   * installed, `{reason, code}` when failed, absent when cancelled.
+   */
+  detail?: {
+    binary?: string;
+    binDir?: string;
+    reason?: string;
+    code?: string;
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Commands (the 23 commands registered in `src-tauri/src/lib.rs`)
+// ---------------------------------------------------------------------------
+
+/** App-level settings (`AppSettings`, app_settings.rs). */
+export interface AppSettings {
+  theme: string;
+  fontSize: number;
+  fontFamily: string;
+  backendBin?: string | null;
+  window: WindowPrefs;
+}
+
+export interface WindowPrefs {
+  width: number;
+  height: number;
+  maximized: boolean;
+}
+
+/** The six themes of the app store (`THEMES` in app_settings.rs). */
+export const THEMES = ['claude', 'light', 'tokyo-night', 'github-dark', 'dracula', 'monokai'] as const;
+export type ThemeId = (typeof THEMES)[number];
+export const DEFAULT_THEME: ThemeId = 'claude';
+
+/** Effective backend binary resolution (`get_backend_info`). */
+export interface BackendInfo {
+  envOverride?: string | null;
+  persistedPath?: string | null;
+  resolvedProgram?: string | null;
+  mock: boolean;
+  protocolVersion?: number | null;
+  serverVersion?: string | null;
+}
+
+/** Sidebar projection of one thread snapshot (`thread_store::ThreadMeta`). */
+export interface ThreadMeta {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+  lastModel?: string | null;
+}
+
+export interface StoredUsage {
+  inputTokens: number;
+  outputTokens: number;
+  contextWindow?: number | null;
+}
+
+/** One chat bubble (`thread_store::StoredMessage`; `extra` omitted on the wire). */
+export interface StoredMessage {
+  id: string;
+  role: string;
+  content: string;
+  createdAt?: number;
+  model?: string | null;
+  provider?: string | null;
+  thoughts?: string | null;
+  usage?: StoredUsage | null;
+}
+
+/** Full thread snapshot (`thread_store::StoredThread`). */
+export interface StoredThread {
+  id: string;
+  title: string;
+  createdAt?: number;
+  updatedAt?: number;
+  messages: StoredMessage[];
+  lastModel?: string | null;
+  lastUsage?: StoredUsage | null;
+}
+
+/** One key of the backend dotenv file (`KeyValueWire`). */
+export interface KeyValueWire {
+  /** active | commented | absent */
+  state: string;
+  value?: string | null;
+  known: boolean;
+}
+
+export interface FileMetaWire {
+  mtimeMs: number;
+  len: number;
+}
+
+/** Whole-file view of the backend settings file (`backend_settings_read`). */
+export interface SettingsSnapshot {
+  path: string;
+  existed: boolean;
+  meta?: FileMetaWire | null;
+  values: [string, KeyValueWire][];
+  unknownKeys: string[];
+  missingKeys: string[];
+  appliedDefaults: string[];
+}
+
+export interface SettingsEdit {
+  key: string;
+  /** `undefined`/null comments the key out. */
+  value?: string | null;
+}
+
+export interface SettingsSaveRequest {
+  edits: SettingsEdit[];
+  force?: boolean;
+}
+
+export interface ConflictReport {
+  changed: boolean;
+  meta?: FileMetaWire | null;
+}
+
+export interface PythonWire {
+  program: string;
+  version: string;
+}
+
+export interface RungWire {
+  id: string;
+  label: string;
+  applicable: boolean;
+}
+
+export interface InstallPlan {
+  python?: PythonWire | null;
+  pipxOk: boolean;
+  externallyManaged: boolean;
+  rungs: RungWire[];
+  recommended?: string | null;
+}
+
+export interface SendRequestArgs {
+  prompt: string;
+  threadId: string;
+  /** Model id to run the turn on; omitted/null keeps the backend default. */
+  model?: string | null;
+  workspaceRoot?: string | null;
+  editorContext?: EditorContext | null;
+}
+
+export interface EditorContext {
+  activeFile?: string | null;
+  languageId?: string | null;
+  cursorPosition?: { line: number; character: number } | null;
+  selection?: { startLine: number; endLine: number; text: string } | null;
+}
+
+export interface SendRequestAck {
+  requestId: string;
+}
+
+/**
+ * Machine-readable command failure (`CmdError`). The frontend branches on
+ * `code`; `message` is for the user. Codes: not_connected, changed_on_disk,
+ * invalid_value, not_found, invalid_thread_id, io, failed.
+ */
+export interface CmdError {
+  code: string;
+  message: string;
+}
+
+/** Command surface: name → args type → resolve type (camelCase invoke args). */
+export interface CommandMap {
+  send_request: [SendRequestArgs, SendRequestAck];
+  cancel_request: [{ requestId: string }, void];
+  get_cwd: [{ threadId: string }, void];
+  /**
+   * Model catalog for one thread (the frontend thread UUID; null asks for the
+   * backend default thread). Capability-gated: a backend whose ready frame
+   * does not advertise `models` fails instead of answering a catalog.
+   */
+  list_models: [{ threadId?: string | null }, ModelsCatalog];
+  shutdown_backend: [undefined, void];
+  reconnect: [undefined, void];
+  get_connection_state: [undefined, ConnectionEvent];
+  get_ready_info: [undefined, ReadyInfo | null];
+  get_backend_info: [undefined, BackendInfo];
+  get_app_settings: [undefined, AppSettings];
+  set_app_settings: [{ settings: AppSettings }, AppSettings];
+  backend_settings_read: [undefined, SettingsSnapshot];
+  backend_settings_reload: [undefined, SettingsSnapshot];
+  backend_settings_save: [{ request: SettingsSaveRequest }, SettingsSnapshot];
+  backend_settings_check_conflict: [undefined, ConflictReport];
+  install_probe: [undefined, InstallPlan];
+  install_start: [{ rung?: string | null }, string];
+  install_status: [undefined, string | null];
+  install_cancel: [undefined, boolean];
+  thread_list: [undefined, ThreadMeta[]];
+  thread_load: [{ threadId: string }, StoredThread];
+  thread_save: [{ thread: StoredThread }, ThreadMeta];
+  thread_delete: [{ threadId: string }, boolean];
+  app_version: [undefined, string];
+}
+
+export type BackendCommand = keyof CommandMap;
+
+/**
+ * The one transport interface every component consumes (design-doc §4.2).
+ * `on` returns an unlisten function; `invoke` maps onto the Tauri command
+ * surface one-to-one.
+ */
+export interface ChibiTransport {
+  on<K extends BackendEventName>(
+    event: K,
+    handler: (payload: InferEventPayload<K>) => void,
+  ): () => void;
+  invoke<K extends BackendCommand>(
+    cmd: K,
+    ...args: CommandMap[K][0] extends undefined ? [] : [CommandMap[K][0]]
+  ): Promise<CommandMap[K][1]>;
+}
+
+/** Map an event name to its payload type. */
+export type EventPayloadMap = {
+  [EVENT_CONNECTION]: ConnectionEvent;
+  [EVENT_READY]: ReadyInfo;
+  [EVENT_STATUS]: StatusEvent;
+  [EVENT_DELTA]: DeltaEvent;
+  [EVENT_RESULT]: ResultEvent;
+  [EVENT_ERROR]: RequestErrorEvent;
+  [EVENT_BACKEND_ERROR]: BackendErrorEvent;
+  [EVENT_MESSAGE]: BackgroundMessageEvent;
+  [EVENT_AGENT_EVENT]: AgentEventEvent;
+  [EVENT_CWD_UPDATE]: CwdUpdateEvent;
+  [EVENT_THREAD_RENAMED]: ThreadRenamedEvent;
+  [EVENT_MODELS]: ModelsCatalog;
+  [EVENT_INSTALL_PROGRESS]: InstallProgressEvent;
+};
+
+export type InferEventPayload<K extends BackendEventName> = EventPayloadMap[K];
+
+/** Narrow a `CmdError`-shaped rejection without trusting the thrower. */
+export function asCmdError(err: unknown): CmdError | null {
+  if (
+    err !== null &&
+    typeof err === 'object' &&
+    'code' in err &&
+    'message' in err &&
+    typeof (err as CmdError).code === 'string' &&
+    typeof (err as CmdError).message === 'string'
+  ) {
+    return err as CmdError;
+  }
+  return null;
+}

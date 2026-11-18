@@ -1,24 +1,19 @@
 //! chibi-protocol: client-server JSONL protocol types for the chibi backend.
 //!
-//! In the full implementation (task 2) this crate receives a verbatim move of
-//! chibi-tui's `src/protocol.rs`: `ClientMessage`, `ServerMessage`,
-//! `ProtocolVersion`, `ErrorCode`, `Usage`, `Selection`,
-//! `ClientCapabilities` and `Capabilities`. Dependencies stay limited to
-//! `serde` and `serde_json` (design-doc section 2.1).
+//! Verbatim move of chibi-tui's `src/protocol.rs` (design-doc section 2.1):
+//! one JSON object per line, every message carrying a string `type` tag.
+//! Client → server: [`ClientMessage`]; server → client: [`ServerMessage`].
+//! Dependencies stay limited to `serde` and `serde_json` — no tokio, no
+//! codecs; this crate is the pure serde layer of the wire protocol.
 //!
-//! This scaffold only pins the protocol version constant and reserves the
-//! test-module structure that the moved unit tests will slot into.
+//! Canonical fixtures live in the chibi repo
+//! (`tests/fixtures/ide_protocol/`) and are copied byte-frozen into
+//! `tests/fixtures/ide_protocol/`; `tests/fixture_drift.rs` guards the copy.
 
-/// The only protocol version this build speaks. Kept explicit so a future
-/// `ProtocolVersion` single-variant type has a literal to accept.
-pub const PROTOCOL_VERSION: u32 = 1;
+mod protocol;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn protocol_version_is_one() {
-        assert_eq!(PROTOCOL_VERSION, 1);
-    }
-}
+pub use protocol::{
+    AgentEventKind, Capabilities, ClientCapabilities, ClientInfo, ClientMessage, CursorPosition,
+    DefaultModel, ErrorCode, ModelEntry, ProtocolVersion, Selection, ServerInfo, ServerMessage,
+    StatusState, Usage,
+};

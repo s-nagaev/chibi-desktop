@@ -1,0 +1,201 @@
+<script lang="ts">
+  /**
+   * One chat bubble (mockup `.msg`): markdown output for both roles (tables,
+   * highlighted code, sanitised HTML), streaming caret, generating pill and
+   * inline terminal-error strip (`code: "cancelled"` renders as a clean
+   * "Cancelled", per design-doc §3.2). User input is untrusted just like model
+   * output, so it goes through the same sanitising pipeline.
+   */
+  import type { ChatMessage } from './state.svelte';
+  import { handleCodeCopyClick, renderMarkdown } from './markdown';
+  import { renderMermaidPlaceholders } from './mermaid-render';
+
+  let { message }: { message: ChatMessage } = $props();
+
+  const html = $derived(renderMarkdown(message.content));
+
+  let bubble: HTMLDivElement | null = $state(null);
+
+  function writeClipboard(text: string): void {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+  }
+
+  // The message body is one sanitised HTML island, so its copy buttons cannot
+  // carry Svelte handlers: one delegated listener on the bubble covers them all
+  // (and every re-render of the island).
+  $effect(() => {
+    const el = bubble;
+    if (!el) return;
+    const onClick = (event: MouseEvent): void => {
+      handleCodeCopyClick(event.target, writeClipboard);
+    };
+    el.addEventListener('click', onClick);
+    return () => el.removeEventListener('click', onClick);
+  });
+
+  // Mermaid post-render: runs only when the message has settled (`streaming`
+  // false), so the parser never sees a half-received diagram. User messages
+  // are born settled (`streaming: false` at creation, no delta lane for the
+  // user role), so their diagrams render immediately. While streaming, the
+  // placeholder keeps its reserved min-height. Re-runs are safe: placeholders
+  // already carrying `data-mermaid-state` are skipped, and finished diagrams
+  // come back from the render cache instantly.
+  $effect(() => {
+    if (message.streaming) return;
+    const el = bubble;
+    if (!el || !html.includes('class="mermaid"')) return;
+    void renderMermaidPlaceholders(el);
+  });
+</script>
+
+<article class="msg {message.role}" data-testid="msg-{message.role}">
+  <div class="msg-meta">
+    <span class="who">{message.role === 'user' ? 'you' : 'chibi'}</span>
+    {#if message.role === 'assistant' && message.model}
+      <span class="sep"></span>
+      <span>{message.model}</span>
+    {/if}
+    {#if message.createdAt > 0}
+      <span class="sep"></span>
+      <span>{new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+    {/if}
+    {#if message.streaming}
+      <span class="stream-tag" data-testid="stream-tag">&#9679; streaming</span>
+    {/if}
+  </div>
+
+  <div class="bubble md" bind:this={bubble}>
+    {@html html}
+    {#if message.streaming}
+      <span class="caret" aria-hidden="true" data-testid="stream-caret"></span>
+    {/if}
+  </div>
+
+  {#if message.streaming}
+    <span class="generating-pill" data-testid="generating-pill">
+      <span class="dot dot-ok dot-pulse" style="background:var(--accent);box-shadow:none"></span>
+      Generating &middot; esc to interrupt
+    </span>
+  {/if}
+
+  {#if message.error}
+    <div class="msg-error" data-testid="msg-error" role="alert">
+      {#if message.error.code === 'cancelled'}
+        Cancelled
+      {:else}
+        <b>{message.error.code}</b>: {message.error.message}
+      {/if}
+    </div>
+  {/if}
+
+  {#if message.lost}
+    <div class="msg-lost" data-testid="msg-lost">
+      Connection dropped before this answer completed.
+    </div>
+  {/if}
+</article>
+
+<style>
+  .msg {
+    margin-bottom: var(--sp-6);
+    max-width: 88%;
+  }
+
+  .msg.assistant {
+    max-width: none;
+  }
+
+  .msg-meta {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-2);
+    margin-bottom: var(--sp-2);
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+  }
+
+  .msg-meta .who {
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .msg-meta .sep::before {
+    content: '\00b7';
+  }
+
+  .msg-meta .stream-tag {
+    color: var(--accent-text);
+    animation: msg-pulse 1.6s ease-in-out infinite;
+  }
+
+  @keyframes msg-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+
+  .msg.user {
+    margin-left: auto;
+  }
+
+  .msg.user .msg-meta {
+    justify-content: flex-end;
+  }
+
+  .msg.user .bubble {
+    background: var(--bg-user-msg);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    padding: var(--sp-3) var(--sp-4);
+    color: var(--text-primary);
+    white-space: pre-wrap;
+  }
+
+  .caret {
+    display: inline-block;
+    width: 8px;
+    height: 1.05em;
+    margin-left: 2px;
+    vertical-align: text-bottom;
+    background: var(--accent);
+    animation: caret-blink 0.9s steps(1) infinite;
+  }
+
+  @keyframes caret-blink {
+    50% { opacity: 0; }
+  }
+
+  .generating-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: var(--sp-3);
+    padding: 4px 12px;
+    border-radius: var(--r-full);
+    background: var(--accent-dim);
+    border: 1px solid var(--accent-ring);
+    color: var(--accent-text);
+    font-size: var(--fs-xs);
+  }
+
+  .msg-error {
+    margin-top: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--danger-border);
+    border-radius: var(--r-md);
+    background: var(--danger-bg);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+  }
+
+  .msg-lost {
+    margin-top: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-panel);
+    color: var(--text-muted);
+    font-size: var(--fs-sm);
+  }
+</style>

@@ -1,17 +1,958 @@
-//! Stub of the `#[tauri::command]` surface (design-doc section 3.3).
+//! The `#[tauri::command]` surface (design-doc section 3.3): every frontend
+//! interaction with the backend, its settings file, the installer and the
+//! thread store goes through the functions in this module.
 //!
-//! Later tasks replace these placeholders with the real command set:
-//! thread management, streaming chat, settings. Kept trivial so the
-//! invoke-handler wiring and `generate_handler!` plumbing compile.
+//! Two rules shape it:
+//!
+//! * the frontend never touches a process or a file — commands are the only
+//!   entry points, and the connection itself lives behind
+//!   [`crate::bridge::Bridge`];
+//! * the command bodies are thin: each one takes the app state, calls one
+//!   [`AppState`] method (where the logic and its tests live) and maps the
+//!   failure onto a machine-readable [`CmdError`]. Lanes 6 (chat), 7
+//!   (settings) and 8 (onboarding) therefore consume this file and never edit
+//!   it: the full v1 surface is declared here once.
+//!
+//! `initialize`, the handshake and the poll loops are not commands: the bridge
+//! owns them, and their results reach the frontend as `backend://*` events.
 
-/// Health check invoked from the frontend.
-#[tauri::command]
-pub fn ping() -> &'static str {
-    "pong"
+use std::path::{Path, PathBuf};
+
+use chibi_client::backend_settings::{
+    self, FileMeta, SettingsDoc, SettingsError, ValueState, registry_get, validate_value,
+};
+use chibi_client::backend_store;
+use serde::{Deserialize, Serialize};
+use tauri::State;
+use tokio::sync::Mutex;
+
+use crate::app_settings::{self, AppSettings};
+use crate::bridge::{
+    Bridge, ConnectionState, EditorContext, ModelsCatalog, ReadyInfo, SendRequestSpec,
+};
+use crate::install::{InstallManager, InstallPlan, rung_from_id};
+use crate::thread_store::{self, StoreError, StoredThread, ThreadMeta};
+
+/// Shared Tauri state: the connection bridge, the desktop data root and the
+/// installer manager. Managed once at startup (`lib.rs`) and handed to every
+/// command by Tauri.
+pub struct AppState {
+    /// The connection bridge (design-doc section 3): the only layer that
+    /// touches the backend process.
+    pub bridge: Bridge,
+    /// Desktop data root: app settings, thread snapshots and the persisted
+    /// backend path all live under it (`CHIBI_DESKTOP_HOME` override honored).
+    pub data_dir: PathBuf,
+    /// Installer ladder attempt in flight, if any (section 5.4).
+    pub installs: Mutex<InstallManager>,
+    /// Backend dotenv file this app edits (`~/chibi-bot/settings`, section
+    /// 5.5). Resolved once at startup so the path is injectable (tests never
+    /// touch the real home directory).
+    pub settings_file: PathBuf,
+    /// Editing-session guard of the backend settings file, captured by the last
+    /// `backend_settings_read` (section 5.5/6.4).
+    ///
+    /// The engine's guard is `(mtime, len)` with full `SystemTime` precision.
+    /// It stays bridge-side on purpose: a millisecond-resolution round trip
+    /// through JSON would make every save look like an external edit.
+    settings_guard: Mutex<Option<FileMeta>>,
 }
 
-/// Returns the crate version for the frontend About/status surface.
+/// Machine-readable command failure. The frontend branches on `code`; `message`
+/// is for the user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CmdError {
+    pub code: String,
+    pub message: String,
+}
+
+/// `CmdError::code` values the frontend is expected to handle. Anything else is
+/// an unexpected failure and can be surfaced verbatim.
+pub mod codes {
+    /// The bridge has no live connection (shut down, or the spawn failed).
+    pub const NOT_CONNECTED: &str = "not_connected";
+    /// The backend settings file changed on disk during the editing session.
+    pub const CHANGED_ON_DISK: &str = "changed_on_disk";
+    /// An edit carried a value the engine's registry rejects.
+    pub const INVALID_VALUE: &str = "invalid_value";
+    /// The requested thread snapshot does not exist.
+    pub const NOT_FOUND: &str = "not_found";
+    /// The thread id is not usable as a snapshot name.
+    pub const INVALID_THREAD_ID: &str = "invalid_thread_id";
+    /// Filesystem or serialization failure.
+    pub const IO: &str = "io";
+    /// Anything else: the message carries the detail.
+    pub const FAILED: &str = "failed";
+}
+
+impl CmdError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+        }
+    }
+
+    /// Bridge and installer failures: plain strings crossing the channel.
+    fn failed(message: impl Into<String>) -> Self {
+        Self::new(codes::FAILED, message)
+    }
+}
+
+impl From<String> for CmdError {
+    fn from(message: String) -> Self {
+        Self::failed(message)
+    }
+}
+
+impl CmdError {
+    /// Classify a bridge failure. A call that fails while the bridge holds no
+    /// connection is a `not_connected` (the UI offers to reconnect instead of
+    /// showing a raw transport message); everything else is a plain failure
+    /// whose message is already user-facing.
+    pub fn from_bridge(state: &AppState, message: String) -> Self {
+        if state.bridge.connection_state().state == crate::bridge::connection::DISCONNECTED {
+            Self::new(codes::NOT_CONNECTED, message)
+        } else {
+            Self::failed(message)
+        }
+    }
+}
+
+impl From<StoreError> for CmdError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::InvalidId(_) => Self::new(codes::INVALID_THREAD_ID, err.to_string()),
+            StoreError::NotFound(_) => Self::new(codes::NOT_FOUND, err.to_string()),
+            StoreError::Corrupt { .. } | StoreError::Io(_) => Self::new(codes::IO, err.to_string()),
+        }
+    }
+}
+
+impl From<SettingsError> for CmdError {
+    fn from(err: SettingsError) -> Self {
+        let code = match err {
+            SettingsError::ChangedOnDisk => codes::CHANGED_ON_DISK,
+            _ => codes::IO,
+        };
+        Self::new(code, err.to_string())
+    }
+}
+
+impl From<std::io::Error> for CmdError {
+    fn from(err: std::io::Error) -> Self {
+        Self::new(codes::IO, err.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings payloads
+// ---------------------------------------------------------------------------
+
+/// File fingerprint for display (`mtimeMs`); the save guard itself never
+/// round-trips through the frontend (see [`AppState::settings_guard`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileMetaWire {
+    pub mtime_ms: u64,
+    pub len: u64,
+}
+
+impl From<FileMeta> for FileMetaWire {
+    fn from(meta: FileMeta) -> Self {
+        let mtime_ms = meta
+            .mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            mtime_ms,
+            len: meta.len,
+        }
+    }
+}
+
+/// State of one key as the lossless engine sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyValueWire {
+    /// `active` (`KEY=…`), `commented` (`# KEY=…`) or `absent`.
+    pub state: String,
+    /// Decoded value for `active`; the parsed value of a commented line when it
+    /// had one; `None` for `absent` and for an unparseable comment.
+    pub value: Option<String>,
+    /// Whether the client's registry knows this key (unknown keys stay visible
+    /// as read-only rows and are preserved verbatim on save).
+    pub known: bool,
+}
+
+impl KeyValueWire {
+    fn from_state(state: ValueState, known: bool) -> Self {
+        match state {
+            ValueState::Active { value } => Self {
+                state: "active".to_owned(),
+                value: Some(value),
+                known,
+            },
+            ValueState::Commented { value } => Self {
+                state: "commented".to_owned(),
+                value,
+                known,
+            },
+            ValueState::Absent => Self {
+                state: "absent".to_owned(),
+                value: None,
+                known,
+            },
+        }
+    }
+}
+
+/// Whole-file view of the backend settings file (task 7's editor paints from
+/// this): every key found in the file, its state, and what the file lacks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsSnapshot {
+    pub path: String,
+    /// `false` when this call generated the file (first run, section 5.5).
+    pub existed: bool,
+    pub meta: Option<FileMetaWire>,
+    /// Every key present in the file, in file order.
+    pub values: Vec<(String, KeyValueWire)>,
+    /// Keys in the file the client registry does not know.
+    pub unknown_keys: Vec<String>,
+    /// Registry keys with no line at all in the file.
+    pub missing_keys: Vec<String>,
+    /// Section 6.3 generation defaults applied to a freshly created file.
+    pub applied_defaults: Vec<String>,
+}
+
+/// One edit of a settings save request. `value: None` comments the key out
+/// (the engine never writes `KEY=`, which would read as *empty but set*).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsEdit {
+    pub key: String,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+/// Save request: the edits, and whether the on-disk guard may be overridden.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SettingsSaveRequest {
+    pub edits: Vec<SettingsEdit>,
+    /// `true` = "Keep my changes": write even when the file changed on disk
+    /// since it was read.
+    pub force: bool,
+}
+
+/// Answer of the disk-conflict check (section 5.5/6.4): the banner reads
+/// `changed`, and "Reload from disk" re-reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictReport {
+    /// `true` when the file's fingerprint no longer matches the editing
+    /// session's guard.
+    pub changed: bool,
+    /// Current fingerprint on disk (`None` when the file is gone).
+    pub meta: Option<FileMetaWire>,
+}
+
+/// Answer of `send_request`: the minted wire request id, so the UI can offer a
+/// targeted cancel for exactly this request (section 3.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendRequestAck {
+    pub request_id: String,
+}
+
+/// Effective backend binary resolution (settings screen status row): the
+/// section 5.2 order, reported rather than inferred by the UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendInfo {
+    /// `CHIBI_BACKEND_BIN`, when set and non-empty.
+    pub env_override: Option<String>,
+    /// Path persisted by the installer (`backend.json`).
+    pub persisted_path: Option<String>,
+    /// What the next spawn will actually use (`None` = plain `chibi` from
+    /// `PATH`).
+    pub resolved_program: Option<String>,
+    /// The bridge drives `MockBackend` (`--mock`).
+    pub mock: bool,
+    /// Protocol version of the live handshake, when connected.
+    pub protocol_version: Option<u64>,
+    /// Advertised server version, when the backend reported one.
+    pub server_version: Option<String>,
+}
+
+/// Desktop generation policy (design-doc section 6.3), applied to a settings
+/// file this app creates. `chibi_client`'s generator already forces filesystem
+/// access, stdio MCP and infinite context; these add the remaining owner-fixed
+/// defaults.
+const DESKTOP_GENERATION_DEFAULTS: [(&str, &str); 3] = [
+    ("ENABLE_MCP_SSE", "true"),
+    ("ENABLE_MCP_REST", "true"),
+    ("MAX_CONVERSATION_AGE_MINUTES", "99999"),
+];
+
+/// `MAX_CONVERSATION_AGE_MINUTES` has no editor row: every save re-pins it in
+/// place (section 6.3). The pin only rewrites a line the file already has, so a
+/// save never invents a key.
+const PINNED_KEY: &str = "MAX_CONVERSATION_AGE_MINUTES";
+const PINNED_VALUE: &str = "99999";
+
+impl AppState {
+    pub fn new(
+        bridge: Bridge,
+        data_dir: PathBuf,
+        settings_file: PathBuf,
+        installs: InstallManager,
+    ) -> Self {
+        Self {
+            bridge,
+            data_dir,
+            installs: Mutex::new(installs),
+            settings_file,
+            settings_guard: Mutex::new(None),
+        }
+    }
+
+    /// Backend dotenv file path this app edits (`~/chibi-bot/settings`; the
+    /// backend hardcodes the location, there is no XDG equivalent).
+    pub fn resolve_settings_path() -> Result<PathBuf, CmdError> {
+        Ok(backend_settings::settings_path()?)
+    }
+
+    /// Path of the backend dotenv file this state edits.
+    pub fn backend_settings_path(&self) -> &Path {
+        &self.settings_file
+    }
+
+    // -- app-level settings (section 6.1) -----------------------------------
+
+    /// Current app settings; a missing or corrupt file reads as defaults.
+    pub fn app_settings(&self) -> AppSettings {
+        app_settings::load(&self.data_dir)
+    }
+
+    /// Persist app settings and return the stored (normalized) document.
+    pub fn save_app_settings(&self, settings: &AppSettings) -> Result<AppSettings, CmdError> {
+        let stored = app_settings::save(&self.data_dir, settings)?;
+        // Section 6.1: the app-level `backendBin` key is the editable form of
+        // the persisted backend path, so it goes through the same store the
+        // spawn resolution reads (section 5.2 step 2). `None` leaves the store
+        // untouched: clearing the field must not forget a verified install.
+        if let Some(bin) = &stored.backend_bin {
+            backend_store::save_backend_path(Path::new(bin));
+        }
+        Ok(stored)
+    }
+
+    /// Effective backend binary resolution, for the settings status row.
+    pub fn backend_info(&self) -> BackendInfo {
+        let env_override = std::env::var("CHIBI_BACKEND_BIN")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let persisted = backend_store::load_backend_path();
+        let resolved = env_override
+            .clone()
+            .map(PathBuf::from)
+            .or_else(|| persisted.clone());
+        let ready = self.bridge.ready_info();
+        BackendInfo {
+            env_override,
+            persisted_path: persisted.map(|p| p.display().to_string()),
+            resolved_program: resolved.map(|p| p.display().to_string()),
+            mock: self.bridge.is_mock(),
+            protocol_version: ready.as_ref().map(|r| r.protocol_version),
+            server_version: ready.and_then(|r| r.server_version),
+        }
+    }
+
+    // -- backend dotenv settings (section 6.2) ------------------------------
+
+    /// Read the backend settings file, generating it first when missing
+    /// (section 5.5), and capture the editing-session guard.
+    pub async fn settings_read(&self) -> Result<SettingsSnapshot, CmdError> {
+        let path = self.backend_settings_path().to_path_buf();
+        let existed = path.exists();
+        let mut applied_defaults = Vec::new();
+        if !existed {
+            let base = path
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| CmdError::new(codes::IO, "settings path has no parent"))?;
+            backend_settings::ensure_chibi_bot_dirs(&base)?;
+            let text = backend_settings::generate_settings_text(&base);
+            let mut doc = SettingsDoc::parse(&text);
+            for (key, value) in DESKTOP_GENERATION_DEFAULTS {
+                doc.set_key(key, value, None, None);
+                applied_defaults.push(key.to_owned());
+            }
+            backend_settings::save_settings(&doc, &path, None)?;
+        }
+        self.settings_snapshot_from(&path, existed, applied_defaults)
+            .await
+    }
+
+    /// Re-read the file without regenerating it ("Reload from disk").
+    pub async fn settings_reload(&self) -> Result<SettingsSnapshot, CmdError> {
+        let path = self.backend_settings_path().to_path_buf();
+        self.settings_snapshot_from(&path, true, Vec::new()).await
+    }
+
+    async fn settings_snapshot_from(
+        &self,
+        path: &Path,
+        existed_before: bool,
+        applied_defaults: Vec<String>,
+    ) -> Result<SettingsSnapshot, CmdError> {
+        let (doc, meta) = backend_settings::load_settings(path)?;
+        *self.settings_guard.lock().await = Some(meta);
+        Ok(build_snapshot(
+            path,
+            existed_before,
+            meta,
+            &doc,
+            applied_defaults,
+        ))
+    }
+
+    /// Apply edits to the settings file through the lossless engine and
+    /// re-read the result. The engine's `(mtime, len)` guard refuses the write
+    /// when the file changed on disk since the last read, unless the request
+    /// carries `force: true`.
+    pub async fn settings_save(
+        &self,
+        request: &SettingsSaveRequest,
+    ) -> Result<SettingsSnapshot, CmdError> {
+        let path = self.backend_settings_path().to_path_buf();
+        if !path.exists() {
+            // Nothing to edit: generate it first, then apply the edits on top.
+            self.settings_read().await?;
+        }
+        let (mut doc, _) = backend_settings::load_settings(&path)?;
+
+        let mut invalid: Vec<String> = Vec::new();
+        for edit in &request.edits {
+            let key = edit.key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            match &edit.value {
+                None => doc.clear(key),
+                Some(value) => match registry_get(key) {
+                    Some(def) => match validate_value(&def.kind, value) {
+                        Ok(()) => doc.set(def, value),
+                        Err(reason) => invalid.push(format!("{key}: {reason}")),
+                    },
+                    None => doc.set_key(key, value, None, None),
+                },
+            }
+        }
+        if !invalid.is_empty() {
+            return Err(CmdError::new(
+                codes::INVALID_VALUE,
+                format!("invalid value(s): {}", invalid.join("; ")),
+            ));
+        }
+
+        // Section 6.3: the editor never shows this row, so the written file
+        // keeps it pinned.
+        if !matches!(doc.get(PINNED_KEY), ValueState::Absent) {
+            doc.set_key(PINNED_KEY, PINNED_VALUE, None, None);
+        }
+
+        let guard = if request.force {
+            None
+        } else {
+            *self.settings_guard.lock().await
+        };
+        let meta = backend_settings::save_settings(&doc, &path, guard)?;
+        *self.settings_guard.lock().await = Some(meta);
+        Ok(build_snapshot(&path, true, meta, &doc, Vec::new()))
+    }
+
+    /// Disk-conflict check against the editing-session guard (section 5.5).
+    pub async fn settings_check_conflict(&self) -> Result<ConflictReport, CmdError> {
+        let path = self.backend_settings_path().to_path_buf();
+        let current = backend_settings::stat_settings(&path)?;
+        let changed = match (*self.settings_guard.lock().await, current) {
+            (Some(expected), Some(current)) => current != expected,
+            // No session yet: nothing to protect against. The file vanishing
+            // mid-session is a change like any other.
+            (None, _) => false,
+            (Some(_), None) => true,
+        };
+        Ok(ConflictReport {
+            changed,
+            meta: current.map(FileMetaWire::from),
+        })
+    }
+
+    // -- thread store (section 2.4) -----------------------------------------
+
+    pub fn thread_list(&self) -> Result<Vec<ThreadMeta>, CmdError> {
+        Ok(thread_store::list(&self.data_dir)?)
+    }
+
+    pub fn thread_load(&self, thread_id: &str) -> Result<StoredThread, CmdError> {
+        Ok(thread_store::load(&self.data_dir, thread_id)?)
+    }
+
+    pub fn thread_save(&self, thread: &StoredThread) -> Result<ThreadMeta, CmdError> {
+        Ok(thread_store::save(&self.data_dir, thread)?)
+    }
+
+    pub fn thread_delete(&self, thread_id: &str) -> Result<bool, CmdError> {
+        Ok(thread_store::delete(&self.data_dir, thread_id)?)
+    }
+}
+
+/// Project a parsed document onto the wire snapshot.
+fn build_snapshot(
+    path: &Path,
+    existed: bool,
+    meta: FileMeta,
+    doc: &SettingsDoc,
+    applied_defaults: Vec<String>,
+) -> SettingsSnapshot {
+    let file_keys = doc.file_keys();
+    let mut values = Vec::new();
+    let mut unknown_keys = Vec::new();
+    for key in file_keys.iter().copied() {
+        let known = registry_get(key).is_some();
+        if !known {
+            unknown_keys.push(key.to_owned());
+        }
+        values.push((
+            key.to_owned(),
+            KeyValueWire::from_state(doc.get(key), known),
+        ));
+    }
+    let missing_keys = backend_settings::REGISTRY
+        .iter()
+        .filter(|def| !file_keys.contains(&def.key))
+        .map(|def| def.key.to_owned())
+        .collect();
+    SettingsSnapshot {
+        path: path.display().to_string(),
+        existed,
+        meta: Some(FileMetaWire::from(meta)),
+        values,
+        unknown_keys,
+        missing_keys,
+        applied_defaults,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------
+
+/// Submit a prompt: `invoke("send_request", { prompt, threadId, workspaceRoot?,
+/// editorContext?, model? })` (the flat shape of design-doc section 3.3). The
+/// thread id is annotated onto every event the request produces. `model` is the
+/// model selector's value (the id the `backend://models` catalog reports);
+/// `null`/absent runs the thread's own model. The answer is `{ requestId }`;
+/// the outcome arrives as `backend://result` / `backend://error`.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn send_request(
+    state: State<'_, AppState>,
+    prompt: String,
+    thread_id: String,
+    workspace_root: Option<String>,
+    editor_context: Option<EditorContext>,
+    model: Option<String>,
+) -> Result<SendRequestAck, CmdError> {
+    let spec = SendRequestSpec {
+        prompt,
+        thread_id,
+        workspace_root,
+        editor_context,
+        model,
+    };
+    state
+        .bridge
+        .send_request(spec)
+        .await
+        .map(|request_id| SendRequestAck { request_id })
+        .map_err(|e| CmdError::from_bridge(&state, e))
+}
+
+/// Cancel one in-flight request (unknown ids fail fast, no wire round trip).
+#[tauri::command(rename_all = "camelCase")]
+pub async fn cancel_request(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), CmdError> {
+    state
+        .bridge
+        .cancel_request(&request_id)
+        .await
+        .map_err(|e| CmdError::from_bridge(&state, e))
+}
+
+/// Ask the backend to re-emit a thread's effective working directory. The
+/// answer arrives as `backend://cwd_update`, never as this call's value.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_cwd(state: State<'_, AppState>, thread_id: String) -> Result<(), CmdError> {
+    state
+        .bridge
+        .get_cwd(&thread_id)
+        .await
+        .map_err(|e| CmdError::from_bridge(&state, e))
+}
+
+/// Structured model catalog of the connected backend (the model selector's
+/// data source): `{ models: [...], default: {...} | null }`, also emitted as a
+/// `backend://models` event. `threadId` picks the thread whose `active` flag
+/// the listing describes; omit it for the backend's default thread.
+///
+/// Capability-gated: a backend whose `ready` frame did not advertise
+/// `capabilities.models` produces a plain failure instead of a `models` frame
+/// on the wire (see `get_ready_info().models`, which the UI checks first).
+#[tauri::command(rename_all = "camelCase")]
+pub async fn list_models(
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+) -> Result<ModelsCatalog, CmdError> {
+    state
+        .bridge
+        .list_models(thread_id.as_deref())
+        .await
+        .map_err(|e| CmdError::from_bridge(&state, e))
+}
+
+/// Graceful backend shutdown (5 s budget inside the pipeline, SIGKILL on
+/// overrun). No protocol ack exists: completion is the child's EOF plus the
+/// `backend://connection{state:"disconnected"}` event.
+#[tauri::command]
+pub async fn shutdown_backend(state: State<'_, AppState>) -> Result<(), CmdError> {
+    state
+        .bridge
+        .shutdown_backend()
+        .await
+        .map_err(|e| CmdError::from_bridge(&state, e))
+}
+
+/// App-level fresh connect (section 9.3): teardown, respawn with the section
+/// 5.2 binary resolution (PATH prepend preserved), re-handshake, fresh pumps.
+#[tauri::command]
+pub async fn reconnect(state: State<'_, AppState>) -> Result<(), CmdError> {
+    state
+        .bridge
+        .reconnect()
+        .await
+        .map_err(|e| CmdError::from_bridge(&state, e))
+}
+
+/// Last connection state machine value (a late-loading window reads it instead
+/// of waiting for the next event).
+#[tauri::command]
+pub fn get_connection_state(state: State<'_, AppState>) -> ConnectionState {
+    state.bridge.connection_state()
+}
+
+/// Handshake result of the current connection, or `None` while not connected
+/// (advertised slash commands, server version).
+#[tauri::command]
+pub fn get_ready_info(state: State<'_, AppState>) -> Option<ReadyInfo> {
+    state.bridge.ready_info()
+}
+
+/// Effective backend binary resolution and live connection summary.
+#[tauri::command]
+pub fn get_backend_info(state: State<'_, AppState>) -> BackendInfo {
+    state.backend_info()
+}
+
+/// App-level settings (theme, font size, font family, backend binary override,
+/// window preferences).
+#[tauri::command]
+pub fn get_app_settings(state: State<'_, AppState>) -> AppSettings {
+    state.app_settings()
+}
+
+/// Persist app-level settings; returns the stored (normalized) document.
+#[tauri::command]
+pub fn set_app_settings(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, CmdError> {
+    state.save_app_settings(&settings)
+}
+
+/// Read `~/chibi-bot/settings` (generating it on first run) and open a new
+/// editing session.
+#[tauri::command]
+pub async fn backend_settings_read(
+    state: State<'_, AppState>,
+) -> Result<SettingsSnapshot, CmdError> {
+    state.settings_read().await
+}
+
+/// Re-read the settings file without regenerating it ("Reload from disk").
+#[tauri::command]
+pub async fn backend_settings_reload(
+    state: State<'_, AppState>,
+) -> Result<SettingsSnapshot, CmdError> {
+    state.settings_reload().await
+}
+
+/// Apply edits through the lossless engine; refuses with
+/// `code: "changed_on_disk"` when the file changed during the editing session.
+#[tauri::command]
+pub async fn backend_settings_save(
+    state: State<'_, AppState>,
+    request: SettingsSaveRequest,
+) -> Result<SettingsSnapshot, CmdError> {
+    state.settings_save(&request).await
+}
+
+/// Disk-conflict check for the settings banner.
+#[tauri::command]
+pub async fn backend_settings_check_conflict(
+    state: State<'_, AppState>,
+) -> Result<ConflictReport, CmdError> {
+    state.settings_check_conflict().await
+}
+
+/// Probe the environment for the installer ladder: interpreters, `pipx`,
+/// PEP 668 marker, applicable rungs. Also emits a `probe` phase progress event.
+#[tauri::command]
+pub async fn install_probe(state: State<'_, AppState>) -> Result<InstallPlan, CmdError> {
+    Ok(state.installs.lock().await.probe().await)
+}
+
+/// Start an install attempt (`rung` = one of the ids from `install_probe`, or
+/// omitted for the recommended rung). Progress and the outcome arrive as
+/// `backend://install_progress` events.
+#[tauri::command]
+pub async fn install_start(
+    state: State<'_, AppState>,
+    rung: Option<String>,
+) -> Result<String, CmdError> {
+    let rung =
+        match rung.as_deref() {
+            Some(id) => Some(rung_from_id(id).ok_or_else(|| {
+                CmdError::new(codes::INVALID_VALUE, format!("unknown rung: {id}"))
+            })?),
+            None => None,
+        };
+    state
+        .installs
+        .lock()
+        .await
+        .start(rung)
+        .await
+        .map_err(CmdError::from)
+}
+
+/// Rung of the install attempt currently in flight, or `None`: lets a
+/// re-mounted wizard restore its "installing…" state without waiting for the
+/// next progress event.
+#[tauri::command]
+pub async fn install_status(state: State<'_, AppState>) -> Result<Option<String>, CmdError> {
+    Ok(state
+        .installs
+        .lock()
+        .await
+        .running_rung()
+        .map(|rung| crate::install::rung_id(rung).to_owned()))
+}
+
+/// Cancel the running install attempt; `false` when none is running.
+#[tauri::command]
+pub async fn install_cancel(state: State<'_, AppState>) -> Result<bool, CmdError> {
+    Ok(state.installs.lock().await.cancel())
+}
+
+/// Sidebar list of thread snapshots, newest first.
+#[tauri::command]
+pub fn thread_list(state: State<'_, AppState>) -> Result<Vec<ThreadMeta>, CmdError> {
+    state.thread_list()
+}
+
+/// Full snapshot of one thread (messages included).
+#[tauri::command(rename_all = "camelCase")]
+pub fn thread_load(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<StoredThread, CmdError> {
+    state.thread_load(&thread_id)
+}
+
+/// Persist one thread snapshot atomically (temp file + rename) and return its
+/// sidebar projection.
+#[tauri::command]
+pub fn thread_save(
+    state: State<'_, AppState>,
+    thread: StoredThread,
+) -> Result<ThreadMeta, CmdError> {
+    state.thread_save(&thread)
+}
+
+/// Delete one thread snapshot; `false` when it was already gone.
+#[tauri::command(rename_all = "camelCase")]
+pub fn thread_delete(state: State<'_, AppState>, thread_id: String) -> Result<bool, CmdError> {
+    state.thread_delete(&thread_id)
+}
+
+/// Crate version, for the sidebar's About/footer row.
 #[tauri::command]
 pub fn app_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::bridge::{BridgeConfig, BridgeMode, RecordingSink};
+    use crate::thread_store::{ROLE_USER, StoredMessage};
+
+    /// App state over a mock bridge and a throwaway data root: the command
+    /// logic under test touches no backend process.
+    async fn test_state(tag: &str) -> (Arc<AppState>, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("chibi-desktop-cmd-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sink: Arc<dyn crate::bridge::EventSink> = Arc::new(RecordingSink::new());
+        let bridge = Bridge::launch(
+            BridgeConfig::new(BridgeMode::Mock, root.clone()),
+            Arc::clone(&sink),
+        );
+        let installs = InstallManager::new(sink);
+        let settings_file = root.join("settings");
+        (
+            Arc::new(AppState::new(bridge, root.clone(), settings_file, installs)),
+            root,
+        )
+    }
+
+    fn sample_thread() -> StoredThread {
+        StoredThread {
+            id: "11111111-2222-4333-8444-555555555555".to_owned(),
+            title: "Command surface".to_owned(),
+            created_at: 10,
+            updated_at: 20,
+            messages: vec![StoredMessage {
+                id: "m1".to_owned(),
+                role: ROLE_USER.to_owned(),
+                content: "hi".to_owned(),
+                created_at: 11,
+                ..StoredMessage::default()
+            }],
+            ..StoredThread::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_commands_round_trip_through_the_state() {
+        let (state, root) = test_state("threads").await;
+        assert!(state.thread_list().unwrap().is_empty());
+
+        let meta = state.thread_save(&sample_thread()).unwrap();
+        assert_eq!(meta.title, "Command surface");
+        assert_eq!(meta.message_count, 1);
+
+        let listed = state.thread_list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, sample_thread().id);
+
+        let loaded = state.thread_load(&sample_thread().id).unwrap();
+        assert_eq!(loaded.messages[0].role, ROLE_USER);
+
+        assert!(state.thread_delete(&sample_thread().id).unwrap());
+        assert!(!state.thread_delete(&sample_thread().id).unwrap());
+        assert!(state.thread_list().unwrap().is_empty());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn thread_errors_carry_machine_readable_codes() {
+        let (state, root) = test_state("thread-errors").await;
+        let missing = state
+            .thread_load("00000000-0000-4000-8000-000000000000")
+            .unwrap_err();
+        assert_eq!(missing.code, codes::NOT_FOUND);
+        let invalid = state.thread_load("../escape").unwrap_err();
+        assert_eq!(invalid.code, codes::INVALID_THREAD_ID);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_settings_round_trip_through_the_state() {
+        let (state, root) = test_state("app-settings").await;
+        assert_eq!(state.app_settings(), AppSettings::default());
+        let stored = state
+            .save_app_settings(&AppSettings {
+                theme: "dracula".to_owned(),
+                font_size: 18,
+                backend_bin: None,
+                ..AppSettings::default()
+            })
+            .unwrap();
+        assert_eq!(stored.theme, "dracula");
+        assert_eq!(state.app_settings().theme, "dracula");
+        assert!(
+            root.join("app-settings.json").exists(),
+            "the app store lives in the desktop data root"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn backend_info_reports_the_resolution_inputs() {
+        let (state, root) = test_state("backend-info").await;
+        let info = state.backend_info();
+        assert!(info.mock, "the test state runs the mock bridge");
+        assert!(info.protocol_version.is_none() || info.protocol_version == Some(1));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The snapshot builder is the settings screen's read model: every file key
+    /// shows up with its state, unknown keys are flagged, absent registry keys
+    /// are listed.
+    #[test]
+    fn settings_snapshot_reports_states_unknowns_and_missing_keys() {
+        let doc = SettingsDoc::parse(
+            "# comment\nFILESYSTEM_ACCESS=true\n# REDIS=redis://localhost\nCUSTOM_FUTURE_KEY=1\n",
+        );
+        let meta = FileMeta {
+            mtime: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1234),
+            len: 5,
+        };
+        let snapshot = build_snapshot(Path::new("/tmp/settings"), true, meta, &doc, Vec::new());
+
+        let values: std::collections::HashMap<&str, &KeyValueWire> = snapshot
+            .values
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        assert_eq!(values["FILESYSTEM_ACCESS"].state, "active");
+        assert_eq!(values["FILESYSTEM_ACCESS"].value.as_deref(), Some("true"));
+        assert_eq!(values["REDIS"].state, "commented");
+        assert!(!values["CUSTOM_FUTURE_KEY"].known);
+        assert_eq!(snapshot.unknown_keys, ["CUSTOM_FUTURE_KEY"]);
+        assert!(snapshot.missing_keys.iter().any(|k| k == "JINA_API_KEY"));
+        assert_eq!(snapshot.meta.map(|m| m.mtime_ms), Some(1234));
+        assert!(snapshot.existed);
+    }
+
+    #[test]
+    fn codes_are_stable_strings() {
+        assert_eq!(codes::CHANGED_ON_DISK, "changed_on_disk");
+        let err = CmdError::from(SettingsError::ChangedOnDisk);
+        assert_eq!(err.code, codes::CHANGED_ON_DISK);
+        let err = CmdError::from("bridge actor stopped".to_owned());
+        assert_eq!(err.code, codes::FAILED);
+    }
 }
