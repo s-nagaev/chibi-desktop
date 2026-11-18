@@ -153,13 +153,13 @@
         id="composer-model-select"
         disabled={totalModelOptions(modelGroups) === 0}
       />
-      <span class="context-meter" data-testid="context-meter">
-        <b>{inputK}k</b>
-        {#if chat.lastUsage?.contextWindow}
-          / {Math.round(chat.lastUsage.contextWindow / 1000)}k context
-        {/if}
-      </span>
       <div class="composer-right">
+        <span class="context-meter" data-testid="context-meter">
+          <b>{inputK}k</b>
+          {#if chat.lastUsage?.contextWindow}
+            / {Math.round(chat.lastUsage.contextWindow / 1000)}k context
+          {/if}
+        </span>
         <button
         type="button"
         class="send-btn"
