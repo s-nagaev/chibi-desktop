@@ -3,18 +3,17 @@
    * Sidebar status bar (mockup bottom bar): left slot shows the backend
    * connection indicator driven by the live `connection` store. The right
    * slot holds the status-bar controls: a theme quick-picker (sun), a
-   * settings deep-link (palette) and an about popover (info). The backend
+   * settings deep-link (gear) and an onboarding shortcut (info). The backend
    * transport is stdio-only, so the suffix is static.
    */
   import { connection } from '../../stores/connection.svelte';
   import { appSettings } from '../../stores/settings.svelte';
   import { router } from '../../lib/router.svelte';
-  import { transport } from '../../transport';
   import { THEMES } from '../../transport/types';
 
   const TRANSPORT = 'stdio';
 
-  type Popover = '' | 'theme' | 'about';
+  type Popover = '' | 'theme';
 
   /**
    * Static copy of the swatch colors from `app/src/themes.css` (theme id ->
@@ -32,7 +31,6 @@
   };
 
   let open = $state<Popover>('');
-  let version = $state('');
   let popRoot = $state<HTMLElement | undefined>(undefined);
 
   const connState = $derived(connection.connection.state);
@@ -49,15 +47,6 @@
 
   function toggle(pop: Popover): void {
     open = open === pop ? '' : pop;
-    if (open === 'about' && version === '') void loadVersion();
-  }
-
-  async function loadVersion(): Promise<void> {
-    try {
-      version = await transport.invoke('app_version');
-    } catch {
-      // Cosmetic; the popover still renders the name and hints.
-    }
   }
 
   function onOutsidePointerdown(event: PointerEvent): void {
@@ -73,6 +62,11 @@
   function openSettingsTheme(): void {
     open = '';
     router.navigate('settings', 'theme');
+  }
+
+  function openOnboarding(): void {
+    open = '';
+    router.navigate('onboarding');
   }
 
   async function pickTheme(theme: string): Promise<void> {
@@ -128,12 +122,6 @@
           </button>
         {/each}
       </div>
-    {:else if open === 'about'}
-      <div class="popover" role="dialog" aria-label="About chibi-desktop" data-testid="about-popover">
-        <div class="popover-title">chibi-desktop{version === '' ? '' : ` · v${version}`}</div>
-        <p class="hint">Pick a theme with the sun icon; the palette opens Settings.</p>
-        <p class="hint">Threads, models and keys are configured in Settings.</p>
-      </div>
     {/if}
 
     <button
@@ -153,15 +141,14 @@
       data-testid="status-settings-btn"
       onclick={openSettingsTheme}
     >
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r="0.5"/><circle cx="17.5" cy="10.5" r="0.5"/><circle cx="8.5" cy="7.5" r="0.5"/><circle cx="6.5" cy="12.5" r="0.5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
     </button>
     <button
       type="button"
       class="icon-btn"
-      class:active={open === 'about'}
-      aria-label="About chibi-desktop"
-      data-testid="status-about-btn"
-      onclick={() => toggle('about')}
+      aria-label="Open onboarding"
+      data-testid="status-onboarding-btn"
+      onclick={openOnboarding}
     >
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
     </button>
@@ -283,12 +270,5 @@
     width: 7px;
     height: 7px;
     border-radius: 50%;
-  }
-
-  .hint {
-    padding: 2px 8px 6px;
-    font-size: var(--fs-xs);
-    line-height: 1.5;
-    color: var(--text-secondary);
   }
 </style>

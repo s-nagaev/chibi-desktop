@@ -114,23 +114,15 @@ describe('StatusBar controls', () => {
     unmount(instance);
   });
 
-  it('about popover shows name and version and closes on Escape', async () => {
+  it('info button navigates to the onboarding screen', () => {
     seedSettings();
     const instance = mount(StatusBar, { target: target() });
     flushSync();
 
-    click('status-about-btn');
-    expect(document.body.querySelector('[data-testid="about-popover"]')).not.toBeNull();
+    click('status-onboarding-btn');
 
-    await vi.waitFor(() => {
-      const text = document.body.querySelector('[data-testid="about-popover"]')?.textContent ?? '';
-      expect(text).toContain('chibi-desktop');
-      expect(text).toContain('0.1.0');
-    });
-
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-    flushSync();
-    expect(document.body.querySelector('[data-testid="about-popover"]')).toBeNull();
+    expect(window.location.hash).toBe('#/onboarding');
+    expect(router.current).toBe('onboarding');
 
     unmount(instance);
   });
@@ -143,15 +135,15 @@ describe('StatusBar controls', () => {
     click('status-theme-btn');
     expect(document.body.querySelector('[data-testid="theme-popover"]')).not.toBeNull();
 
-    // Opening the about popover replaces the theme popover.
-    click('status-about-btn');
+    // The popover toggles closed on a second click of the same button.
+    click('status-theme-btn');
     expect(document.body.querySelector('[data-testid="theme-popover"]')).toBeNull();
-    expect(document.body.querySelector('[data-testid="about-popover"]')).not.toBeNull();
 
     // A pointerdown outside the status-right container closes it.
+    click('status-theme-btn');
     document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
     flushSync();
-    expect(document.body.querySelector('[data-testid="about-popover"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="theme-popover"]')).toBeNull();
 
     unmount(instance);
   });
