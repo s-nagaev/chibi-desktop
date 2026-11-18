@@ -233,6 +233,7 @@
     border: 1px solid var(--border-strong);
     border-radius: var(--r-lg);
     background: var(--bg-input);
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
   }
 
   .composer-box:focus-within {

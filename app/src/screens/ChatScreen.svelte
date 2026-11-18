@@ -224,6 +224,7 @@
   .composer-wrap {
     flex: none;
     padding: 0 var(--sp-5) var(--sp-4);
+    background: linear-gradient(to top, var(--bg-app) 78%, transparent);
   }
 
   .activity-line {
