@@ -92,7 +92,7 @@ export class ChatState {
    * survive reload/restart.
    */
   private titleOverride = $state<string | null>(null);
-  /** Last `result` usage, for the context meter. */
+  /** Last `result` usage, for the context meter. Restored in `openThread`. */
   lastUsage = $state<UsageWire | null>(null);
   inFlight = $state(false);
 
@@ -199,7 +199,16 @@ export class ChatState {
     }));
     this.model = stored.lastModel ?? undefined;
     this.cwd = null;
-    this.lastUsage = null;
+    // The snapshot's usage is the meter's persisted view (kept in sync by
+    // `save`): reopening a thread shows its real context usage, not 0k.
+    const storedUsage = stored.lastUsage;
+    this.lastUsage = storedUsage
+      ? {
+          inputTokens: storedUsage.inputTokens,
+          outputTokens: storedUsage.outputTokens,
+          contextWindow: storedUsage.contextWindow ?? undefined,
+        }
+      : null;
     this.resetRequestState();
     // The stored title is the persisted view of the override (the getter
     // prefers it), so restoring it keeps backend renames across restarts.
@@ -563,7 +572,13 @@ export class ChatState {
         .filter((m) => !m.streaming)
         .map((m) => this.toStoredMessage(m)),
       lastModel: this.model ?? null,
-      lastUsage: null,
+      lastUsage: this.lastUsage
+        ? {
+            inputTokens: this.lastUsage.inputTokens,
+            outputTokens: this.lastUsage.outputTokens,
+            contextWindow: this.lastUsage.contextWindow ?? null,
+          }
+        : null,
     };
     try {
       await threads.save(stored);

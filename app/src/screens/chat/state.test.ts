@@ -80,6 +80,12 @@ describe('ChatState streaming lifecycle', () => {
     expect(stored.messages.map((m) => m.role)).toEqual(['user', 'assistant']);
     expect(stored.messages[1].content).toBe('Hello, world.');
     expect(stored.lastModel).toBe('glm-5.3-flash');
+    // The meter's data rides the snapshot so the reopen shows it again.
+    expect(stored.lastUsage).toEqual({
+      inputTokens: 23_000,
+      outputTokens: 120,
+      contextWindow: 200_000,
+    });
   });
 
   it('marks the request failed on backend://error and renders cancelled cleanly', async () => {
@@ -261,6 +267,57 @@ describe('Thread persistence via commands', () => {
     expect(state.model).toBe('glm-5.3');
     expect(state.messages.map((m) => m.content)).toEqual(['question', 'answer']);
     expect(mock().invocations.some((i) => i.cmd === 'get_cwd')).toBe(true);
+  });
+
+  it('restores stored usage on openThread and persists the latest usage on save', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_load', {
+        id: 'thread-u',
+        title: 'Usage chat',
+        createdAt: 1_000,
+        messages: [{ id: 'm1', role: 'user', content: 'question' }],
+        lastUsage: { inputTokens: 23_000, outputTokens: 120, contextWindow: 200_000 },
+      })
+      .respond('get_cwd', undefined)
+      .respond('thread_save', {
+        id: 'thread-u',
+        title: 'Usage chat',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 1,
+      });
+
+    await state.openThread('thread-u');
+    // Reopening shows the thread's real context usage, not the blank 0k.
+    expect(state.lastUsage).toEqual({
+      inputTokens: 23_000,
+      outputTokens: 120,
+      contextWindow: 200_000,
+    });
+
+    await state.save();
+    const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+    expect((save?.args as { thread: StoredThread }).thread.lastUsage).toEqual({
+      inputTokens: 23_000,
+      outputTokens: 120,
+      contextWindow: 200_000,
+    });
+  });
+
+  it('keeps the meter blank when the snapshot carries no usage', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_load', {
+        id: 'thread-v',
+        title: 'No usage',
+        createdAt: 1_000,
+        messages: [{ id: 'm1', role: 'user', content: 'question' }],
+      })
+      .respond('get_cwd', undefined);
+
+    await state.openThread('thread-v');
+    expect(state.lastUsage).toBeNull();
   });
 
   it('surfaces a send failure as an inline error without a terminal frame', async () => {

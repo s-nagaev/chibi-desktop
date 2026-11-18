@@ -34,6 +34,10 @@
   const matches = $derived(matchSlashCommands(value, advertised));
   const popupOpen = $derived(!dismissed && matches.length > 0 && value.startsWith('/'));
   const sendDisabled = $derived(value.trim().length === 0);
+  /** Meter always renders: 0k before the first response, the real value after. */
+  const inputK = $derived(
+    chat.lastUsage ? Math.max(1, Math.round((chat.lastUsage.inputTokens ?? 0) / 1000)) : 0,
+  );
 
   /** Grouped by provider for the picker; value = model id, an unknown stored id stays. */
   const modelGroups = $derived(toGroupedModelOptions(models, chat.model));
@@ -149,14 +153,12 @@
         id="composer-model-select"
         disabled={totalModelOptions(modelGroups) === 0}
       />
-      {#if chat.lastUsage}
-        <span class="context-meter" data-testid="context-meter">
-          <b>{Math.max(1, Math.round((chat.lastUsage.inputTokens ?? 0) / 1000))}k</b>
-          {#if chat.lastUsage.contextWindow}
-            / {Math.round(chat.lastUsage.contextWindow / 1000)}k context
-          {/if}
-        </span>
-      {/if}
+      <span class="context-meter" data-testid="context-meter">
+        <b>{inputK}k</b>
+        {#if chat.lastUsage?.contextWindow}
+          / {Math.round(chat.lastUsage.contextWindow / 1000)}k context
+        {/if}
+      </span>
       <div class="composer-right">
         <button
         type="button"

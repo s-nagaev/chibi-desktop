@@ -245,6 +245,51 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('always renders the context meter, showing 0k before the first response', () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+
+    const meter = document.body.querySelector('[data-testid="context-meter"]');
+    expect(meter).not.toBeNull();
+    expect(meter?.textContent?.replace(/\s+/g, ' ').trim()).toBe('0k');
+
+    unmount(instance);
+  });
+
+  it('shows the real usage and context window in the meter after a result', async () => {
+    seed();
+    mock()
+      .respond('send_request', { requestId: 'r-meter' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    type('measure me');
+    sendCurrent();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+    const threadId = currentThreadId();
+
+    mock().emit('backend://result', {
+      requestId: 'r-meter',
+      threadId,
+      content: 'done',
+      usage: { inputTokens: 23_000, outputTokens: 120, contextWindow: 200_000 },
+    });
+    await vi.waitFor(() => {
+      expect(
+        document.body
+          .querySelector('[data-testid="context-meter"]')
+          ?.textContent?.replace(/\s+/g, ' ')
+          .trim(),
+      ).toBe('23k / 200k context');
+    });
+
+    unmount(instance);
+  });
+
   it('sends a prompt, renders streaming state and the final answer', async () => {
     seed();
     mock()
