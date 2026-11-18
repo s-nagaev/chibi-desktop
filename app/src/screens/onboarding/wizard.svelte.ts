@@ -17,7 +17,10 @@
  *   flag of `get_backend_info` stands in for the dev-session detection.
  */
 import { transport } from '../../transport';
-import { toModelOptions, type ModelOption } from '../../components/modelOptions';
+import {
+  toGroupedModelOptions,
+  type GroupedModelOptions,
+} from '../../components/modelOptions';
 import type {
   InstallPlan,
   InstallProgressEvent,
@@ -153,9 +156,18 @@ export class OnboardingWizard {
     return !this.providerKeyRequired;
   }
 
-  /** Selector options: value = model id, label = display name. */
-  get modelOptions(): ModelOption[] {
-    return toModelOptions(this.models, this.model);
+  /** Picker sections: value = model id, label = display name, grouped by provider. */
+  get modelGroups(): GroupedModelOptions {
+    return toGroupedModelOptions(this.models, this.model);
+  }
+
+  /** Total selectable entries, across the lead list and every provider group. */
+  get modelCount(): number {
+    const groups = this.modelGroups;
+    return (
+      groups.lead.length +
+      groups.groups.reduce((sum, group) => sum + group.options.length, 0)
+    );
   }
 
   /**

@@ -18,6 +18,7 @@ import {
   EVENT_READY,
   EVENT_RESULT,
   EVENT_STATUS,
+  EVENT_THREAD_RENAMED,
   asCmdError,
 } from '../../transport/types';
 import type {
@@ -27,6 +28,7 @@ import type {
   ReadyInfo,
   StoredMessage,
   StoredThread,
+  ThreadRenamedEvent,
   UsageWire,
 } from '../../transport/types';
 
@@ -84,6 +86,12 @@ export class ChatState {
   modelsLoaded = $state(false);
   /** Working directory shown in the topbar chip (`backend://cwd_update`). */
   cwd = $state<string | null>(null);
+  /**
+   * Backend-provided thread name (`backend://thread_renamed`); null keeps the
+   * derived title. Restored from `stored.title` in `openThread` so renames
+   * survive reload/restart.
+   */
+  private titleOverride = $state<string | null>(null);
   /** Last `result` usage, for the context meter. */
   lastUsage = $state<UsageWire | null>(null);
   inFlight = $state(false);
@@ -122,6 +130,7 @@ export class ChatState {
     on(EVENT_AGENT_EVENT, (e) => this.onAgentEvent(e));
     on(EVENT_CONNECTION, (e) => this.onConnection(e));
     on(EVENT_CWD_UPDATE, (e) => this.onCwdUpdate(e));
+    on(EVENT_THREAD_RENAMED, (e) => this.onThreadRenamed(e));
     on(EVENT_MODELS, (e) => this.onModels(e));
     on(EVENT_READY, (e) => this.onReady(e));
     void this.refreshModels();
@@ -138,6 +147,7 @@ export class ChatState {
   // ------------------------------------------------------------------
 
   get title(): string {
+    if (this.titleOverride !== null) return this.titleOverride;
     const first = this.messages.find((m) => m.role === 'user');
     if (!first) return 'New chat';
     const line = first.content.trim().split('\n')[0];
@@ -169,6 +179,7 @@ export class ChatState {
     this.messages = [];
     this.model = undefined;
     this.cwd = null;
+    this.titleOverride = null;
     this.lastUsage = null;
     this.resetRequestState();
   }
@@ -190,6 +201,9 @@ export class ChatState {
     this.cwd = null;
     this.lastUsage = null;
     this.resetRequestState();
+    // The stored title is the persisted view of the override (the getter
+    // prefers it), so restoring it keeps backend renames across restarts.
+    this.titleOverride = stored.title === '' ? null : stored.title;
     // The answer arrives as `backend://cwd_update`, not as the call's value;
     // a failed probe is best effort (the chip simply stays hidden).
     this.client.invoke('get_cwd', { threadId: id }).catch(() => {});
@@ -441,6 +455,12 @@ export class ChatState {
   private onCwdUpdate(event: { threadId?: string; cwd: string }): void {
     if (event.threadId !== undefined && event.threadId !== this.threadId) return;
     this.cwd = event.cwd;
+  }
+
+  private onThreadRenamed(event: ThreadRenamedEvent): void {
+    if (event.threadId !== this.threadId) return;
+    this.titleOverride = event.name;
+    threads.applyRename(event.threadId, event.name);
   }
 
   /** A re-fetch (`list_models`) fans the same catalog out as this event. */

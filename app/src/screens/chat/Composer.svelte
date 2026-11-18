@@ -7,7 +7,10 @@
    * list is the backend catalog the screen passes down (never a local list).
    */
   import { ModelSelector } from '../../components';
-  import { toModelOptions } from '../../components/modelOptions';
+  import {
+    toGroupedModelOptions,
+    totalModelOptions,
+  } from '../../components/modelOptions';
   import type { ModelEntry } from '../../transport/types';
   import type { ChatState } from './state.svelte';
   import { isLocalCommand, matchSlashCommands, parseSlash, SLASH_COMMANDS } from './slash';
@@ -32,11 +35,11 @@
   const popupOpen = $derived(!dismissed && matches.length > 0 && value.startsWith('/'));
   const sendDisabled = $derived(value.trim().length === 0);
 
-  /** value = model id, label = display name; an unknown stored id stays. */
-  const modelOptions = $derived(toModelOptions(models, chat.model));
+  /** Grouped by provider for the picker; value = model id, an unknown stored id stays. */
+  const modelGroups = $derived(toGroupedModelOptions(models, chat.model));
   /** Honest selector state: loading, ready, or no catalog to offer. */
   const modelsState = $derived(
-    !chat.modelsLoaded ? 'loading' : modelOptions.length > 0 ? 'ready' : 'unsupported',
+    !chat.modelsLoaded ? 'loading' : totalModelOptions(modelGroups) > 0 ? 'ready' : 'unsupported',
   );
 
   function autoGrow(): void {
@@ -141,10 +144,10 @@
     <div class="composer-row" data-testid="composer-models" data-models-state={modelsState}>
       <ModelSelector
         bind:value={chat.model}
-        options={modelOptions}
+        groups={modelGroups}
         label="Model"
         id="composer-model-select"
-        disabled={modelOptions.length === 0}
+        disabled={totalModelOptions(modelGroups) === 0}
       />
       {#if chat.lastUsage}
         <span class="context-meter" data-testid="context-meter">

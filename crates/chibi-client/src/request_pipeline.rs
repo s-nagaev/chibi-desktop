@@ -148,6 +148,17 @@ pub struct CwdUpdateUpdate {
     pub cwd: String,
 }
 
+/// Agent-initiated thread rename, delivered from a `thread_renamed` frame
+/// (opt-in via `capabilities.thread_renames` at handshake). Thread-scoped
+/// like [`CwdUpdateUpdate`]: it correlates to NO request — it is a pure
+/// frontend-state update, keyed by the backend's wire thread id and mapped
+/// to a local thread by the consumer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadRenamedUpdate {
+    pub thread_id: i64,
+    pub name: String,
+}
+
 /// Answer to one `models` request, delivered from a `models_result` frame.
 /// Request-scoped by correlation only: the models request registers NO
 /// pending entry (nothing about it is terminal for a chat request), so the
@@ -400,6 +411,7 @@ pub struct RequestPipeline {
     agent_tx: broadcast::Sender<AgentEventUpdate>,
     background_tx: broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: broadcast::Sender<CwdUpdateUpdate>,
+    thread_renamed_tx: broadcast::Sender<ThreadRenamedUpdate>,
     delta_tx: broadcast::Sender<DeltaUpdate>,
     models_tx: broadcast::Sender<ModelsResultUpdate>,
     global_tx: broadcast::Sender<GlobalErrorUpdate>,
@@ -524,6 +536,7 @@ impl RequestPipeline {
         let (agent_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (background_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (cwd_tx, _) = broadcast::channel(status_channel_capacity.max(1));
+        let (thread_renamed_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (delta_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (models_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (global_tx, _) = broadcast::channel(status_channel_capacity.max(1));
@@ -536,6 +549,7 @@ impl RequestPipeline {
             agent_tx.clone(),
             background_tx.clone(),
             cwd_tx.clone(),
+            thread_renamed_tx.clone(),
             delta_tx.clone(),
             models_tx.clone(),
             global_tx.clone(),
@@ -554,6 +568,7 @@ impl RequestPipeline {
             agent_tx,
             background_tx,
             cwd_tx,
+            thread_renamed_tx,
             delta_tx,
             models_tx,
             global_tx,
@@ -734,6 +749,15 @@ impl RequestPipeline {
         self.cwd_tx.subscribe()
     }
 
+    /// Subscribe to agent-initiated thread renames (`thread_renamed` frames,
+    /// emitted only for clients that declared `capabilities.thread_renames`).
+    /// Same broadcast semantics as [`RequestPipeline::subscribe_status`]:
+    /// session-scoped updates that are structurally unable to touch any
+    /// request's lifecycle.
+    pub fn subscribe_thread_renamed(&self) -> broadcast::Receiver<ThreadRenamedUpdate> {
+        self.thread_renamed_tx.subscribe()
+    }
+
     /// Subscribe to structured model catalogs (`models_result` frames, emitted
     /// only for clients whose backend advertised `capabilities.models`). Same
     /// broadcast semantics as [`RequestPipeline::subscribe_status`]: these
@@ -853,6 +877,7 @@ async fn actor_loop(
     agent_tx: broadcast::Sender<AgentEventUpdate>,
     background_tx: broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: broadcast::Sender<CwdUpdateUpdate>,
+    thread_renamed_tx: broadcast::Sender<ThreadRenamedUpdate>,
     delta_tx: broadcast::Sender<DeltaUpdate>,
     models_tx: broadcast::Sender<ModelsResultUpdate>,
     global_tx: broadcast::Sender<GlobalErrorUpdate>,
@@ -918,6 +943,7 @@ async fn actor_loop(
                         &agent_tx,
                         &background_tx,
                         &cwd_tx,
+                        &thread_renamed_tx,
                         &delta_tx,
                         &models_tx,
                         &global_tx,
@@ -1164,6 +1190,7 @@ async fn dispatch_frame(
     agent_tx: &broadcast::Sender<AgentEventUpdate>,
     background_tx: &broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: &broadcast::Sender<CwdUpdateUpdate>,
+    thread_renamed_tx: &broadcast::Sender<ThreadRenamedUpdate>,
     delta_tx: &broadcast::Sender<DeltaUpdate>,
     models_tx: &broadcast::Sender<ModelsResultUpdate>,
     global_tx: &broadcast::Sender<GlobalErrorUpdate>,
@@ -1221,6 +1248,13 @@ async fn dispatch_frame(
         // must never resolve any request's lifecycle.
         ServerMessage::CwdUpdate { thread_id, cwd } => {
             let _ = cwd_tx.send(CwdUpdateUpdate { thread_id, cwd });
+        }
+        // Agent-initiated thread rename: fan out to the thread-renamed
+        // channel and leave every pending entry untouched — the frame
+        // carries no request id and must never resolve any request's
+        // lifecycle.
+        ServerMessage::ThreadRenamed { thread_id, name } => {
+            let _ = thread_renamed_tx.send(ThreadRenamedUpdate { thread_id, name });
         }
         // Streaming text delta: request-scoped, NON-terminal, pure
         // frontend-state update — like `agent_event`/`cwd_update` it must
@@ -1508,6 +1542,22 @@ mod tests {
         }
     }
 
+    /// `thread_renamed` lines parse through the reader seam into the
+    /// dedicated variant: the type tag is a known frame, not an
+    /// unknown-frame diag drop.
+    #[test]
+    fn thread_renamed_lines_parse_through_reader() {
+        let line =
+            r#"{"type":"thread_renamed","thread_id":7,"name":"Road trip plan"}"#;
+        match parse_frame(line, &DiagLogSink).expect("thread_renamed frame parses") {
+            ServerMessage::ThreadRenamed { thread_id, name } => {
+                assert_eq!(thread_id, 7);
+                assert_eq!(name, "Road trip plan");
+            }
+            other => panic!("expected ThreadRenamed, got {other:?}"),
+        }
+    }
+
     /// Non-terminal lifecycle: an `agent_event` frame fans out to the
     /// agent-event channel but must NEVER resolve the request's pending
     /// final-outcome receiver — unlike `result`/`error`, the pending entry
@@ -1518,6 +1568,7 @@ mod tests {
         let (agent_tx, mut agent_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
@@ -1540,6 +1591,7 @@ mod tests {
             &agent_tx,
             &background_tx,
             &cwd_tx,
+            &thread_renamed_tx,
             &delta_tx,
             &models_tx,
             &global_tx,
@@ -1578,6 +1630,7 @@ mod tests {
         let (agent_tx, _agent_rx) = broadcast::channel(4);
         let (background_tx, mut background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
@@ -1600,6 +1653,7 @@ mod tests {
             &agent_tx,
             &background_tx,
             &cwd_tx,
+            &thread_renamed_tx,
             &delta_tx,
             &models_tx,
             &global_tx,
@@ -1639,6 +1693,7 @@ mod tests {
         let (agent_tx, _agent_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, mut cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
@@ -1661,6 +1716,7 @@ mod tests {
             &agent_tx,
             &background_tx,
             &cwd_tx,
+            &thread_renamed_tx,
             &delta_tx,
             &models_tx,
             &global_tx,
@@ -1686,6 +1742,64 @@ mod tests {
         );
     }
 
+    /// Non-terminal lifecycle: a `thread_renamed` frame fans out to the
+    /// thread-renamed channel and must NEVER resolve any request's pending
+    /// final-outcome receiver — it carries no request id at all.
+    #[tokio::test]
+    async fn thread_renamed_dispatch_never_resolves_pending() {
+        let (status_tx, _status_rx) = broadcast::channel(4);
+        let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (background_tx, _background_rx) = broadcast::channel(4);
+        let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, mut thread_renamed_rx) = broadcast::channel(4);
+        let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
+        let (global_tx, _global_rx) = broadcast::channel(4);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        let mut state = ActorState {
+            stdin: None,
+            reaper: None,
+            pending: HashMap::new(),
+            broken_reason: None,
+        };
+        state.pending.insert("r1".to_owned(), result_tx);
+
+        let frame: ServerMessage = serde_json::from_str(
+            r#"{"type":"thread_renamed","thread_id":42,"name":"Refactor session"}"#,
+        )
+        .expect("thread_renamed frame parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &delta_tx,
+            &models_tx,
+            &global_tx,
+            frame,
+        )
+        .await;
+
+        assert!(
+            state.pending.contains_key("r1"),
+            "request-less frame must not consume the pending entry"
+        );
+        assert!(
+            result_rx.try_recv().is_err(),
+            "final-outcome receiver must stay unresolved"
+        );
+        let update = thread_renamed_rx.try_recv().expect("rename fanned out");
+        assert_eq!(
+            update,
+            ThreadRenamedUpdate {
+                thread_id: 42,
+                name: "Refactor session".to_owned(),
+            }
+        );
+    }
+
     /// Non-terminal lifecycle: a `delta` frame fans out to the delta
     /// channel and must NEVER resolve the request's pending final-outcome
     /// receiver — the terminal `result` stays authoritative.
@@ -1695,6 +1809,7 @@ mod tests {
         let (agent_tx, _agent_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, mut delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
@@ -1717,6 +1832,7 @@ mod tests {
             &agent_tx,
             &background_tx,
             &cwd_tx,
+            &thread_renamed_tx,
             &delta_tx,
             &models_tx,
             &global_tx,
@@ -1753,6 +1869,7 @@ mod tests {
         let (agent_tx, _agent_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (global_tx, mut global_rx) = broadcast::channel(4);
@@ -1775,6 +1892,7 @@ mod tests {
             &agent_tx,
             &background_tx,
             &cwd_tx,
+            &thread_renamed_tx,
             &delta_tx,
             &models_tx,
             &global_tx,
@@ -1855,6 +1973,7 @@ mod tests {
         let (agent_tx, _agent_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, mut models_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
@@ -1877,6 +1996,7 @@ mod tests {
             &agent_tx,
             &background_tx,
             &cwd_tx,
+            &thread_renamed_tx,
             &delta_tx,
             &models_tx,
             &global_tx,
@@ -1917,6 +2037,7 @@ mod tests {
         let (agent_tx, _agent_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, mut models_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
@@ -1939,6 +2060,7 @@ mod tests {
             &agent_tx,
             &background_tx,
             &cwd_tx,
+            &thread_renamed_tx,
             &delta_tx,
             &models_tx,
             &global_tx,

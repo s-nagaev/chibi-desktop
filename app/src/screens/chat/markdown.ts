@@ -11,8 +11,13 @@
  * `{@html}`.
  */
 import DOMPurify from 'dompurify';
+import katex from 'katex';
 import hljs from 'highlight.js/lib/common';
 import MarkdownIt, { type RendererRule } from 'markdown-it';
+import footnote from 'markdown-it-footnote';
+import githubAlerts from 'markdown-it-github-alerts';
+import texmath from 'markdown-it-texmath';
+import 'katex/dist/katex.min.css';
 
 /** Fenced block with no usable info string falls back to this label. */
 const PLAIN_TEXT = 'text';
@@ -33,8 +38,9 @@ function escapeHtml(src: string): string {
 }
 
 const md = new MarkdownIt({
-  // Raw HTML in a message stays text: only markdown syntax becomes markup.
-  html: false,
+  // Raw HTML in a message becomes real markup; the sanitizer below is the
+  // security boundary, markdown-it only turns it on.
+  html: true,
   // Bare URLs become links, as in every chat client.
   linkify: true,
   // A single newline is a soft break; model prose is not a poem.
@@ -59,6 +65,25 @@ md.renderer.rules.link_open = (tokens, idx, options, env) => {
   tokens[idx].attrSet('rel', 'noopener noreferrer');
   return renderToken(tokens, idx, options, env, md.renderer);
 };
+
+// GitHub-style alerts (`> [!NOTE]`) and footnotes. Alert icons are disabled:
+// the plugin's inline SVGs would be stripped by the sanitizer below anyway, so
+// the title is rendered as plain text (`[!NOTE]` → "Note" with the type class).
+md.use(footnote);
+md.use(githubAlerts, {
+  icons: { note: '', tip: '', important: '', warning: '', caution: '' },
+});
+
+// TeX math in all four conventional delimiter forms ($...$, $$...$$,
+// \(...\), \[...\]). `output: 'html'` only: the sanitizer below strips
+// `<math>` markup, so MathML would be dead weight; `throwOnError: false`
+// renders malformed formulas as red source text instead of raising, which
+// keeps a bad model output from breaking the whole bubble render.
+md.use(texmath, {
+  engine: katex,
+  delimiters: ['dollars', 'brackets'],
+  katexOptions: { output: 'html', throwOnError: false, trust: false },
+});
 
 /** First token of a fence info string, lowercased (`rust`, `js`, `bash`). */
 function languageOf(info: string): string {
@@ -93,8 +118,16 @@ function renderCodeBlock(code: string, lang: string): string {
   );
 }
 
+// Mermaid diagrams bypass the code-block path entirely: the fence rule leaves
+// a placeholder div carrying the percent-encoded source, and the async
+// post-render step in mermaid-render.ts swaps it for a sanitised SVG once the
+// bubble is idle. The value is encoded explicitly, so the attribute can never
+// break out of its quotes, however exotic the diagram source is.
 md.renderer.rules.fence = (tokens, idx) => {
   const token = tokens[idx];
+  if (languageOf(token.info) === 'mermaid') {
+    return `<div class="mermaid" data-src="${encodeURIComponent(token.content)}"></div>\n`;
+  }
   return renderCodeBlock(token.content, languageOf(token.info));
 };
 
@@ -107,6 +140,42 @@ function decodeCode(payload: string): string {
 }
 
 /**
+ * Tags a chat message has no business carrying. A denylist on top of the
+ * DOMPurify default html profile, not a custom allowlist: the profile keeps
+ * the markup the pipeline and plugins produce (KaTeX spans, footnote links,
+ * `details`/`summary`), while these entries only drop what could execute,
+ * navigate, or fetch remote resources (`img` included, so a message never
+ * loads remote images).
+ *
+ * `button` is deliberately absent: the pipeline's own copy control
+ * (`renderCodeBlock`) is a `<button>`, so forbidding the tag would break it.
+ * A message-authored `<button>` is inert anyway — event handlers are stripped
+ * and `form` is forbidden, so there is nothing to submit or trigger.
+ */
+const FORBIDDEN_TAGS = [
+  'script',
+  'iframe',
+  'object',
+  'embed',
+  'form',
+  'input',
+  'select',
+  'textarea',
+  'link',
+  'meta',
+  'base',
+  'img',
+];
+
+/**
+ * Attributes a chat message has no business carrying. Event-handler
+ * attributes (`on*`) never appear here because DOMPurify's default html
+ * allowlist does not permit any of them (see the `onclick` test); `srcdoc`
+ * is denied explicitly as the iframe inline-document escape hatch.
+ */
+const FORBIDDEN_ATTRS = ['srcdoc'];
+
+/**
  * Final pipeline stage: drops anything a message has no business carrying
  * (scripts, event handlers, frames) while keeping the markup markdown-it and
  * highlight.js produced, including the token classes and the copy payload.
@@ -114,6 +183,8 @@ function decodeCode(payload: string): string {
 export function sanitizeHtml(html: string): string {
   return DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
+    FORBID_TAGS: FORBIDDEN_TAGS,
+    FORBID_ATTR: FORBIDDEN_ATTRS,
     ADD_ATTR: ['target', 'rel', 'data-code'],
   });
 }

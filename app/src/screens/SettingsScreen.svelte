@@ -42,6 +42,7 @@
 
   // -- screen state -----------------------------------------------------------
   let activeNav = $state('sec-backend');
+  let globalQuery = $state('');
   let filters = $state<Record<string, string>>({});
   let revealed = $state<Record<string, boolean>>({});
   let restartModal = $state(false);
@@ -83,6 +84,8 @@
   const providerDefCount = $derived(providers.keys.length - providerSetCount);
   const theme = $derived(appSettings.settings?.theme ?? DEFAULT_THEME);
   const backendState = $derived(connection.connection.state);
+  const hasQuery = $derived(globalQuery.trim() !== '');
+  const totalMatches = $derived(SECTIONS.reduce((n, s) => n + visibleRowCount(s), 0));
 
   onMount(() => {
     window.addEventListener('focus', recheckConflict);
@@ -175,8 +178,11 @@
   // -- filtering --------------------------------------------------------------
 
   function matchesFilter(section: SectionDef, d: KeyDef): boolean {
-    const q = (filters[section.id] ?? '').trim().toLowerCase();
-    return q === '' || `${d.k} ${d.desc}`.toLowerCase().includes(q);
+    for (const q of [globalQuery, filters[section.id] ?? '']) {
+      const t = q.trim().toLowerCase();
+      if (t !== '' && !`${d.k} ${d.desc}`.toLowerCase().includes(t)) return false;
+    }
+    return true;
   }
 
   function rowHidden(section: SectionDef, d: KeyDef): boolean {
@@ -214,6 +220,21 @@
     activeNav = id;
     document.getElementById(id)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
   }
+
+  // While a global search is active, keep the first section with visible rows
+  // on screen so matches are never left off-viewport.
+  let followedSection = '';
+  $effect(() => {
+    if (!hasQuery) {
+      followedSection = '';
+      return;
+    }
+    const first = SECTIONS.find((s) => visibleRowCount(s) > 0);
+    if (first && first.id !== followedSection) {
+      followedSection = first.id;
+      scrollToSection(`sec-${first.id}`);
+    }
+  });
 
   function scrollToKey(key: string): void {
     const row = document.querySelector(`[data-rowkey="${key}"]`);
@@ -405,6 +426,38 @@
 
   <div class="settings-shell">
     <nav class="settings-nav" aria-label="Settings sections">
+      <div class="nav-search">
+        <div class="global-search">
+          <svg width="12" height="12" viewBox="0 0 14 14" fill="none" aria-hidden="true"><circle cx="6" cy="6" r="4.2" stroke="currentColor" stroke-width="1.3"/><path d="M9.2 9.2l3 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          <input
+            class="text-input"
+            type="text"
+            spellcheck="false"
+            placeholder="Search all settings…"
+            aria-label="Search all settings"
+            data-testid="global-search"
+            bind:value={globalQuery}
+            onkeydown={(e) => {
+              if (e.key === 'Escape') {
+                globalQuery = '';
+                e.currentTarget.blur();
+              }
+            }}
+          />
+          {#if globalQuery !== ''}
+            <button type="button" class="clear-btn" aria-label="Clear search" data-testid="clear-global-search" onclick={() => (globalQuery = '')}>✕</button>
+          {/if}
+        </div>
+        {#if hasQuery}
+          <div class="global-search-meta" data-testid="global-search-meta">
+            {#if totalMatches > 0}
+              <span class="nav-count">{totalMatches}</span> matching keys
+            {:else}
+              <span data-testid="global-no-matches">No matches</span>
+            {/if}
+          </div>
+        {/if}
+      </div>
       <div>
         <div class="nav-group-title">Application</div>
         <button type="button" class="nav-link" class:active={activeNav === 'sec-backend'} onclick={() => scrollToSection('sec-backend')}>Backend runtime</button>
@@ -414,10 +467,12 @@
       <div>
         <div class="nav-group-title">Backend settings</div>
         {#each SECTIONS as s (s.id)}
-          <button type="button" class="nav-link" class:active={activeNav === `sec-${s.id}`} onclick={() => scrollToSection(`sec-${s.id}`)}>
-            <span>{s.title}</span>
-            <span class="nav-count">{s.keys.length}</span>
-          </button>
+          {#if globalQuery.trim() === '' || visibleRowCount(s) > 0}
+            <button type="button" class="nav-link" class:active={activeNav === `sec-${s.id}`} onclick={() => scrollToSection(`sec-${s.id}`)}>
+              <span>{s.title}</span>
+              <span class="nav-count">{hasQuery ? visibleRowCount(s) : s.keys.length}</span>
+            </button>
+          {/if}
         {/each}
       </div>
     </nav>
@@ -599,6 +654,7 @@
 
       <!-- ============ backend dotenv sections ============ -->
       {#each SECTIONS as s (s.id)}
+        {#if globalQuery.trim() === '' || visibleRowCount(s) > 0}
         <section class="section" id={`sec-${s.id}`} data-testid={`section-${s.id}`}>
           <div class="section-head">
             <div class="section-title-row">
@@ -608,7 +664,7 @@
               </span>
             </div>
             <p class="section-desc">{s.desc}</p>
-            {#if s.searchable}
+            {#if s.searchable && !hasQuery}
               <div class="search-wrap">
                 <svg width="12" height="12" viewBox="0 0 14 14" fill="none" aria-hidden="true"><circle cx="6" cy="6" r="4.2" stroke="currentColor" stroke-width="1.3"/><path d="M9.2 9.2l3 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
                 <input
@@ -638,6 +694,7 @@
                   class:krow-full={isFullWidth(d)}
                   class:invalid={model.errors[d.k] !== undefined}
                   class:is-set={model.isSet(d)}
+                  class:search-hit={hasQuery}
                   data-rowkey={d.k}
                   data-testid={`row-${d.k}`}
                 >
@@ -835,6 +892,7 @@
             <div class="no-match" data-testid={`no-match-${s.id}`}>No keys match the filter.</div>
           {/if}
         </section>
+        {/if}
       {/each}
 
       <!-- ============ About (app-level) ============ -->
@@ -987,6 +1045,56 @@
   }
   .save-flash.visible {
     opacity: 1;
+  }
+
+  .global-search {
+    position: relative;
+  }
+  .global-search svg {
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-faint);
+    pointer-events: none;
+  }
+  .global-search .text-input {
+    width: 100%;
+    padding-left: 30px;
+    padding-right: 28px;
+  }
+  .global-search .clear-btn {
+    position: absolute;
+    right: 5px;
+    top: 50%;
+    transform: translateY(-50%);
+    padding: 2px 6px;
+    font-size: 11px;
+    line-height: 1;
+    color: var(--text-faint);
+    border-radius: var(--r-sm);
+  }
+  .global-search .clear-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+  }
+  .nav-search {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: -4px;
+  }
+  .global-search-meta {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    font-size: 10px;
+    color: var(--text-secondary);
+    padding: 0 10px;
+  }
+  .global-search-meta .nav-count {
+    font-size: 11px;
+    color: var(--accent-text);
   }
 
   .settings-shell {
@@ -1215,6 +1323,10 @@
   .krow.invalid .text-input {
     border-color: var(--danger);
     box-shadow: 0 0 0 3px var(--danger-bg);
+  }
+  .krow.search-hit {
+    background: var(--accent-dim);
+    box-shadow: inset 2px 0 0 var(--accent);
   }
 
   .mini-btn {

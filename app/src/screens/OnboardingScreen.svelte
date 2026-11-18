@@ -306,10 +306,10 @@
           <div class="model-row">
             <ModelSelector
               bind:value={wizard.model}
-              options={wizard.modelOptions}
+              groups={wizard.modelGroups}
               label="Default model"
               id="onboarding-model-select"
-              disabled={wizard.modelOptions.length === 0}
+              disabled={wizard.modelCount === 0}
             />
           </div>
           {#if wizard.modelsLoaded && wizard.models.length === 0}

@@ -29,7 +29,8 @@ pub use crate::backend_client::{BackendClient, BackendError, CLIENT_NAME};
 // Public re-exports: request correlation surface of the real client.
 pub use crate::request_pipeline::{
     AgentEventUpdate, BackgroundMessageUpdate, CwdUpdateUpdate, DeltaUpdate, GlobalErrorUpdate,
-    RequestArgs, RequestPipeline, StatusUpdate, await_terminal_with_deadline,
+    RequestArgs, RequestPipeline, StatusUpdate, ThreadRenamedUpdate,
+    await_terminal_with_deadline,
 };
 
 // Public re-exports: backend event stream (live + mock sources).

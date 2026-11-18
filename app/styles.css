@@ -290,11 +290,112 @@ pre code.hljs { color: var(--text-secondary); }
 
 .md strong { color: var(--text-primary); font-weight: 600; }
 
+/* Collapsible details (raw HTML kept by the sanitizer): a framed panel with
+   the disclosure marker visible and a padded body. */
+.md details {
+  margin: var(--sp-3) 0;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+
+.md summary {
+  cursor: pointer;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.md details[open] > summary { margin-bottom: var(--sp-2); }
+.md details > :last-child { margin-bottom: 0; }
+
 .md blockquote {
   margin: var(--sp-3) 0;
   padding: var(--sp-1) 0 var(--sp-1) var(--sp-4);
   border-left: 3px solid var(--accent);
   color: var(--text-secondary);
+}
+
+/* GitHub-style alerts (`> [!NOTE]` etc.): a panel tinted with the type hue,
+   one shared custom property so the bar, wash and title restyle together. */
+.md .markdown-alert {
+  --alert-color: var(--accent-text);
+  margin: var(--sp-3) 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-left: 3px solid var(--alert-color);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--alert-color) 8%, transparent);
+}
+
+.md .markdown-alert > :last-child { margin-bottom: 0; }
+
+.md .markdown-alert-title {
+  margin: 0 0 var(--sp-1);
+  font-weight: 600;
+  color: var(--alert-color);
+}
+
+.md .markdown-alert-tip { --alert-color: var(--success); }
+.md .markdown-alert-important { --alert-color: var(--accent); }
+.md .markdown-alert-warning { --alert-color: var(--warning); }
+.md .markdown-alert-caution { --alert-color: var(--danger); }
+
+/* Footnotes: the trailing section reads as a compact appendix. */
+.md .footnotes {
+  margin: var(--sp-3) 0 0;
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+
+.md .footnotes-list { margin: var(--sp-2) 0; }
+.md .footnote-item { margin: var(--sp-1) 0; }
+.md .footnote-ref > a { font-size: var(--fs-sm); }
+.md .footnote-backref { margin-left: var(--sp-1); }
+
+/* Math. texmath wraps display formulas in a bare `<section>`; KaTeX's own
+   stylesheet centers the `.katex-display` box, these rules give the wrapper
+   the block rhythm and let a wide formula scroll instead of overflowing
+   the bubble. Inline math keeps no special styling: it flows with text. */
+.md section:has(> .katex-display) {
+  margin: var(--sp-3) 0;
+  overflow-x: auto;
+}
+
+.md section:has(> .katex-display) > :last-child {
+  margin-bottom: 0;
+}
+
+.md .katex {
+  font-size: 1.05em;
+}
+
+/* Mermaid diagrams. The pipeline leaves an empty `.mermaid` placeholder with
+   a reserved min-height, so the bubble does not collapse and jump while the
+   (lazy-loaded, async) parser works or while the message is still streaming.
+   The finished SVG is centered and shrinks to the bubble, never overflows. */
+.md .mermaid {
+  display: flex;
+  justify-content: center;
+  min-height: 3rem;
+  margin: var(--sp-3) 0;
+}
+
+.md .mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.md .mermaid-error {
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--danger-border);
+  border-radius: var(--r-md);
+  background: var(--danger-bg);
+  color: var(--text-primary);
+  font-size: var(--fs-sm);
+}
+
+.md .mermaid-error pre {
+  margin: var(--sp-2) 0 0;
 }
 
 .md hr {

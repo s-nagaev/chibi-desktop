@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { StoredThread } from '../../transport/types';
+import { threads } from '../../stores/threads.svelte';
 import { ChatState } from './state.svelte';
 
 const mock = () => transport as MockTransport;
@@ -255,7 +256,8 @@ describe('Thread persistence via commands', () => {
 
     await state.openThread('thread-1');
     expect(state.threadId).toBe('thread-1');
-    expect(state.title).toBe('question');
+    // The stored title is the persisted override: it wins over re-derivation.
+    expect(state.title).toBe('Old chat');
     expect(state.model).toBe('glm-5.3');
     expect(state.messages.map((m) => m.content)).toEqual(['question', 'answer']);
     expect(mock().invocations.some((i) => i.cmd === 'get_cwd')).toBe(true);
@@ -308,6 +310,75 @@ describe('cwd updates', () => {
     expect(state.cwd).toBe('/tmp/proj');
     mock().emit('backend://cwd_update', { threadId: 'other', cwd: '/other' });
     expect(state.cwd).toBe('/tmp/proj');
+  });
+});
+
+describe('Thread renames (backend://thread_renamed)', () => {
+  it('overrides the derived title when the rename hits the current thread', () => {
+    const state = seededState();
+    state.attach();
+    mock().emit('backend://thread_renamed', { threadId: state.threadId, name: 'Sprint plan' });
+    expect(state.title).toBe('Sprint plan');
+  });
+
+  it('ignores renames for other threads', () => {
+    const state = seededState();
+    state.attach();
+    mock().emit('backend://thread_renamed', { threadId: 'other', name: 'Not mine' });
+    expect(state.title).toBe('New chat');
+  });
+
+  it('patches the sidebar entry locally without a refetch', async () => {
+    const state = seededState();
+    mock().respond('thread_list', [
+      { id: state.threadId, title: 'Old', createdAt: 0, updatedAt: 0, messageCount: 0 },
+    ]);
+    state.attach();
+    await threads.refresh();
+
+    const baselineLists = mock().invocations.filter((i) => i.cmd === 'thread_list').length;
+    mock().emit('backend://thread_renamed', { threadId: state.threadId, name: 'Fresh name' });
+    flushSync();
+    expect(threads.list[0].title).toBe('Fresh name');
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_list').length).toBe(baselineLists);
+  });
+
+  it('resets the override on newThread and clearConversation', () => {
+    const state = seededState();
+    state.attach();
+    mock().emit('backend://thread_renamed', { threadId: state.threadId, name: 'Renamed' });
+    expect(state.title).toBe('Renamed');
+    state.newThread();
+    expect(state.title).toBe('New chat');
+    mock().emit('backend://thread_renamed', { threadId: state.threadId, name: 'Renamed again' });
+    state.clearConversation();
+    expect(state.title).toBe('New chat');
+  });
+
+  it('restores the override from the stored title and persists it on save', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_load', {
+        id: 'thread-1',
+        title: 'Renamed on the backend',
+        createdAt: 1_000,
+        messages: [{ id: 'm1', role: 'user', content: 'question' }],
+      })
+      .respond('get_cwd', undefined)
+      .respond('thread_save', {
+        id: 'thread-1',
+        title: 'Renamed on the backend',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 1,
+      });
+    state.attach();
+    await state.openThread('thread-1');
+    expect(state.title).toBe('Renamed on the backend');
+
+    await state.save();
+    const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+    expect((save?.args as { thread: StoredThread }).thread.title).toBe('Renamed on the backend');
   });
 });
 
