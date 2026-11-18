@@ -524,9 +524,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     flushSync();
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="thread-item"]')).not.toBeNull();
-    });
-    (document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement).click();
-    await vi.waitFor(() => {
+      // The startup auto-open has loaded the thread already.
       expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
         'Active chat',
       );
@@ -893,37 +891,58 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     seed({
       threadList: [
         {
+          id: 't-recent',
+          title: 'Recent chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+        {
           id: 't-long',
           title: 'Long chat',
           createdAt: 0,
-          updatedAt: Date.now(),
-          messageCount: 2,
+          updatedAt: 1,
+          messageCount: 3,
         },
       ],
     });
     mock()
-      .respond('thread_load', {
-        id: 't-long',
-        title: 'Long chat',
-        messages: [
-          { id: 'm1', role: 'user', content: 'first question' },
-          { id: 'm2', role: 'assistant', content: 'first answer' },
-          { id: 'm3', role: 'user', content: 'last question' },
-        ],
-        lastModel: null,
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        // The startup auto-open consumes the newest thread (t-recent); the
+        // sidebar click below switches to the older, longer one.
+        return id === 't-long'
+          ? {
+              id: 't-long',
+              title: 'Long chat',
+              messages: [
+                { id: 'm1', role: 'user', content: 'first question' },
+                { id: 'm2', role: 'assistant', content: 'first answer' },
+                { id: 'm3', role: 'user', content: 'last question' },
+              ],
+              lastModel: null,
+            }
+          : {
+              id: 't-recent',
+              title: 'Recent chat',
+              messages: [{ id: 'm0', role: 'user', content: 'recent question' }],
+              lastModel: null,
+            };
       })
       .respond('get_cwd', undefined);
 
     const instance = mount(ChatScreen, { target: target() });
-    flushSync();
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-testid="thread-item"]')).not.toBeNull();
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Recent chat',
+      );
     });
     const box = conversationBox();
     box.setContent(2000);
     box.scrollTo(0);
 
-    (document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement).click();
+    const items = document.body.querySelectorAll('[data-testid="thread-item"]');
+    (items[1] as HTMLButtonElement).click();
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
         'Long chat',
@@ -977,9 +996,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
         'Old title',
       );
-    });
-    (document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement).click();
-    await vi.waitFor(() => {
+      // The startup auto-open has loaded the thread already.
       expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
         'Old title',
       );
@@ -1171,6 +1188,10 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
         'Blur chat',
       );
+      // The startup auto-open has loaded the thread already.
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Blur chat',
+      );
     });
     const saveBaseline = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
 
@@ -1246,9 +1267,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
         'Escape chat',
       );
-    });
-    (document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement).click();
-    await vi.waitFor(() => {
+      // The startup auto-open has loaded the thread already.
       expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
         'Escape chat',
       );
@@ -1306,9 +1325,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
         'Seed title',
       );
-    });
-    (document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement).click();
-    await vi.waitFor(() => {
+      // The startup auto-open has loaded the thread already.
       expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
         'Seed title',
       );
@@ -1322,6 +1339,73 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
       'Agent name',
     );
+
+    unmount(instance);
+  });
+});
+
+describe('ChatScreen startup: open the most recent thread', () => {
+  it('opens the newest saved thread automatically at startup', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-newest',
+          title: 'Newest chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 2,
+        },
+        {
+          id: 't-older',
+          title: 'Older chat',
+          createdAt: 0,
+          updatedAt: 1,
+          messageCount: 1,
+        },
+      ],
+    });
+    mock()
+      .respond('thread_load', {
+        id: 't-newest',
+        title: 'Newest chat',
+        messages: [{ id: 'm1', role: 'user', content: 'recent question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Newest chat',
+      );
+      expect(document.body.querySelector('[data-testid="chat-empty"]')).toBeNull();
+      expect(document.body.querySelector('[data-testid="msg-user"]')?.textContent).toContain(
+        'recent question',
+      );
+    });
+    const load = mock().invocations.filter((i) => i.cmd === 'thread_load').pop();
+    expect((load?.args as { threadId: string }).threadId).toBe('t-newest');
+
+    unmount(instance);
+  });
+
+  it('stays on the blank new chat when there are no saved threads', async () => {
+    seed();
+    // The invocations log is a file-wide singleton: assert against a baseline.
+    const loadBaseline = mock().invocations.filter((i) => i.cmd === 'thread_load').length;
+    const instance = mount(ChatScreen, { target: target() });
+    // The startup refresh has settled (the sidebar shows no threads) without
+    // ever reaching for a snapshot.
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('.thread-empty')?.textContent).toContain(
+        'No saved threads yet.',
+      );
+    });
+    expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+      'New chat',
+    );
+    expect(document.body.querySelector('[data-testid="chat-empty"]')).not.toBeNull();
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_load')).toHaveLength(loadBaseline);
 
     unmount(instance);
   });

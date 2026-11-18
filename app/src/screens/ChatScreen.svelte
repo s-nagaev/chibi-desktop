@@ -16,7 +16,13 @@
 
   const chat = new ChatState();
 
-  onMount(() => chat.attach());
+  onMount(() => {
+    const detach = chat.attach();
+    // Startup behavior: resume the most recent thread instead of a blank
+    // new chat. Best effort and once per launch (see ChatState).
+    void chat.openMostRecentThread();
+    return detach;
+  });
 
   // Backend-advertised slash commands (detection, not assumption, §3.3).
   const advertised = $derived(connection.ready?.commands ?? []);

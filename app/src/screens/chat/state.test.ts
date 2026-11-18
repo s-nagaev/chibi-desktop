@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
-import type { StoredThread } from '../../transport/types';
+import type { StoredThread, ThreadMeta } from '../../transport/types';
 import { threads } from '../../stores/threads.svelte';
 import { ChatState } from './state.svelte';
 
@@ -289,6 +289,95 @@ describe('Thread persistence via commands', () => {
     await state.cancel();
     const cancel = mock().invocations.find((i) => i.cmd === 'cancel_request');
     expect((cancel?.args as { requestId: string }).requestId).toBe('r-c');
+  });
+});
+
+describe('openMostRecentThread (startup)', () => {
+  const SEED_READY = { protocolVersion: 1, commands: [], models: false };
+
+  it('opens the newest thread when the list is non-empty and the state is blank', async () => {
+    const state = new ChatState();
+    mock()
+      .respond('get_ready_info', SEED_READY)
+      .respond('thread_list', [
+        { id: 't-old', title: 'Older', createdAt: 0, updatedAt: 1, messageCount: 1 },
+        { id: 't-new', title: 'Newest', createdAt: 0, updatedAt: 9, messageCount: 2 },
+      ])
+      .respond('thread_load', {
+        id: 't-new',
+        title: 'Newest',
+        messages: [{ id: 'm1', role: 'user', content: 'recent question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    await state.openMostRecentThread();
+    expect(state.threadId).toBe('t-new');
+    expect(state.title).toBe('Newest');
+    expect(state.messages.map((m) => m.content)).toEqual(['recent question']);
+  });
+
+  it('stays blank when the thread list is empty', async () => {
+    const state = new ChatState();
+    const loadBaseline = mock().invocations.filter((i) => i.cmd === 'thread_load').length;
+    mock()
+      .respond('get_ready_info', SEED_READY)
+      .respond('thread_list', []);
+
+    await state.openMostRecentThread();
+    expect(state.threadId).toBe('');
+    expect(state.messages).toHaveLength(0);
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_load')).toHaveLength(loadBaseline);
+  });
+
+  it('stays blank when the newest thread fails to load', async () => {
+    const state = new ChatState();
+    mock()
+      .respond('get_ready_info', SEED_READY)
+      .respond('thread_list', [
+        { id: 't-bad', title: 'Broken', createdAt: 0, updatedAt: 1, messageCount: 1 },
+      ])
+      // The mock singleton outlives one test: force the failure explicitly.
+      .respond('thread_load', new Error('broken snapshot'));
+
+    await state.openMostRecentThread();
+    expect(state.threadId).toBe('');
+    expect(state.messages).toHaveLength(0);
+  });
+
+  it('does not clobber a thread the user started before the refresh settles', async () => {
+    const state = new ChatState();
+    let resolveList: (value: ThreadMeta[]) => void = () => {};
+    mock()
+      .respond('get_ready_info', SEED_READY)
+      .respondWith(
+        'thread_list',
+        (() =>
+          new Promise<ThreadMeta[]>((resolve) => {
+            resolveList = resolve;
+          })) as unknown as (args: unknown) => ThreadMeta[],
+      )
+      .respond('thread_load', { id: 't-x', title: 'x', messages: [], lastModel: null });
+
+    const startup = state.openMostRecentThread();
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'thread_list')).toBe(true),
+    );
+    // The user starts interacting while the refresh is still in flight.
+    state.newThread();
+    state.messages.push({
+      id: 'm1',
+      role: 'user',
+      content: 'typed already',
+      createdAt: Date.now(),
+      streaming: false,
+      lost: false,
+    });
+    resolveList([{ id: 't-x', title: 'x', createdAt: 0, updatedAt: 1, messageCount: 1 }]);
+    await startup;
+
+    expect(state.threadId).not.toBe('t-x');
+    expect(state.messages.map((m) => m.content)).toEqual(['typed already']);
   });
 });
 

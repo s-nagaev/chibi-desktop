@@ -209,6 +209,31 @@ export class ChatState {
     this.client.invoke('get_cwd', { threadId: id }).catch(() => {});
   }
 
+  /**
+   * Startup open (ChatScreen's mount, once per launch): load the most
+   * recently updated thread instead of the blank new-chat state. Best
+   * effort — an empty list, a failed refresh or a failed load all leave the
+   * blank new chat. The blank state is re-checked after the refresh await,
+   * so a prompt the user already sent before the list settles is never
+   * clobbered.
+   */
+  async openMostRecentThread(): Promise<void> {
+    if (this.threadId !== '' || this.messages.length > 0) return;
+    try {
+      await threads.refresh();
+    } catch {
+      return;
+    }
+    if (this.threadId !== '' || this.messages.length > 0) return;
+    const newest = threads.list[0];
+    if (!newest) return;
+    try {
+      await this.openThread(newest.id);
+    } catch {
+      // A broken snapshot stays blank rather than taking down the startup.
+    }
+  }
+
   /** Local `/clear`: abandon the conversation, the next turn starts fresh. */
   clearConversation(): void {
     this.newThread();
