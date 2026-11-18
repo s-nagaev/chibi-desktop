@@ -100,7 +100,7 @@ describe('StatusBar controls', () => {
     await appSettings.save({ ...SEED_SETTINGS });
   });
 
-  it('palette icon navigates to the settings theme deep-link', () => {
+  it('gear icon navigates to the settings theme deep-link', () => {
     seedSettings();
     const instance = mount(StatusBar, { target: target() });
     flushSync();

@@ -157,7 +157,8 @@
           {/if}
         </span>
       {/if}
-      <button
+      <div class="composer-right">
+        <button
         type="button"
         class="send-btn"
         title="Send (Enter)"
@@ -167,7 +168,8 @@
         data-testid="send-btn"
       >
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 12V2M7 2L2.5 6.5M7 2l4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </button>
+        </button>
+      </div>
     </div>
   </div>
 
@@ -271,8 +273,14 @@
     padding: 0 var(--sp-2) var(--sp-2) var(--sp-3);
   }
 
-  .context-meter {
+  .composer-right {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
     margin-left: auto;
+  }
+
+  .context-meter {
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
     color: var(--text-faint);
@@ -292,6 +300,7 @@
     border-radius: var(--r-md);
     background: var(--accent);
     color: var(--accent-ink);
+    transition: background 0.12s ease, opacity 0.12s ease;
   }
 
   .send-btn:hover {

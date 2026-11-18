@@ -16,7 +16,7 @@
   type Popover = '' | 'theme';
 
   /**
-   * Static copy of the swatch colors from `app/src/themes.css` (theme id ->
+   * Static copy of the swatch colors from `app/themes.css` (theme id ->
    * app background + accent). Parsed by hand, never at runtime: the popover
    * renders each option in that theme's own palette regardless of the
    * currently applied document theme. Keep in sync with themes.css.
