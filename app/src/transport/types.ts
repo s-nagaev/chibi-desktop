@@ -21,6 +21,7 @@ export const EVENT_BACKEND_ERROR = 'backend://backend_error';
 export const EVENT_MESSAGE = 'backend://message';
 export const EVENT_AGENT_EVENT = 'backend://agent_event';
 export const EVENT_CWD_UPDATE = 'backend://cwd_update';
+export const EVENT_THREAD_RENAMED = 'backend://thread_renamed';
 export const EVENT_MODELS = 'backend://models';
 export const EVENT_INSTALL_PROGRESS = 'backend://install_progress';
 
@@ -35,6 +36,7 @@ export type BackendEventName =
   | typeof EVENT_MESSAGE
   | typeof EVENT_AGENT_EVENT
   | typeof EVENT_CWD_UPDATE
+  | typeof EVENT_THREAD_RENAMED
   | typeof EVENT_MODELS
   | typeof EVENT_INSTALL_PROGRESS;
 
@@ -122,6 +124,17 @@ export interface AgentEventEvent {
 export interface CwdUpdateEvent {
   threadId?: string;
   cwd: string;
+}
+
+/**
+ * Agent-initiated rename of the current thread (`backend://thread_renamed`).
+ * The bridge resolves the wire thread id to the local uuid at emission;
+ * unknown ids never reach the frontend, so `threadId` is always the thread
+ * the backend's `rename_thread` tool renamed.
+ */
+export interface ThreadRenamedEvent {
+  threadId: string;
+  name: string;
 }
 
 /** One entry of the model catalog (`ModelWire` in bridge.rs). */
@@ -406,6 +419,7 @@ export type EventPayloadMap = {
   [EVENT_MESSAGE]: BackgroundMessageEvent;
   [EVENT_AGENT_EVENT]: AgentEventEvent;
   [EVENT_CWD_UPDATE]: CwdUpdateEvent;
+  [EVENT_THREAD_RENAMED]: ThreadRenamedEvent;
   [EVENT_MODELS]: ModelsCatalog;
   [EVENT_INSTALL_PROGRESS]: InstallProgressEvent;
 };

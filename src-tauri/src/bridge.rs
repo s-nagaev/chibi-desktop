@@ -74,6 +74,8 @@ pub const EVENT_MESSAGE: &str = "backend://message";
 pub const EVENT_AGENT_EVENT: &str = "backend://agent_event";
 /// Effective working directory update for a thread.
 pub const EVENT_CWD_UPDATE: &str = "backend://cwd_update";
+/// Agent-initiated thread rename (`thread_renamed` frame, section 8.4).
+pub const EVENT_THREAD_RENAMED: &str = "backend://thread_renamed";
 /// Structured model catalog (answer to a `models` request).
 pub const EVENT_MODELS: &str = "backend://models";
 /// Connection state machine + stalled advisory.
@@ -1434,6 +1436,11 @@ fn spawn_live_pumps(
             sink.clone(),
             tables.clone(),
         ),
+        thread_renamed_pump(
+            pipeline.subscribe_thread_renamed(),
+            sink.clone(),
+            tables.clone(),
+        ),
         models_pump(pipeline.subscribe_models(), sink.clone()),
         global_error_pump(pipeline.subscribe_global_errors(), sink),
         disconnect_pump(pipeline.subscribe_disconnects(), cmd_tx, session),
@@ -1600,6 +1607,43 @@ fn cwd_pump(
                             "threadId": thread_id,
                             "cwd": update.cwd,
                         })),
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Agent-initiated renames arrive as `thread_renamed` frames keyed by the
+/// backend's wire thread id, with no request to correlate. The submit-time
+/// reverse table resolves the local thread UUID; an unresolvable wire id gets
+/// a diagnostics trace and the frame is dropped — a `threadId: null` rename
+/// would poison the frontend title override (design decision 1, a deliberate
+/// deviation from `cwd_pump`'s null-forwarding).
+fn thread_renamed_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::ThreadRenamedUpdate>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    let Some(thread_id) = tables.thread_by_wire(update.thread_id) else {
+                        chibi_client::diag::append_client_event(format!(
+                            "thread_renamed for unknown wire id {} dropped",
+                            update.thread_id
+                        ));
+                        continue;
+                    };
+                    sink.emit(
+                        EVENT_THREAD_RENAMED,
+                        json!({
+                            "threadId": thread_id,
+                            "name": update.name,
+                        }),
                     );
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -2411,6 +2455,49 @@ mod tests {
         assert_eq!(
             error_code_str(&ErrorCode::UnsupportedProtocolVersion),
             "unsupported_protocol_version"
+        );
+    }
+
+    /// The rename pump routes a `thread_renamed` frame through the
+    /// submit-time reverse wire table and emits the local thread UUID. The
+    /// null-forwarding of `cwd_pump` is deliberately NOT mirrored: an unknown
+    /// wire id is dropped with a diagnostics trace and no event at all.
+    #[tokio::test]
+    async fn thread_renamed_pump_resolves_known_ids_and_drops_unknown_ones() {
+        use chibi_client::request_pipeline::ThreadRenamedUpdate;
+
+        let (tx, _rx) = broadcast::channel::<ThreadRenamedUpdate>(8);
+        let sink = RecordingSink::new();
+        let tables = Arc::new(Tables::default());
+        let known = "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071";
+        tables.register("r1", known);
+
+        let handle = thread_renamed_pump(tx.subscribe(), Arc::new(sink.clone()), tables);
+
+        tx.send(ThreadRenamedUpdate {
+            thread_id: wire_thread_id(known),
+            name: "Cycling notes".to_owned(),
+        })
+        .expect("known-id rename is delivered");
+        tx.send(ThreadRenamedUpdate {
+            thread_id: wire_thread_id("thread-the-bridge-never-saw"),
+            name: "Ghost rename".to_owned(),
+        })
+        .expect("unknown-id rename is delivered");
+        drop(tx);
+        handle.await.expect("the pump exits when the channel closes");
+
+        let events = sink.payloads(EVENT_THREAD_RENAMED);
+        assert_eq!(
+            events.len(),
+            1,
+            "only the resolvable rename is emitted: {events:?}"
+        );
+        assert_eq!(events[0]["threadId"], json!(known));
+        assert_eq!(events[0]["name"], json!("Cycling notes"));
+        assert!(
+            events[0].get("threadId").is_some(),
+            "threadId is always present, never null: {events:?}"
         );
     }
 }

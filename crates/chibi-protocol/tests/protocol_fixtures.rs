@@ -5,12 +5,10 @@
 //! `tests/fixtures/ide_protocol/` — do not edit them here; fix them
 //! upstream and re-copy. `tests/fixture_drift.rs` guards the copy.
 //!
-//! The union set includes `valid_thread_renamed_*`, which the chibi-tui
-//! fixture dir lacked. The desktop client does NOT declare the
-//! `thread_renames` capability in v1 (design-doc section 8.4 / appendix A),
-//! so the backend never sends `thread_renamed` frames to it: the
-//! `thread_renamed` output frame is outside the protocol type set and the
-//! test only asserts the rest of that session round-trips.
+//! The union set includes `valid_thread_renamed_*`: the handshake declares
+//! the `thread_renames` capability, the backend emits a `thread_renamed`
+//! frame, and both are part of the protocol type set and round-trip
+//! strictly.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -53,21 +51,15 @@ fn assert_client_fixture_roundtrips(name: &str) {
 }
 
 /// Generic round-trip over a valid-output fixture: parse each line as a
-/// `ServerMessage`, re-serialize, compare semantically. Lines whose `type`
-/// is not in the protocol v1 type set (currently only `thread_renamed` for
-/// clients that never declare the capability) are skipped: the backend
-/// never sends them to a client that did not opt in.
+/// `ServerMessage`, re-serialize, compare semantically (key order is
+/// irrelevant in JSON objects).
 fn assert_server_fixture_roundtrips(name: &str) {
     for line in read_lines(name) {
-        let v = value(&line);
-        if v["type"] == "thread_renamed" {
-            continue;
-        }
         let msg: ServerMessage = serde_json::from_str(&line)
             .unwrap_or_else(|e| panic!("{name}: server frame failed to parse: {e}\n{line}"));
         assert_eq!(
             serde_json::to_value(&msg).unwrap(),
-            v,
+            value(&line),
             "round-trip mismatch for: {line}"
         );
     }
@@ -133,13 +125,11 @@ fn valid_models_output_roundtrip() {
     assert_server_fixture_roundtrips("valid_models_output.jsonl");
 }
 
-/// The union-set extra pair: the handshake declares `thread_renames` (a
-/// backend-gated capability the desktop client does NOT declare in v1), so
-/// the input frames are plain v1 and round-trip. The `thread_renames` flag
-/// itself is unknown to the v1 `ClientCapabilities` type: per the
-/// forward-compatibility policy it is ignored on parse and dropped on
-/// re-serialization, so the handshake line is asserted to parse (flag
-/// dropped) rather than byte-round-tripped.
+/// The union-set extra pair: the handshake declares `thread_renames` and
+/// the flag parses and persists on the `ClientCapabilities` type; the
+/// output session's `thread_renamed` frame decodes into the exact
+/// `ServerMessage::ThreadRenamed` variant and round-trips (strict, via
+/// `assert_server_fixture_roundtrips`).
 #[test]
 fn valid_thread_renamed_input_roundtrip() {
     let lines = read_lines("valid_thread_renamed_input.jsonl");
@@ -147,6 +137,7 @@ fn valid_thread_renamed_input_roundtrip() {
     match serde_json::from_str::<ClientMessage>(&lines[0]).unwrap() {
         ClientMessage::Initialize { capabilities, .. } => {
             let caps = capabilities.expect("thread_renames handshake carries capabilities");
+            assert!(caps.thread_renames, "the thread_renames flag parses");
             assert!(!caps.thoughts && !caps.subagents && !caps.streaming);
         }
         other => panic!("expected Initialize, got {other:?}"),

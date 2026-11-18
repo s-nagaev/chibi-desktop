@@ -238,7 +238,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
         ),
       ).toBe(true);
       expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
-        'old question',
+        'Old chat',
       );
     });
 
@@ -523,7 +523,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     (document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement).click();
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
-        'active question',
+        'Active chat',
       );
     });
 
@@ -712,7 +712,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     (document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement).click();
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
-        'first question',
+        'Long chat',
       );
     });
     flushSync();

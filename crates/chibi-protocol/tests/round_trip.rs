@@ -24,6 +24,7 @@ fn client_frames() -> Vec<ClientMessage> {
                 background_messages: true,
                 cwd_updates: true,
                 streaming: true,
+                thread_renames: true,
             }),
         },
         ClientMessage::Request {
@@ -127,6 +128,10 @@ fn server_frames() -> Vec<ServerMessage> {
         ServerMessage::CwdUpdate {
             thread_id: 42,
             cwd: "/Users/dev/chibi".into(),
+        },
+        ServerMessage::ThreadRenamed {
+            thread_id: 42,
+            name: "Refactor auth module".into(),
         },
         ServerMessage::ModelsResult {
             request_id: "01HXY9K5MODELS0".into(),

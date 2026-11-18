@@ -36,6 +36,12 @@ class ThreadsStore {
     await this.refresh();
     return existed;
   }
+
+  /** Patch one sidebar entry's title in place (`backend://thread_renamed`). */
+  applyRename(threadId: string, title: string): void {
+    const entry = this.list.find((t) => t.id === threadId);
+    if (entry) entry.title = title;
+  }
 }
 
 export const threads = new ThreadsStore();

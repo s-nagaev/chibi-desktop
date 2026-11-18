@@ -6,7 +6,7 @@
 //! Client → server: [`ClientMessage`] — `initialize` / `request` / `models` /
 //! `get_cwd` / `cancel` / `shutdown`. Server → client: [`ServerMessage`] —
 //! `ready` / `status` / `agent_event` / `delta` / `result` / `message` /
-//! `cwd_update` / `models_result` / `error`.
+//! `cwd_update` / `thread_renamed` / `models_result` / `error`.
 //!
 //! Protocol-version enforcement is part of the type contract:
 //! [`ProtocolVersion`] only deserializes from the literal `1`, so a handshake
@@ -136,6 +136,12 @@ pub struct ClientCapabilities {
     /// ignore the unknown flag, so the field is safe to always send.
     #[serde(default, skip_serializing_if = "is_false")]
     pub streaming: bool,
+    /// Opts in to `thread_renamed` frames: the backend reports an
+    /// agent-initiated thread title change (the `rename_thread` tool). Like
+    /// `cwd_update` it is non-terminal and thread-scoped. Old backends
+    /// ignore the unknown flag, so the field is safe to always send.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub thread_renames: bool,
 }
 
 /// `skip_serializing_if` predicate: a capability flag that stays "off" is
@@ -379,6 +385,11 @@ pub enum ServerMessage {
     /// backend's `get_effective_working_dir` chain resolves to (thread
     /// override → user default → application default, expanduser-normalized).
     CwdUpdate { thread_id: i64, cwd: String },
+    /// Agent-initiated thread rename (opt-in via `capabilities.thread_renames`
+    /// at handshake). NON-terminal, thread-scoped, pure frontend-state
+    /// update: like `cwd_update`/`message` it carries no request id and must
+    /// never affect a request lifecycle. `name` is the new thread title.
+    ThreadRenamed { thread_id: i64, name: String },
     /// Answer to one `models` request: the structured model catalog.
     /// `models` is the same listing, in the same order, that the bare
     /// `/model` command renders as text, with the active-selection marker
@@ -593,8 +604,8 @@ mod tests {
 
     /// Handshake: the client's initialize frame carries
     /// `capabilities: {"thoughts": true, "subagents": true,
-    /// "background_messages": true, "cwd_updates": true, "streaming": true}`
-    /// on the wire, protocol_version 1.
+    /// "background_messages": true, "cwd_updates": true, "streaming": true,
+    /// "thread_renames": true}` on the wire, protocol_version 1.
     #[test]
     fn initialize_serializes_client_capabilities() {
         let msg = ClientMessage::Initialize {
@@ -609,6 +620,7 @@ mod tests {
                 background_messages: true,
                 cwd_updates: true,
                 streaming: true,
+                thread_renames: true,
             }),
         };
         let line = serde_json::to_string(&msg).expect("initialize serializes");
@@ -619,6 +631,7 @@ mod tests {
         assert_eq!(value["capabilities"]["background_messages"], true);
         assert_eq!(value["capabilities"]["cwd_updates"], true);
         assert_eq!(value["capabilities"]["streaming"], true);
+        assert_eq!(value["capabilities"]["thread_renames"], true);
 
         // Deserializing it back keeps the capabilities (round-trip sanity).
         match serde_json::from_str::<ClientMessage>(&line).expect("round-trips") {
@@ -631,6 +644,7 @@ mod tests {
                         background_messages: true,
                         cwd_updates: true,
                         streaming: true,
+                        thread_renames: true,
                     })
                 );
             }
