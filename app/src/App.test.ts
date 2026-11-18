@@ -49,7 +49,7 @@ describe('ModelSelector', () => {
             },
           ],
         },
-        onValue: (value) => seen.push(value),
+        onValue: (value: string | undefined) => seen.push(value),
       },
     });
     flushSync();
@@ -92,11 +92,15 @@ describe('App shell (UI-level, over MockTransport)', () => {
     const instance = mount(App, { target: target() });
     flushSync();
 
-    // Mock bridge state painted in the pill once the async seed lands.
+    // Mock bridge state painted in the sidebar status bar once the async
+    // seed lands. The status bar is the single connection indicator; the
+    // old top pill is gone.
     await vi.waitFor(() => {
-      const pill = document.body.querySelector('[data-testid="connection-pill"]');
-      expect(pill?.textContent).toContain('connected');
-      expect(pill?.textContent).toContain('mock');
+      const status = document.body.querySelector('[data-testid="connection-status"]');
+      expect(status?.textContent).toContain('connected');
+      expect(status?.textContent).toContain('mock');
+      expect(status?.textContent).toContain('stdio');
+      expect(document.body.querySelector('[data-testid="connection-pill"]')).toBeNull();
     });
 
     // Chat is the landing screen and the model selector is the composer's;

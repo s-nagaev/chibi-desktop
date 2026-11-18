@@ -394,6 +394,34 @@ describe('attach lifecycle', () => {
   });
 });
 
+describe('ChatState.rename (user-initiated)', () => {
+  it('sets the override and persists the new title via thread_save', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_save', {
+        id: state.threadId, title: 'Old', createdAt: 0, updatedAt: 0, messageCount: 0,
+      })
+      // The post-save refresh reflects what the store persisted.
+      .respond('thread_list', [
+        { id: state.threadId, title: 'My rename', createdAt: 0, updatedAt: 0, messageCount: 0 },
+      ]);
+
+    await state.rename('My rename');
+    expect(state.title).toBe('My rename');
+    expect(threads.list[0]?.title).toBe('My rename');
+    const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+    expect((save?.args as { thread: StoredThread }).thread.title).toBe('My rename');
+  });
+
+  it('ignores an empty title and saves nothing', async () => {
+    const state = seededState();
+    const baseline = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    await state.rename('   ');
+    expect(state.title).toBe('New chat');
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_save').length).toBe(baseline);
+  });
+});
+
 /** `list_models` calls so far (the transport singleton outlives one test). */
 function listModelsCalls(): number {
   return mock().invocations.filter((i) => i.cmd === 'list_models').length;

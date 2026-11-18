@@ -25,3 +25,29 @@ describe('router', () => {
     expect(router.current).toBe('chat');
   });
 });
+
+describe('router deep-link anchors', () => {
+  it('parses a trailing segment into settingsAnchor and navigate() targets it', () => {
+    window.location.hash = '#/settings/theme';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    expect(router.current).toBe('settings');
+    expect(router.settingsAnchor).toBe('theme');
+
+    router.navigate('settings', 'theme');
+    expect(window.location.hash).toBe('#/settings/theme');
+    expect(router.current).toBe('settings');
+    expect(router.settingsAnchor).toBe('theme');
+    window.location.hash = '';
+  });
+
+  it('clears the anchor on a bare navigation and on unknown hashes', () => {
+    router.settingsAnchor = 'theme';
+    router.navigate('chat');
+    expect(router.settingsAnchor).toBe('');
+
+    window.location.hash = '#/nope';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    expect(router.current).toBe('chat');
+    expect(router.settingsAnchor).toBe('');
+  });
+});

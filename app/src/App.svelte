@@ -41,9 +41,6 @@
         >{item.label}</a>
       {/each}
     </nav>
-    <span class="connection-pill" data-testid="connection-pill">
-      {connection.connection.state}{connection.connection.mock ? ' (mock)' : ''}
-    </span>
   </header>
 
   {#if errors.current}
@@ -97,11 +94,6 @@
   .nav-link.active {
     color: var(--text-primary);
     background: var(--bg-elevated);
-  }
-
-  .connection-pill {
-    color: var(--text-faint);
-    font-size: var(--fs-sm);
   }
 
   .global-error {

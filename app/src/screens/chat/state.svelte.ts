@@ -327,6 +327,20 @@ export class ChatState {
     return this.sendUserMessage(prompt);
   }
 
+  /**
+   * User-initiated rename of the open thread (sidebar context menu): set the
+   * override, patch the sidebar entry in place and persist via the regular
+   * snapshot. Accepted for v1: a later agent-side `backend://thread_renamed`
+   * for the same open thread still overrides this user rename.
+   */
+  async rename(newTitle: string): Promise<void> {
+    const title = newTitle.trim();
+    if (title === '' || this.threadId === '') return;
+    this.titleOverride = title;
+    threads.applyRename(this.threadId, title);
+    await this.save();
+  }
+
   // ------------------------------------------------------------------
   // Event handlers
   // ------------------------------------------------------------------
