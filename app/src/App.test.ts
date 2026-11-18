@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import App from './App.svelte';
 import ModelSelectorHarness from './components/ModelSelectorHarness.svelte';
+import { router } from './lib/router.svelte';
 import { transport } from './transport';
 import type { MockTransport } from './transport/mock';
 
@@ -26,6 +27,18 @@ const SHELL_SETTINGS = {
   backendBin: null,
   window: { width: 1280, height: 800, maximized: false },
 };
+
+
+function resetRoute(): void {
+  window.location.hash = '#/chat';
+  window.dispatchEvent(new HashChangeEvent('hashchange'));
+  flushSync();
+}
+
+/** Let pending hashchange tasks (from earlier navigations) settle. */
+async function settle(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
 
 describe('ModelSelector', () => {
   it('renders provider groups as optgroup sections and reports the selected model id back', () => {
@@ -82,12 +95,78 @@ describe('ModelSelector', () => {
   });
 });
 
+describe('Onboarding auto-show (UI-level, over MockTransport)', () => {
+  it('walks the user to onboarding when the backend is disconnected at startup', async () => {
+    resetRoute();
+    await settle();
+    // The startup seed reports a missing/unreachable backend: the shell must
+    // open onboarding instead of the chat lane.
+    mock()
+      .respond('get_connection_state', { state: 'disconnected', detail: 'spawn failed' })
+      .respond('get_ready_info', null)
+      .respond('get_app_settings', SHELL_SETTINGS);
+
+    const instance = mount(App, { target: target() });
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="onboarding-screen"]')).not.toBeNull();
+    });
+    expect(document.body.querySelector('[data-testid="chat-screen"]')).toBeNull();
+    expect(router.current).toBe('onboarding');
+
+    unmount(instance);
+  });
+
+  it('does not yank the user off onboarding once the connection recovers', () => {
+    mock().emit('backend://connection', { state: 'disconnected' });
+    const instance = mount(App, { target: target() });
+    flushSync();
+    expect(router.current).toBe('onboarding');
+
+    // The backend comes up later: onboarding stays where it is.
+    mock().emit('backend://connection', { state: 'connected' });
+    flushSync();
+
+    expect(router.current).toBe('onboarding');
+    expect(document.body.querySelector('[data-testid="onboarding-screen"]')).not.toBeNull();
+
+    unmount(instance);
+  });
+
+  it('does not navigate to onboarding mid-session after a successful connect', async () => {
+    await settle();
+    resetRoute();
+    await settle();
+    // Connected first (the auto-show window closes), then a mid-session
+    // drop must not auto-navigate: reconnection is the shell's job.
+    mock().emit('backend://connection', { state: 'connected' });
+    const instance = mount(App, { target: target() });
+    flushSync();
+    expect(router.current).toBe('chat');
+
+    mock().emit('backend://connection', { state: 'disconnected' });
+    flushSync();
+
+    expect(router.current).toBe('chat');
+    expect(document.body.querySelector('[data-testid="chat-screen"]')).not.toBeNull();
+
+    unmount(instance);
+  });
+});
+
 describe('App shell (UI-level, over MockTransport)', () => {
   it('navigates between the three stub screens over scripted bridge state', async () => {
+    // The store singletons are shared across this file's tests: script the
+    // live connection event and a clean route before mounting (the startup
+    // seed only lands on the file's first init).
+    await settle();
+    resetRoute();
+    await settle();
     mock()
       .respond('get_connection_state', { state: 'connected', mock: true })
       .respond('get_ready_info', { protocolVersion: 1, commands: [], models: false })
-      .respond('get_app_settings', SHELL_SETTINGS);
+      .respond('get_app_settings', SHELL_SETTINGS)
+      .emit('backend://connection', { state: 'connected', mock: true });
 
     const instance = mount(App, { target: target() });
     flushSync();
