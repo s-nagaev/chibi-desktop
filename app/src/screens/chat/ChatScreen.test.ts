@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import ChatScreen from '../ChatScreen.svelte';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
-import type { ThreadMeta } from '../../transport/types';
+import type { StoredThread, ThreadMeta } from '../../transport/types';
 
 // Same conventions as App.test.ts: shared Svelte runtime + store singletons,
 // every test scripts the full seed set it depends on.
@@ -245,6 +245,218 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('groups the sidebar list by age with headers and omits empty groups', async () => {
+    const day = 86_400_000;
+    seed({
+      threadList: [
+        {
+          id: 't-today',
+          title: 'Fresh chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+        {
+          id: 't-week',
+          title: 'Midweek chat',
+          createdAt: 0,
+          updatedAt: Date.now() - 3 * day,
+          messageCount: 2,
+        },
+        {
+          id: 't-older',
+          title: 'Ancient chat',
+          createdAt: 0,
+          updatedAt: Date.now() - 30 * day,
+          messageCount: 3,
+        },
+      ],
+    });
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(3);
+    });
+    const headers = [...document.body.querySelectorAll('.thread-group')].map(
+      (n) => n.textContent?.trim(),
+    );
+    expect(headers).toEqual(['Today', 'Previous 7 days', 'Older']);
+    // A group with no threads renders no header at all.
+    expect(headers).not.toContain('Yesterday');
+    // Each row sits in the group section under its own heading.
+    const sections = document.body.querySelectorAll('.thread-group-items');
+    expect(sections[0]?.textContent).toContain('Fresh chat');
+    expect(sections[1]?.textContent).toContain('Midweek chat');
+    expect(sections[2]?.textContent).toContain('Ancient chat');
+
+    unmount(instance);
+  });
+
+  it('opens a grouped older thread and highlights it as active', async () => {
+    const day = 86_400_000;
+    seed({
+      threadList: [
+        {
+          id: 't-today',
+          title: 'Fresh chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+        {
+          id: 't-older',
+          title: 'Ancient chat',
+          createdAt: 0,
+          updatedAt: Date.now() - 30 * day,
+          messageCount: 2,
+        },
+      ],
+    });
+    mock()
+      .respond('thread_load', {
+        id: 't-older',
+        title: 'Ancient chat',
+        messages: [{ id: 'm1', role: 'user', content: 'ancient question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+
+    const olderRow = [...document.body.querySelectorAll('[data-testid="thread-item"]')].find(
+      (n) => n.textContent?.includes('Ancient chat'),
+    ) as HTMLButtonElement;
+    olderRow.click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Ancient chat',
+      );
+      expect(
+        [...document.body.querySelectorAll('[data-testid="msg-user"]')].some((n) =>
+          n.textContent?.includes('ancient question'),
+        ),
+      ).toBe(true);
+      // The clicked grouped row carries the active highlight.
+      expect(olderRow.closest('.thread')?.classList.contains('active')).toBe(true);
+    });
+
+    unmount(instance);
+  });
+
+  it('renames a thread inside a non-today group', async () => {
+    const day = 86_400_000;
+    seed({
+      threadList: [
+        {
+          id: 't-older',
+          title: 'Ancient chat',
+          createdAt: 0,
+          updatedAt: Date.now() - 30 * day,
+          messageCount: 1,
+        },
+      ],
+    });
+    mock()
+      .respond('thread_load', {
+        id: 't-older',
+        title: 'Ancient chat',
+        messages: [{ id: 'm1', role: 'user', content: 'ancient question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(1);
+    });
+
+    // The row lives in the 'Older' section; the context-menu rename must work
+    // from a grouped row exactly as it did from the flat list.
+    expect(document.body.querySelector('.thread-group')?.textContent?.trim()).toBe('Older');
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    (
+      document.body.querySelector('[data-testid="thread-rename-action"]') as HTMLButtonElement
+    ).click();
+    flushSync();
+    const input = document.body.querySelector(
+      '[data-testid="thread-rename-input"]',
+    ) as HTMLInputElement;
+    expect(input.value).toBe('Ancient chat');
+    input.value = 'Renamed ancient';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    mock().respond('thread_list', [
+      {
+        id: 't-older',
+        title: 'Renamed ancient',
+        createdAt: 0,
+        updatedAt: Date.now() - 30 * day,
+        messageCount: 1,
+      },
+    ]);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+        'Renamed ancient',
+      );
+      // The row stays in its group after the refresh.
+      expect(document.body.querySelector('.thread-group')?.textContent?.trim()).toBe('Older');
+    });
+
+    unmount(instance);
+  });
+
+  it('always renders the context meter, showing 0k before the first response', () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+
+    const meter = document.body.querySelector('[data-testid="context-meter"]');
+    expect(meter).not.toBeNull();
+    expect(meter?.textContent?.replace(/\s+/g, ' ').trim()).toBe('0k');
+
+    unmount(instance);
+  });
+
+  it('shows the real usage and context window in the meter after a result', async () => {
+    seed();
+    mock()
+      .respond('send_request', { requestId: 'r-meter' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    type('measure me');
+    sendCurrent();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+    const threadId = currentThreadId();
+
+    mock().emit('backend://result', {
+      requestId: 'r-meter',
+      threadId,
+      content: 'done',
+      usage: { inputTokens: 23_000, outputTokens: 120, contextWindow: 200_000 },
+    });
+    await vi.waitFor(() => {
+      expect(
+        document.body
+          .querySelector('[data-testid="context-meter"]')
+          ?.textContent?.replace(/\s+/g, ' ')
+          .trim(),
+      ).toBe('23k / 200k context');
+    });
+
+    unmount(instance);
+  });
+
   it('sends a prompt, renders streaming state and the final answer', async () => {
     seed();
     mock()
@@ -480,6 +692,11 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     // the sidebar update is observable.
     mock().respond('thread_list', []);
     (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+    flushSync();
+    // The first click only opens the confirmation dialog.
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(0);
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
     await vi.waitFor(() => {
       const deletes = mock().invocations.filter((i) => i.cmd === 'thread_delete');
       expect(deletes.length).toBe(1);
@@ -519,9 +736,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     flushSync();
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="thread-item"]')).not.toBeNull();
-    });
-    (document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement).click();
-    await vi.waitFor(() => {
+      // The startup auto-open has loaded the thread already.
       expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
         'Active chat',
       );
@@ -530,6 +745,9 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     mock().respond('thread_list', []);
     const delBaseline = mock().invocations.filter((i) => i.cmd === 'thread_delete').length;
     (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
     await vi.waitFor(() => {
       const deletes = mock().invocations.filter((i) => i.cmd === 'thread_delete');
       expect(deletes.length).toBe(delBaseline + 1);
@@ -538,6 +756,216 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
         'New chat',
       );
       expect(document.body.querySelector('[data-testid="chat-empty"]')).not.toBeNull();
+    });
+
+    unmount(instance);
+  });
+
+  it('requires confirmation before deleting and cancel aborts the delete', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-cancel',
+          title: 'Cancel me',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ],
+    });
+    // thread_delete is intentionally NOT scripted: if any path reaches the
+    // transport, the mock rejects and the row must stay. invocations is a
+    // file-wide singleton, so assert against a baseline, not zero.
+    const delBaseline = mock().invocations.filter((i) => i.cmd === 'thread_delete').length;
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+        'Cancel me',
+      );
+    });
+
+    const openDialog = (): HTMLElement => {
+      (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+      flushSync();
+      return document.body.querySelector('[data-testid="confirm-dialog"]') as HTMLElement;
+    };
+
+    // The delete click opens the modal with the thread title; the transport
+    // is untouched.
+    const dialog = openDialog();
+    expect(dialog.textContent).toContain('Cancel me');
+    expect(dialog.textContent).toContain('cannot be undone');
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    // The safe action takes focus on open.
+    expect(document.activeElement).toBe(
+      document.body.querySelector('[data-testid="confirm-cancel"]'),
+    );
+
+    // Cancel closes the dialog, the thread stays.
+    (document.body.querySelector('[data-testid="confirm-cancel"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+      'Cancel me',
+    );
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    // Escape also closes the dialog.
+    expect(openDialog()).not.toBeNull();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    // A backdrop click closes the dialog too.
+    expect(openDialog()).not.toBeNull();
+    (document.body.querySelector('[data-testid="confirm-dialog"]') as HTMLElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    // Confirm then deletes the thread.
+    mock().respond('thread_delete', true);
+    mock().respond('thread_list', []);
+    openDialog();
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      const deletes = mock().invocations.filter((i) => i.cmd === 'thread_delete');
+      expect(deletes.length).toBe(delBaseline + 1);
+      expect((deletes[deletes.length - 1].args as { threadId: string }).threadId).toBe('t-cancel');
+      expect(document.body.querySelector('[data-testid="thread-item"]')).toBeNull();
+    });
+
+    unmount(instance);
+  });
+
+  it('keeps the dialog open on clicks inside the card and exposes the full title', async () => {
+    const longTitle = 'A very long thread title that must truncate inside the dialog card';
+    seed({
+      threadList: [
+        {
+          id: 't-long',
+          title: longTitle,
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ],
+    });
+    const delBaseline = mock().invocations.filter((i) => i.cmd === 'thread_delete').length;
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+        longTitle,
+      );
+    });
+
+    (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
+
+    // The quoted title is truncated visually but carries the full text in a
+    // title attribute for hover/assistive access.
+    const quoted = document.body.querySelector('.del-title') as HTMLElement;
+    expect(quoted.textContent).toContain(longTitle);
+    expect(quoted.getAttribute('title')).toBe(longTitle);
+
+    // A click inside the card (not on the backdrop itself) must not close
+    // the dialog nor reach the transport.
+    (document.body.querySelector('.dialog') as HTMLElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    unmount(instance);
+  });
+
+  it('targets the dialog at the clicked thread and re-targets on a second delete click', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-a',
+          title: 'First chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+        {
+          id: 't-b',
+          title: 'Second chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ],
+    });
+    const delBaseline = mock().invocations.filter((i) => i.cmd === 'thread_delete').length;
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+
+    // The dialog names the thread whose delete button was clicked.
+    const deletes = document.body.querySelectorAll('[data-testid="thread-delete"]');
+    (deletes[0] as HTMLButtonElement).click();
+    flushSync();
+    let dialog = document.body.querySelector('[data-testid="confirm-dialog"]');
+    expect(dialog?.textContent).toContain('First chat');
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    // Clicking delete on the other row re-targets the dialog; only one
+    // dialog exists at a time.
+    (deletes[1] as HTMLButtonElement).click();
+    flushSync();
+    dialog = document.body.querySelector('[data-testid="confirm-dialog"]');
+    expect(dialog?.textContent).toContain('Second chat');
+    expect(dialog?.textContent).not.toContain('First chat');
+    expect(document.body.querySelectorAll('[data-testid="confirm-dialog"]').length).toBe(1);
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    unmount(instance);
+  });
+
+  it('deletes the thread only after the confirm click', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-arm',
+          title: 'Armed chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ],
+    });
+    mock().respond('thread_delete', true);
+
+    const delBaseline = mock().invocations.filter((i) => i.cmd === 'thread_delete').length;
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+        'Armed chat',
+      );
+    });
+
+    (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    // Script the post-delete refresh AFTER the seeded list was consumed, so
+    // the sidebar emptying stays observable.
+    mock().respond('thread_list', []);
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      const calls = mock().invocations.filter((i) => i.cmd === 'thread_delete');
+      expect(calls.length).toBe(delBaseline + 1);
+      expect((calls[calls.length - 1].args as { threadId: string }).threadId).toBe('t-arm');
+      expect(document.body.querySelector('[data-testid="thread-item"]')).toBeNull();
     });
 
     unmount(instance);
@@ -679,37 +1107,58 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     seed({
       threadList: [
         {
+          id: 't-recent',
+          title: 'Recent chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+        {
           id: 't-long',
           title: 'Long chat',
           createdAt: 0,
-          updatedAt: Date.now(),
-          messageCount: 2,
+          updatedAt: 1,
+          messageCount: 3,
         },
       ],
     });
     mock()
-      .respond('thread_load', {
-        id: 't-long',
-        title: 'Long chat',
-        messages: [
-          { id: 'm1', role: 'user', content: 'first question' },
-          { id: 'm2', role: 'assistant', content: 'first answer' },
-          { id: 'm3', role: 'user', content: 'last question' },
-        ],
-        lastModel: null,
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        // The startup auto-open consumes the newest thread (t-recent); the
+        // sidebar click below switches to the older, longer one.
+        return id === 't-long'
+          ? {
+              id: 't-long',
+              title: 'Long chat',
+              messages: [
+                { id: 'm1', role: 'user', content: 'first question' },
+                { id: 'm2', role: 'assistant', content: 'first answer' },
+                { id: 'm3', role: 'user', content: 'last question' },
+              ],
+              lastModel: null,
+            }
+          : {
+              id: 't-recent',
+              title: 'Recent chat',
+              messages: [{ id: 'm0', role: 'user', content: 'recent question' }],
+              lastModel: null,
+            };
       })
       .respond('get_cwd', undefined);
 
     const instance = mount(ChatScreen, { target: target() });
-    flushSync();
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-testid="thread-item"]')).not.toBeNull();
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Recent chat',
+      );
     });
     const box = conversationBox();
     box.setContent(2000);
     box.scrollTo(0);
 
-    (document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement).click();
+    const items = document.body.querySelectorAll('[data-testid="thread-item"]');
+    (items[1] as HTMLButtonElement).click();
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
         'Long chat',
@@ -718,6 +1167,462 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     flushSync();
 
     expect(box.top()).toBe(2000);
+    unmount(instance);
+  });
+
+  /** Right-click on a sidebar row: the shared context-menu entry point. */
+  function openContextMenu(row: Element): void {
+    row.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 12, clientY: 30 }),
+    );
+    flushSync();
+  }
+
+  it('renames the open thread from the context menu through the chat state', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-ren',
+          title: 'Old title',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 2,
+        },
+      ],
+    });
+    mock()
+      .respond('thread_load', {
+        id: 't-ren',
+        title: 'Old title',
+        messages: [{ id: 'm1', role: 'user', content: 'question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined)
+      .respond('thread_save', {
+        id: 't-ren',
+        title: 'Old title',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 2,
+      });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+        'Old title',
+      );
+      // The startup auto-open has loaded the thread already.
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Old title',
+      );
+    });
+
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    expect(document.body.querySelector('[data-testid="thread-context-menu"]')).not.toBeNull();
+    (document.body.querySelector('[data-testid="thread-rename-action"]') as HTMLButtonElement).click();
+    flushSync();
+
+    const input = document.body.querySelector(
+      '[data-testid="thread-rename-input"]',
+    ) as HTMLInputElement;
+    expect(input).not.toBeNull();
+    expect(input.value).toBe('Old title');
+    input.value = 'My rename';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    // The post-rename refresh must return the new title (the save is about
+    // to trigger it).
+    mock().respond('thread_list', [
+      {
+        id: 't-ren',
+        title: 'My rename',
+        createdAt: 0,
+        updatedAt: Date.now(),
+        messageCount: 2,
+      },
+    ]);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+    await vi.waitFor(() => {
+      const saves = mock().invocations.filter((i) => i.cmd === 'thread_save');
+      expect(
+        (saves[saves.length - 1].args as { thread: { id: string; title: string } }).thread,
+      ).toMatchObject({ id: 't-ren', title: 'My rename' });
+      expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+        'My rename',
+      );
+      expect(document.body.querySelector('[data-testid="thread-rename-input"]')).toBeNull();
+    });
+
+    unmount(instance);
+  });
+
+  it('renames a non-current thread through a load-mutate-save round-trip', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-open',
+          title: 'Open chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 2,
+        },
+        {
+          id: 't-far',
+          title: 'Far chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ],
+    });
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        return id === 't-open'
+          ? {
+              id: 't-open',
+              title: 'Open chat',
+              messages: [{ id: 'm1', role: 'user', content: 'open question' }],
+              lastModel: null,
+            }
+          : {
+              id: 't-far',
+              title: 'Far chat',
+              messages: [{ id: 'm1', role: 'user', content: 'far question' }],
+              lastModel: null,
+            };
+      })
+      .respond('get_cwd', undefined)
+      .respond('thread_save', {
+        id: 't-far',
+        title: 'Far chat',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 1,
+      });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+    (document.body.querySelectorAll('[data-testid="thread-item"]')[0] as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Open chat',
+      );
+    });
+
+    // Rename the row that is NOT open.
+    openContextMenu(document.body.querySelectorAll('[data-testid="thread-item"]')[1]);
+    (document.body.querySelector('[data-testid="thread-rename-action"]') as HTMLButtonElement).click();
+    flushSync();
+    const input = document.body.querySelector(
+      '[data-testid="thread-rename-input"]',
+    ) as HTMLInputElement;
+    expect(input.value).toBe('Far chat');
+    input.value = 'Far chat renamed';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    mock().respond('thread_list', [
+      {
+        id: 't-open',
+        title: 'Open chat',
+        createdAt: 0,
+        updatedAt: Date.now(),
+        messageCount: 2,
+      },
+      {
+        id: 't-far',
+        title: 'Far chat renamed',
+        createdAt: 0,
+        updatedAt: Date.now(),
+        messageCount: 1,
+      },
+    ]);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+    await vi.waitFor(() => {
+      // The round-trip: load carried the untouched snapshot, save only the title.
+      const loads = mock().invocations.filter((i) => i.cmd === 'thread_load');
+      expect((loads[loads.length - 1].args as { threadId: string }).threadId).toBe('t-far');
+      const saves = mock().invocations.filter((i) => i.cmd === 'thread_save');
+      const saved = (saves[saves.length - 1].args as { thread: StoredThread }).thread;
+      expect(saved.id).toBe('t-far');
+      expect(saved.title).toBe('Far chat renamed');
+      expect(saved.messages.map((m) => m.content)).toEqual(['far question']);
+      // The sidebar shows the effective title; the open row is untouched.
+      const items = [...document.body.querySelectorAll('[data-testid="thread-item"]')];
+      expect(items[1]?.textContent).toContain('Far chat renamed');
+      expect(items[0]?.textContent).toContain('Open chat');
+    });
+
+    unmount(instance);
+  });
+
+  it('saves the inline rename on blur', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-blur',
+          title: 'Blur chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ],
+    });
+    mock()
+      .respond('thread_load', {
+        id: 't-blur',
+        title: 'Blur chat',
+        messages: [{ id: 'm1', role: 'user', content: 'blur question' }],
+        lastModel: null,
+      })
+      .respond('thread_save', {
+        id: 't-blur',
+        title: 'Blur chat',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 1,
+      })
+      .respond('thread_list', [
+        {
+          id: 't-blur',
+          title: 'Blur chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ]);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+        'Blur chat',
+      );
+      // The startup auto-open has loaded the thread already.
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Blur chat',
+      );
+    });
+    const saveBaseline = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    (document.body.querySelector('[data-testid="thread-rename-action"]') as HTMLButtonElement).click();
+    flushSync();
+    const input = document.body.querySelector(
+      '[data-testid="thread-rename-input"]',
+    ) as HTMLInputElement;
+    input.value = 'Blur chat saved';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    // The post-rename refresh must return the new title (the save is about
+    // to trigger it).
+    mock().respond('thread_list', [
+      {
+        id: 't-blur',
+        title: 'Blur chat saved',
+        createdAt: 0,
+        updatedAt: Date.now(),
+        messageCount: 1,
+      },
+    ]);
+    input.dispatchEvent(new Event('blur'));
+
+    await vi.waitFor(() => {
+      const saves = mock().invocations.filter((i) => i.cmd === 'thread_save');
+      expect(saves.length).toBe(saveBaseline + 1);
+      expect(
+        (saves[saves.length - 1].args as { thread: { title: string } }).thread.title,
+      ).toBe('Blur chat saved');
+      expect(document.body.querySelector('[data-testid="thread-rename-input"]')).toBeNull();
+    });
+
+    unmount(instance);
+  });
+
+  it('cancels the inline rename on Escape without persisting', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-esc',
+          title: 'Escape chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ],
+    });
+    // Open the thread first so the rename targets the CURRENT thread: if
+    // Escape were wired to commit, chat.rename() would persist through
+    // thread_save and the count assertion below would fail. (A non-open
+    // thread would hit the load round-trip, whose unscripted load rejection
+    // is swallowed and hides the mutation.)
+    mock()
+      .respond('thread_load', {
+        id: 't-esc',
+        title: 'Escape chat',
+        messages: [{ id: 'm1', role: 'user', content: 'escape question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined)
+      .respond('thread_save', {
+        id: 't-esc',
+        title: 'Escape chat',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 1,
+      });
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+        'Escape chat',
+      );
+      // The startup auto-open has loaded the thread already.
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Escape chat',
+      );
+    });
+    const saveBaseline = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    (document.body.querySelector('[data-testid="thread-rename-action"]') as HTMLButtonElement).click();
+    flushSync();
+    const input = document.body.querySelector(
+      '[data-testid="thread-rename-input"]',
+    ) as HTMLInputElement;
+    expect(input.value).toBe('Escape chat');
+    input.value = 'should not stick';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    flushSync();
+
+    expect(document.body.querySelector('[data-testid="thread-rename-input"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+      'Escape chat',
+    );
+    await vi.waitFor(() => {
+      expect(mock().invocations.filter((i) => i.cmd === 'thread_save')).toHaveLength(saveBaseline);
+    });
+
+    unmount(instance);
+  });
+
+  it('still applies a backend agent rename to the sidebar', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-agent',
+          title: 'Seed title',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ],
+    });
+    mock()
+      .respond('thread_load', {
+        id: 't-agent',
+        title: 'Seed title',
+        messages: [{ id: 'm1', role: 'user', content: 'agent question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+        'Seed title',
+      );
+      // The startup auto-open has loaded the thread already.
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Seed title',
+      );
+    });
+
+    mock().emit('backend://thread_renamed', { threadId: 't-agent', name: 'Agent name' });
+    flushSync();
+    expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+      'Agent name',
+    );
+    expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+      'Agent name',
+    );
+
+    unmount(instance);
+  });
+});
+
+describe('ChatScreen startup: open the most recent thread', () => {
+  it('opens the newest saved thread automatically at startup', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-newest',
+          title: 'Newest chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 2,
+        },
+        {
+          id: 't-older',
+          title: 'Older chat',
+          createdAt: 0,
+          updatedAt: 1,
+          messageCount: 1,
+        },
+      ],
+    });
+    mock()
+      .respond('thread_load', {
+        id: 't-newest',
+        title: 'Newest chat',
+        messages: [{ id: 'm1', role: 'user', content: 'recent question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Newest chat',
+      );
+      expect(document.body.querySelector('[data-testid="chat-empty"]')).toBeNull();
+      expect(document.body.querySelector('[data-testid="msg-user"]')?.textContent).toContain(
+        'recent question',
+      );
+    });
+    const load = mock().invocations.filter((i) => i.cmd === 'thread_load').pop();
+    expect((load?.args as { threadId: string }).threadId).toBe('t-newest');
+
+    unmount(instance);
+  });
+
+  it('stays on the blank new chat when there are no saved threads', async () => {
+    seed();
+    // The invocations log is a file-wide singleton: assert against a baseline.
+    const loadBaseline = mock().invocations.filter((i) => i.cmd === 'thread_load').length;
+    const instance = mount(ChatScreen, { target: target() });
+    // The startup refresh has settled (the sidebar shows no threads) without
+    // ever reaching for a snapshot.
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('.thread-empty')?.textContent).toContain(
+        'No saved threads yet.',
+      );
+    });
+    expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+      'New chat',
+    );
+    expect(document.body.querySelector('[data-testid="chat-empty"]')).not.toBeNull();
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_load')).toHaveLength(loadBaseline);
+
     unmount(instance);
   });
 });

@@ -92,7 +92,7 @@ export class ChatState {
    * survive reload/restart.
    */
   private titleOverride = $state<string | null>(null);
-  /** Last `result` usage, for the context meter. */
+  /** Last `result` usage, for the context meter. Restored in `openThread`. */
   lastUsage = $state<UsageWire | null>(null);
   inFlight = $state(false);
 
@@ -199,7 +199,16 @@ export class ChatState {
     }));
     this.model = stored.lastModel ?? undefined;
     this.cwd = null;
-    this.lastUsage = null;
+    // The snapshot's usage is the meter's persisted view (kept in sync by
+    // `save`): reopening a thread shows its real context usage, not 0k.
+    const storedUsage = stored.lastUsage;
+    this.lastUsage = storedUsage
+      ? {
+          inputTokens: storedUsage.inputTokens,
+          outputTokens: storedUsage.outputTokens,
+          contextWindow: storedUsage.contextWindow ?? undefined,
+        }
+      : null;
     this.resetRequestState();
     // The stored title is the persisted view of the override (the getter
     // prefers it), so restoring it keeps backend renames across restarts.
@@ -207,6 +216,31 @@ export class ChatState {
     // The answer arrives as `backend://cwd_update`, not as the call's value;
     // a failed probe is best effort (the chip simply stays hidden).
     this.client.invoke('get_cwd', { threadId: id }).catch(() => {});
+  }
+
+  /**
+   * Startup open (ChatScreen's mount, once per launch): load the most
+   * recently updated thread instead of the blank new-chat state. Best
+   * effort — an empty list, a failed refresh or a failed load all leave the
+   * blank new chat. The blank state is re-checked after the refresh await,
+   * so a prompt the user already sent before the list settles is never
+   * clobbered.
+   */
+  async openMostRecentThread(): Promise<void> {
+    if (this.threadId !== '' || this.messages.length > 0) return;
+    try {
+      await threads.refresh();
+    } catch {
+      return;
+    }
+    if (this.threadId !== '' || this.messages.length > 0) return;
+    const newest = threads.list[0];
+    if (!newest) return;
+    try {
+      await this.openThread(newest.id);
+    } catch {
+      // A broken snapshot stays blank rather than taking down the startup.
+    }
   }
 
   /** Local `/clear`: abandon the conversation, the next turn starts fresh. */
@@ -325,6 +359,20 @@ export class ChatState {
     this.lostPrompt = null;
     this.lostCount = 0;
     return this.sendUserMessage(prompt);
+  }
+
+  /**
+   * User-initiated rename of the open thread (sidebar context menu): set the
+   * override, patch the sidebar entry in place and persist via the regular
+   * snapshot. Accepted for v1: a later agent-side `backend://thread_renamed`
+   * for the same open thread still overrides this user rename.
+   */
+  async rename(newTitle: string): Promise<void> {
+    const title = newTitle.trim();
+    if (title === '' || this.threadId === '') return;
+    this.titleOverride = title;
+    threads.applyRename(this.threadId, title);
+    await this.save();
   }
 
   // ------------------------------------------------------------------
@@ -524,7 +572,13 @@ export class ChatState {
         .filter((m) => !m.streaming)
         .map((m) => this.toStoredMessage(m)),
       lastModel: this.model ?? null,
-      lastUsage: null,
+      lastUsage: this.lastUsage
+        ? {
+            inputTokens: this.lastUsage.inputTokens,
+            outputTokens: this.lastUsage.outputTokens,
+            contextWindow: this.lastUsage.contextWindow ?? null,
+          }
+        : null,
     };
     try {
       await threads.save(stored);

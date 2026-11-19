@@ -1,0 +1,150 @@
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import StatusBar from './StatusBar.svelte';
+import { router } from '../../lib/router.svelte';
+import { appSettings } from '../../stores/settings.svelte';
+import { transport } from '../../transport';
+import type { MockTransport } from '../../transport/mock';
+import type { AppSettings } from '../../transport/types';
+
+// Same conventions as App.test.ts: shared Svelte runtime + store singletons;
+// every test scripts the seed set it depends on.
+const mock = () => transport as MockTransport;
+
+function target(): HTMLElement {
+  document.body.innerHTML = '';
+  const div = document.createElement('div');
+  document.body.appendChild(div);
+  return div;
+}
+
+const SEED_SETTINGS: AppSettings = {
+  theme: 'claude',
+  fontSize: 14,
+  fontFamily: 'system',
+  backendBin: null,
+  window: { width: 1280, height: 800, maximized: false },
+};
+
+function seedSettings(): void {
+  mock()
+    .respond('get_app_settings', SEED_SETTINGS)
+    .respondWith('set_app_settings', (args) => (args as { settings: AppSettings }).settings)
+    .respond('app_version', '0.1.0');
+}
+
+function btn(testid: string): HTMLButtonElement {
+  return document.body.querySelector(`[data-testid="${testid}"]`) as HTMLButtonElement;
+}
+
+function click(testid: string): void {
+  btn(testid).click();
+  flushSync();
+}
+
+afterEach(() => {
+  window.location.hash = '#/chat';
+  window.dispatchEvent(new HashChangeEvent('hashchange'));
+  flushSync();
+});
+
+describe('StatusBar controls', () => {
+  it('theme picker lists all six themes, marks the current one and persists the pick', async () => {
+    seedSettings();
+    await appSettings.init();
+    const instance = mount(StatusBar, { target: target() });
+    flushSync();
+
+    expect(document.body.querySelector('[data-testid="theme-popover"]')).toBeNull();
+    click('status-theme-btn');
+
+    const popover = document.body.querySelector('[data-testid="theme-popover"]');
+    expect(popover).not.toBeNull();
+    const options = popover?.querySelectorAll('[role="menuitemradio"]');
+    expect(options?.length).toBe(6);
+    expect(
+      Array.from(options ?? []).map((o) => o.querySelector('span.label')?.textContent?.trim()),
+    ).toEqual(['Claude', 'Light', 'Tokyo Night', 'Github Dark', 'Dracula', 'Monokai']);
+
+    // Each option carries a swatch rendered in that theme's own colors
+    // (jsdom serializes inline styles to rgb()).
+    const swatch = document.body.querySelector('[data-testid="theme-option-claude"] .swatch') as HTMLElement;
+    expect(swatch?.getAttribute('style')).toContain('rgb(27, 25, 23)');
+    const swatchDot = swatch?.querySelector('.swatch-dot') as HTMLElement;
+    expect(swatchDot?.getAttribute('style')).toContain('rgb(217, 119, 87)');
+
+    // Current theme highlighted (aria-checked + selected class).
+    const current = document.body.querySelector('[data-testid="theme-option-claude"]');
+    expect(current?.getAttribute('aria-checked')).toBe('true');
+    expect(current?.classList.contains('selected')).toBe(true);
+    expect(document.body.querySelector('[data-testid="theme-option-light"]')?.getAttribute('aria-checked')).toBe(
+      'false',
+    );
+
+    click('theme-option-tokyo-night');
+
+    // save() round-trips through the transport; wait for the store to adopt
+    // the normalized document before asserting.
+    await vi.waitFor(() => expect(appSettings.settings?.theme).toBe('tokyo-night'));
+
+    const save = mock().invocations.filter((i) => i.cmd === 'set_app_settings').pop();
+    expect((save?.args as { settings: AppSettings }).settings.theme).toBe('tokyo-night');
+    expect(appSettings.settings?.theme).toBe('tokyo-night');
+    // The picker closes after a pick; the document theme applied immediately.
+    expect(document.body.querySelector('[data-testid="theme-popover"]')).toBeNull();
+    expect(document.documentElement.getAttribute('data-theme')).toBe('tokyo-night');
+
+    unmount(instance);
+    // Restore the store for later tests (seeded script is still in place).
+    await appSettings.save({ ...SEED_SETTINGS });
+  });
+
+  it('gear icon navigates to the settings theme deep-link', () => {
+    seedSettings();
+    const instance = mount(StatusBar, { target: target() });
+    flushSync();
+
+    click('status-settings-btn');
+
+    expect(window.location.hash).toBe('#/settings/theme');
+    expect(router.current).toBe('settings');
+    expect(router.settingsAnchor).toBe('theme');
+
+    unmount(instance);
+  });
+
+  it('info button navigates to the onboarding screen', () => {
+    seedSettings();
+    const instance = mount(StatusBar, { target: target() });
+    flushSync();
+
+    click('status-onboarding-btn');
+
+    expect(window.location.hash).toBe('#/onboarding');
+    expect(router.current).toBe('onboarding');
+
+    unmount(instance);
+  });
+
+  it('keeps a single popover open and closes it on an outside pointerdown', () => {
+    seedSettings();
+    const instance = mount(StatusBar, { target: target() });
+    flushSync();
+
+    click('status-theme-btn');
+    expect(document.body.querySelector('[data-testid="theme-popover"]')).not.toBeNull();
+
+    // The popover toggles closed on a second click of the same button.
+    click('status-theme-btn');
+    expect(document.body.querySelector('[data-testid="theme-popover"]')).toBeNull();
+
+    // A pointerdown outside the status-right container closes it.
+    click('status-theme-btn');
+    document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    flushSync();
+    expect(document.body.querySelector('[data-testid="theme-popover"]')).toBeNull();
+
+    unmount(instance);
+  });
+});

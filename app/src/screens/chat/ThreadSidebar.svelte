@@ -1,14 +1,18 @@
 <script lang="ts">
   /**
    * Thread sidebar (mockup `.sidebar`): list from the threads store, day
-   * grouping, new chat, open and delete. The store owns persistence CRUD;
-   * this component only calls it.
+   * grouping, new chat, open, delete (modal confirm) and rename (context
+   * menu + inline edit). The store owns persistence CRUD; this component
+   * only calls it.
    */
   import { onMount } from 'svelte';
 
+  import ConfirmDialog from '../../components/ConfirmDialog.svelte';
+  import { groupThreadsByAge } from '../../stores/groupThreads';
   import { threads } from '../../stores/threads.svelte';
   import type { ThreadMeta } from '../../transport/types';
   import type { ChatState } from './state.svelte';
+  import StatusBar from './StatusBar.svelte';
 
   let { chat }: { chat: ChatState } = $props();
 
@@ -18,39 +22,30 @@
     threads.refresh().catch(() => {});
   });
 
-  interface Group {
-    label: string;
-    items: ThreadMeta[];
-  }
-
-  const groups = $derived.by<Group[]>(() => {
-    const today = startOfDay(Date.now());
-    const yesterday = today - 86_400_000;
-    const buckets: Record<string, ThreadMeta[]> = { Today: [], Yesterday: [], Earlier: [] };
-    for (const thread of threads.list) {
-      const key = thread.updatedAt >= today
-        ? 'Today'
-        : thread.updatedAt >= yesterday
-          ? 'Yesterday'
-          : 'Earlier';
-      buckets[key].push(thread);
-    }
-    return (['Today', 'Yesterday', 'Earlier'] as const)
-      .map((label) => ({ label, items: buckets[label] }))
-      .filter((group) => group.items.length > 0);
-  });
-
-  function startOfDay(ts: number): number {
-    const d = new Date(ts);
-    d.setHours(0, 0, 0, 0);
-    return d.getTime();
-  }
+  /** Pure grouping lives in `stores/groupThreads.ts`; re-derives when the store list changes. */
+  const groups = $derived(groupThreadsByAge(threads.list));
 
   async function open(id: string): Promise<void> {
     await chat.openThread(id);
   }
 
-  async function remove(id: string): Promise<void> {
+  // --- Delete confirmation (modal) -----------------------------------------
+
+  let pendingDelete = $state<ThreadMeta | null>(null);
+
+  function askDelete(thread: ThreadMeta): void {
+    closeMenu();
+    pendingDelete = thread;
+  }
+
+  function cancelDelete(): void {
+    pendingDelete = null;
+  }
+
+  async function remove(): Promise<void> {
+    const id = pendingDelete?.id;
+    pendingDelete = null;
+    if (id === undefined) return;
     try {
       await threads.delete(id);
     } catch {
@@ -60,11 +55,86 @@
     if (chat.threadId === id) chat.newThread();
   }
 
+  // --- Context menu + inline rename ---------------------------------------
+
+  let menuFor = $state<ThreadMeta | null>(null);
+  let menuX = $state(0);
+  let menuY = $state(0);
+  let editingId = $state<string | null>(null);
+  let editValue = $state('');
+
+  function openMenu(thread: ThreadMeta, event: MouseEvent): void {
+    menuFor = thread;
+    menuX = event.clientX;
+    menuY = event.clientY;
+  }
+
+  function closeMenu(): void {
+    menuFor = null;
+  }
+
+  function startRename(thread: ThreadMeta): void {
+    closeMenu();
+    editingId = thread.id;
+    editValue = effectiveTitle(thread);
+  }
+
+  function cancelRename(): void {
+    editingId = null;
+  }
+
+  /**
+   * The visible title of a row: the open thread follows the chat state
+   * (override-aware), every other row the store entry.
+   */
+  function effectiveTitle(thread: ThreadMeta): string {
+    return thread.id === chat.threadId ? chat.title : thread.title;
+  }
+
+  async function commitRename(id: string): Promise<void> {
+    // Enter already committed (the input unmounted): the trailing blur of the
+    // removal must be a no-op.
+    if (editingId !== id) return;
+    editingId = null;
+    const thread = threads.list.find((t) => t.id === id);
+    const title = editValue.trim();
+    if (!thread || title === '' || title === effectiveTitle(thread)) return;
+    if (id === chat.threadId) {
+      await chat.rename(title);
+      return;
+    }
+    try {
+      const stored = await threads.load(id);
+      await threads.save({ ...stored, title });
+    } catch {
+      // Transport failure keeps the previous title; nothing to undo locally.
+    }
+  }
+
+  /** jsdom has no real focus events: focus and select on mount. */
+  function autofocus(node: HTMLInputElement): void {
+    node.focus();
+    node.select();
+  }
+
   function meta(thread: ThreadMeta): string {
     const model = thread.lastModel ? ` \u00b7 ${thread.lastModel}` : '';
     return `${thread.messageCount} messages${model}`;
   }
 </script>
+
+<svelte:window
+  onpointerdown={(event) => {
+    const target = event.target as Element | null;
+    if (menuFor !== null && !target?.closest('[data-thread-menu]')) {
+      menuFor = null;
+    }
+  }}
+  onkeydown={(event) => {
+    if (event.key !== 'Escape' || editingId !== null) return;
+    menuFor = null;
+  }}
+/>
 
 <aside class="sidebar" aria-label="Threads">
   <div class="sidebar-header">
@@ -78,32 +148,90 @@
   </button>
 
   <nav class="thread-scroll">
-    {#each groups as group (group.label)}
-      <div class="thread-group">{group.label}</div>
-      {#each group.items as thread (thread.id)}
-        <div class="thread" class:active={thread.id === chat.threadId}>
-          <button type="button" class="thread-open" onclick={() => open(thread.id)} data-testid="thread-item">
-            <span class="t-title">{thread.title}</span>
-            <span class="t-meta">{meta(thread)}</span>
-          </button>
-          <button
-            type="button"
-            class="thread-delete"
-            title="Delete thread"
-            aria-label="Delete thread {thread.title}"
-            onclick={() => remove(thread.id)}
-            data-testid="thread-delete"
-          >
-            <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-          </button>
-        </div>
-      {/each}
+    {#each groups as group (group.key)}
+      <div class="thread-group" id="thread-group-{group.key}">{group.label}</div>
+      <div class="thread-group-items" role="group" aria-labelledby="thread-group-{group.key}">
+        {#each group.threads as thread (thread.id)}
+          <div class="thread" class:active={thread.id === chat.threadId}>
+            <button
+              type="button"
+              class="thread-open"
+              onclick={() => open(thread.id)}
+              oncontextmenu={(event) => openMenu(thread, event)}
+              data-testid="thread-item"
+            >
+              {#if editingId === thread.id}
+                <input
+                  class="t-edit"
+                  data-testid="thread-rename-input"
+                  bind:value={editValue}
+                  use:autofocus
+                  onkeydown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      void commitRename(thread.id);
+                    } else if (event.key === 'Escape') {
+                      cancelRename();
+                    }
+                  }}
+                  onblur={() => void commitRename(thread.id)}
+                />
+              {:else}
+                <span class="t-title">{effectiveTitle(thread)}</span>
+              {/if}
+              <span class="t-meta">{meta(thread)}</span>
+            </button>
+            <button
+              type="button"
+              class="thread-delete"
+              title="Delete thread"
+              aria-label="Delete thread {thread.title}"
+              onclick={() => askDelete(thread)}
+              data-testid="thread-delete"
+            >
+              <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        {/each}
+      </div>
     {/each}
     {#if threads.list.length === 0 && !threads.loading}
       <p class="thread-empty">No saved threads yet.</p>
     {/if}
   </nav>
+
+  <StatusBar />
 </aside>
+
+{#if menuFor !== null}
+  <div
+    class="ctx-menu"
+    role="menu"
+    data-thread-menu=""
+    data-testid="thread-context-menu"
+    style="left: {menuX}px; top: {menuY}px;"
+  >
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      onclick={() => menuFor !== null && startRename(menuFor)}
+      data-testid="thread-rename-action"
+    >
+      Rename
+    </button>
+  </div>
+{/if}
+
+{#if pendingDelete !== null}
+  <ConfirmDialog title="Delete thread" onconfirm={() => void remove()} oncancel={cancelDelete}>
+    <p class="del-text">
+      Delete thread
+      <span class="del-title" title={pendingDelete.title}>"{pendingDelete.title}"</span>?
+    </p>
+    <p>This action cannot be undone.</p>
+  </ConfirmDialog>
+{/if}
 
 <style>
   .sidebar {
@@ -224,11 +352,21 @@
     text-overflow: ellipsis;
   }
 
-  .t-meta {
+  .t-edit {
     display: block;
-    font-size: var(--fs-xs);
-    color: var(--text-faint);
-    margin-top: 1px;
+    width: 100%;
+    min-width: 0;
+    padding: 1px 4px;
+    border: 1px solid var(--accent);
+    border-radius: var(--r-sm);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+    font-weight: 500;
+  }
+
+  .t-edit:focus {
+    outline: none;
   }
 
   .thread-delete {
@@ -248,6 +386,46 @@
   .thread-delete:hover {
     color: var(--danger);
     background: var(--danger-bg);
+  }
+
+  .del-text {
+    color: var(--text-primary);
+  }
+
+  .del-title {
+    display: inline-block;
+    max-width: 260px;
+    vertical-align: bottom;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+
+  .ctx-menu {
+    position: fixed;
+    z-index: 60;
+    min-width: 120px;
+    padding: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  }
+
+  .ctx-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    color: var(--text-secondary);
+    font-size: var(--fs-sm);
+  }
+
+  .ctx-item:hover {
+    background: var(--bg-panel);
+    color: var(--text-primary);
   }
 
   .thread-empty {

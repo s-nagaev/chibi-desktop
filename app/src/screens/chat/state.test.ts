@@ -3,8 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
-import type { StoredThread } from '../../transport/types';
+import type { StoredThread, ThreadMeta } from '../../transport/types';
 import { threads } from '../../stores/threads.svelte';
+import { groupThreadsByAge } from '../../stores/groupThreads';
 import { ChatState } from './state.svelte';
 
 const mock = () => transport as MockTransport;
@@ -80,6 +81,12 @@ describe('ChatState streaming lifecycle', () => {
     expect(stored.messages.map((m) => m.role)).toEqual(['user', 'assistant']);
     expect(stored.messages[1].content).toBe('Hello, world.');
     expect(stored.lastModel).toBe('glm-5.3-flash');
+    // The meter's data rides the snapshot so the reopen shows it again.
+    expect(stored.lastUsage).toEqual({
+      inputTokens: 23_000,
+      outputTokens: 120,
+      contextWindow: 200_000,
+    });
   });
 
   it('marks the request failed on backend://error and renders cancelled cleanly', async () => {
@@ -263,6 +270,57 @@ describe('Thread persistence via commands', () => {
     expect(mock().invocations.some((i) => i.cmd === 'get_cwd')).toBe(true);
   });
 
+  it('restores stored usage on openThread and persists the latest usage on save', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_load', {
+        id: 'thread-u',
+        title: 'Usage chat',
+        createdAt: 1_000,
+        messages: [{ id: 'm1', role: 'user', content: 'question' }],
+        lastUsage: { inputTokens: 23_000, outputTokens: 120, contextWindow: 200_000 },
+      })
+      .respond('get_cwd', undefined)
+      .respond('thread_save', {
+        id: 'thread-u',
+        title: 'Usage chat',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 1,
+      });
+
+    await state.openThread('thread-u');
+    // Reopening shows the thread's real context usage, not the blank 0k.
+    expect(state.lastUsage).toEqual({
+      inputTokens: 23_000,
+      outputTokens: 120,
+      contextWindow: 200_000,
+    });
+
+    await state.save();
+    const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+    expect((save?.args as { thread: StoredThread }).thread.lastUsage).toEqual({
+      inputTokens: 23_000,
+      outputTokens: 120,
+      contextWindow: 200_000,
+    });
+  });
+
+  it('keeps the meter blank when the snapshot carries no usage', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_load', {
+        id: 'thread-v',
+        title: 'No usage',
+        createdAt: 1_000,
+        messages: [{ id: 'm1', role: 'user', content: 'question' }],
+      })
+      .respond('get_cwd', undefined);
+
+    await state.openThread('thread-v');
+    expect(state.lastUsage).toBeNull();
+  });
+
   it('surfaces a send failure as an inline error without a terminal frame', async () => {
     const state = seededState();
     mock().respond('send_request', Object.assign(new Error('no bridge'), {
@@ -289,6 +347,95 @@ describe('Thread persistence via commands', () => {
     await state.cancel();
     const cancel = mock().invocations.find((i) => i.cmd === 'cancel_request');
     expect((cancel?.args as { requestId: string }).requestId).toBe('r-c');
+  });
+});
+
+describe('openMostRecentThread (startup)', () => {
+  const SEED_READY = { protocolVersion: 1, commands: [], models: false };
+
+  it('opens the newest thread when the list is non-empty and the state is blank', async () => {
+    const state = new ChatState();
+    mock()
+      .respond('get_ready_info', SEED_READY)
+      .respond('thread_list', [
+        { id: 't-old', title: 'Older', createdAt: 0, updatedAt: 1, messageCount: 1 },
+        { id: 't-new', title: 'Newest', createdAt: 0, updatedAt: 9, messageCount: 2 },
+      ])
+      .respond('thread_load', {
+        id: 't-new',
+        title: 'Newest',
+        messages: [{ id: 'm1', role: 'user', content: 'recent question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    await state.openMostRecentThread();
+    expect(state.threadId).toBe('t-new');
+    expect(state.title).toBe('Newest');
+    expect(state.messages.map((m) => m.content)).toEqual(['recent question']);
+  });
+
+  it('stays blank when the thread list is empty', async () => {
+    const state = new ChatState();
+    const loadBaseline = mock().invocations.filter((i) => i.cmd === 'thread_load').length;
+    mock()
+      .respond('get_ready_info', SEED_READY)
+      .respond('thread_list', []);
+
+    await state.openMostRecentThread();
+    expect(state.threadId).toBe('');
+    expect(state.messages).toHaveLength(0);
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_load')).toHaveLength(loadBaseline);
+  });
+
+  it('stays blank when the newest thread fails to load', async () => {
+    const state = new ChatState();
+    mock()
+      .respond('get_ready_info', SEED_READY)
+      .respond('thread_list', [
+        { id: 't-bad', title: 'Broken', createdAt: 0, updatedAt: 1, messageCount: 1 },
+      ])
+      // The mock singleton outlives one test: force the failure explicitly.
+      .respond('thread_load', new Error('broken snapshot'));
+
+    await state.openMostRecentThread();
+    expect(state.threadId).toBe('');
+    expect(state.messages).toHaveLength(0);
+  });
+
+  it('does not clobber a thread the user started before the refresh settles', async () => {
+    const state = new ChatState();
+    let resolveList: (value: ThreadMeta[]) => void = () => {};
+    mock()
+      .respond('get_ready_info', SEED_READY)
+      .respondWith(
+        'thread_list',
+        (() =>
+          new Promise<ThreadMeta[]>((resolve) => {
+            resolveList = resolve;
+          })) as unknown as (args: unknown) => ThreadMeta[],
+      )
+      .respond('thread_load', { id: 't-x', title: 'x', messages: [], lastModel: null });
+
+    const startup = state.openMostRecentThread();
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'thread_list')).toBe(true),
+    );
+    // The user starts interacting while the refresh is still in flight.
+    state.newThread();
+    state.messages.push({
+      id: 'm1',
+      role: 'user',
+      content: 'typed already',
+      createdAt: Date.now(),
+      streaming: false,
+      lost: false,
+    });
+    resolveList([{ id: 't-x', title: 'x', createdAt: 0, updatedAt: 1, messageCount: 1 }]);
+    await startup;
+
+    expect(state.threadId).not.toBe('t-x');
+    expect(state.messages.map((m) => m.content)).toEqual(['typed already']);
   });
 });
 
@@ -391,6 +538,34 @@ describe('attach lifecycle', () => {
     mock().emit('backend://message', { threadId: state.threadId, content: 'once' });
     expect(state.messages).toHaveLength(1);
     vi.restoreAllMocks();
+  });
+});
+
+describe('ChatState.rename (user-initiated)', () => {
+  it('sets the override and persists the new title via thread_save', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_save', {
+        id: state.threadId, title: 'Old', createdAt: 0, updatedAt: 0, messageCount: 0,
+      })
+      // The post-save refresh reflects what the store persisted.
+      .respond('thread_list', [
+        { id: state.threadId, title: 'My rename', createdAt: 0, updatedAt: 0, messageCount: 0 },
+      ]);
+
+    await state.rename('My rename');
+    expect(state.title).toBe('My rename');
+    expect(threads.list[0]?.title).toBe('My rename');
+    const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+    expect((save?.args as { thread: StoredThread }).thread.title).toBe('My rename');
+  });
+
+  it('ignores an empty title and saves nothing', async () => {
+    const state = seededState();
+    const baseline = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    await state.rename('   ');
+    expect(state.title).toBe('New chat');
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_save').length).toBe(baseline);
   });
 });
 
@@ -517,5 +692,93 @@ describe('Model selection on the wire', () => {
     // Not silently reset to the default: the unknown id stays selected.
     expect(state.model).toBe('retired-model');
     expect(state.models.some((m) => m.name === 'retired-model')).toBe(false);
+  });
+});
+
+describe('Sidebar age regroup on new activity', () => {
+  it('bumps updatedAt on a completed response and regroups the thread under Today', async () => {
+    const now = Date.now();
+    // TZ-safe like the groupThreadsByAge tests: local calendar arithmetic,
+    // seeded at yesterday noon so the bucket is unambiguous.
+    const seedDate = new Date(now);
+    seedDate.setDate(seedDate.getDate() - 1);
+    seedDate.setHours(12, 0, 0, 0);
+    const yesterday = seedDate.getTime();
+
+    const meta = {
+      id: 't-age',
+      title: 'Yesterday thread',
+      createdAt: yesterday - 1_000,
+      updatedAt: yesterday,
+      messageCount: 1,
+    };
+    const state = seededState();
+    // Re-script thread_list after seededState (it seeds an empty list). The
+    // transport singleton outlives one test, so only this test's saves count.
+    const baselineSaves = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    mock().respondWith('thread_list', () => {
+      const saves = mock()
+        .invocations.filter((i) => i.cmd === 'thread_save')
+        .slice(baselineSaves);
+      const lastSave = saves[saves.length - 1];
+      const bumped = lastSave
+        ? ((lastSave.args as { thread: StoredThread }).thread.updatedAt ?? yesterday)
+        : yesterday;
+      return [{ ...meta, updatedAt: bumped }];
+    });
+    mock()
+      .respond('get_cwd', undefined)
+      .respond('thread_load', {
+        id: meta.id,
+        title: meta.title,
+        createdAt: meta.createdAt,
+        updatedAt: yesterday,
+        messages: [{ id: 'm1', role: 'user', content: 'earlier question' }],
+      })
+      .respond('send_request', { requestId: 'r-age' })
+      .respond('thread_save', {
+        id: meta.id,
+        title: meta.title,
+        createdAt: meta.createdAt,
+        updatedAt: 0,
+        messageCount: 2,
+      });
+    await threads.refresh();
+    state.attach();
+    await state.openThread(meta.id);
+
+    // Baseline: the sidebar groups the stale thread under Yesterday.
+    const before = groupThreadsByAge(threads.list, now);
+    expect(before.find((g) => g.threads.some((t) => t.id === meta.id))?.key).toBe('yesterday');
+
+    const send = state.sendUserMessage('wake up');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://result', {
+      requestId: 'r-age',
+      threadId: meta.id,
+      content: 'fresh answer',
+      model: 'glm-5.3-flash',
+    });
+    await send;
+
+    // The terminal save carries a fresh updatedAt alongside the completed
+    // turn (this is the bump the age grouping reads).
+    await vi.waitFor(() => {
+      const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+      const stored = (save?.args as { thread: StoredThread }).thread;
+      expect(stored.updatedAt ?? 0).toBeGreaterThan(yesterday);
+      // The reopened thread keeps its earlier turn; the completed one is last.
+      expect(stored.messages.map((m) => m.role)).toEqual(['user', 'user', 'assistant']);
+      expect(stored.messages[2]?.content).toBe('fresh answer');
+    });
+    // The save's post-persist refresh re-fetched the list, so the sidebar
+    // regroups reactively: the thread moved to Today without a restart.
+    await vi.waitFor(() => {
+      const after = groupThreadsByAge(threads.list, now);
+      expect(after.find((g) => g.threads.some((t) => t.id === meta.id))?.key).toBe('today');
+    });
+    const entry = threads.list.find((t) => t.id === meta.id);
+    expect(entry?.updatedAt).toBeGreaterThan(yesterday);
+    flushSync();
   });
 });

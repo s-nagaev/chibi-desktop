@@ -1547,8 +1547,7 @@ mod tests {
     /// unknown-frame diag drop.
     #[test]
     fn thread_renamed_lines_parse_through_reader() {
-        let line =
-            r#"{"type":"thread_renamed","thread_id":7,"name":"Road trip plan"}"#;
+        let line = r#"{"type":"thread_renamed","thread_id":7,"name":"Road trip plan"}"#;
         match parse_frame(line, &DiagLogSink).expect("thread_renamed frame parses") {
             ServerMessage::ThreadRenamed { thread_id, name } => {
                 assert_eq!(thread_id, 7);
