@@ -5,6 +5,7 @@ import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { StoredThread, ThreadMeta } from '../../transport/types';
 import { threads } from '../../stores/threads.svelte';
+import { groupThreadsByAge } from '../../stores/groupThreads';
 import { ChatState } from './state.svelte';
 
 const mock = () => transport as MockTransport;
@@ -691,5 +692,93 @@ describe('Model selection on the wire', () => {
     // Not silently reset to the default: the unknown id stays selected.
     expect(state.model).toBe('retired-model');
     expect(state.models.some((m) => m.name === 'retired-model')).toBe(false);
+  });
+});
+
+describe('Sidebar age regroup on new activity', () => {
+  it('bumps updatedAt on a completed response and regroups the thread under Today', async () => {
+    const now = Date.now();
+    // TZ-safe like the groupThreadsByAge tests: local calendar arithmetic,
+    // seeded at yesterday noon so the bucket is unambiguous.
+    const seedDate = new Date(now);
+    seedDate.setDate(seedDate.getDate() - 1);
+    seedDate.setHours(12, 0, 0, 0);
+    const yesterday = seedDate.getTime();
+
+    const meta = {
+      id: 't-age',
+      title: 'Yesterday thread',
+      createdAt: yesterday - 1_000,
+      updatedAt: yesterday,
+      messageCount: 1,
+    };
+    const state = seededState();
+    // Re-script thread_list after seededState (it seeds an empty list). The
+    // transport singleton outlives one test, so only this test's saves count.
+    const baselineSaves = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    mock().respondWith('thread_list', () => {
+      const saves = mock()
+        .invocations.filter((i) => i.cmd === 'thread_save')
+        .slice(baselineSaves);
+      const lastSave = saves[saves.length - 1];
+      const bumped = lastSave
+        ? ((lastSave.args as { thread: StoredThread }).thread.updatedAt ?? yesterday)
+        : yesterday;
+      return [{ ...meta, updatedAt: bumped }];
+    });
+    mock()
+      .respond('get_cwd', undefined)
+      .respond('thread_load', {
+        id: meta.id,
+        title: meta.title,
+        createdAt: meta.createdAt,
+        updatedAt: yesterday,
+        messages: [{ id: 'm1', role: 'user', content: 'earlier question' }],
+      })
+      .respond('send_request', { requestId: 'r-age' })
+      .respond('thread_save', {
+        id: meta.id,
+        title: meta.title,
+        createdAt: meta.createdAt,
+        updatedAt: 0,
+        messageCount: 2,
+      });
+    await threads.refresh();
+    state.attach();
+    await state.openThread(meta.id);
+
+    // Baseline: the sidebar groups the stale thread under Yesterday.
+    const before = groupThreadsByAge(threads.list, now);
+    expect(before.find((g) => g.threads.some((t) => t.id === meta.id))?.key).toBe('yesterday');
+
+    const send = state.sendUserMessage('wake up');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://result', {
+      requestId: 'r-age',
+      threadId: meta.id,
+      content: 'fresh answer',
+      model: 'glm-5.3-flash',
+    });
+    await send;
+
+    // The terminal save carries a fresh updatedAt alongside the completed
+    // turn (this is the bump the age grouping reads).
+    await vi.waitFor(() => {
+      const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+      const stored = (save?.args as { thread: StoredThread }).thread;
+      expect(stored.updatedAt ?? 0).toBeGreaterThan(yesterday);
+      // The reopened thread keeps its earlier turn; the completed one is last.
+      expect(stored.messages.map((m) => m.role)).toEqual(['user', 'user', 'assistant']);
+      expect(stored.messages[2]?.content).toBe('fresh answer');
+    });
+    // The save's post-persist refresh re-fetched the list, so the sidebar
+    // regroups reactively: the thread moved to Today without a restart.
+    await vi.waitFor(() => {
+      const after = groupThreadsByAge(threads.list, now);
+      expect(after.find((g) => g.threads.some((t) => t.id === meta.id))?.key).toBe('today');
+    });
+    const entry = threads.list.find((t) => t.id === meta.id);
+    expect(entry?.updatedAt).toBeGreaterThan(yesterday);
+    flushSync();
   });
 });
