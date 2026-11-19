@@ -145,7 +145,7 @@
 
   <div class="main">
     <header class="topbar">
-      <div class="topbar-center">
+      <div class="topbar-group">
         <h1 data-testid="thread-title">{chat.title}</h1>
         {#if chat.cwd}
           <span class="chip" title="Working directory sent with every request">
@@ -230,16 +230,15 @@
     background: var(--bg-app);
   }
 
-  /* Centered title+cwd pair; auto margins collapse when the content hits the
-     full width, so long titles ellipsize from the left edge instead of
-     overflowing both sides. */
-  .topbar-center {
+  /* Title and cwd chip sit against the left edge; the row is only centered
+     vertically inside the topbar. A long title ellipsizes instead of
+     overflowing. */
+  .topbar-group {
     display: flex;
     align-items: center;
     gap: var(--sp-3);
     min-width: 0;
     max-width: 100%;
-    margin: 0 auto;
   }
 
   .topbar h1 {

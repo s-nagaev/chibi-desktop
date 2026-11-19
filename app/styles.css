@@ -36,7 +36,9 @@
 
   /* --- Layout --- */
   --sidebar-w: 268px;
-  --topbar-h: 52px;
+  /* Shared by every screen's topbar: the owner reviewed the window title bar
+     to divider gap and asked for a quarter less height. */
+  --topbar-h: 39px;
 }
 
 /* ---------- Reset ---------- */

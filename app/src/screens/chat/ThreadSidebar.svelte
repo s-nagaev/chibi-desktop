@@ -453,7 +453,9 @@
     display: flex;
     align-items: stretch;
     gap: var(--sp-2);
-    margin: 0 var(--sp-3) var(--sp-3);
+    /* Owner review: the buttons hugged the top edge; the top inset now equals
+       the left inset. */
+    margin: var(--sp-3);
   }
 
   .new-chat {
