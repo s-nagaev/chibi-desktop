@@ -6,6 +6,7 @@
  * leaves as commands over the `ChibiTransport` interface.
  */
 import { transport } from '../../transport';
+import { errors } from '../../stores/errors.svelte';
 import { threads } from '../../stores/threads.svelte';
 import {
   EVENT_AGENT_EVENT,
@@ -24,6 +25,7 @@ import {
 import type {
   AgentEventEvent,
   ChibiTransport,
+  DefaultModel,
   ModelEntry,
   ReadyInfo,
   StoredMessage,
@@ -70,6 +72,16 @@ function newId(): string {
     : `id-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+/**
+ * Client-side bound for the fork outcome wait (the frontend mirror of the
+ * bridge's per-request deadlines, e.g. `MODELS_ANSWER_TIMEOUT`): a backend
+ * that accepts `fork_thread` and never answers must release `forking` and
+ * surface an error instead of disabling Fork for the rest of the session.
+ */
+const FORK_OUTCOME_TIMEOUT_MS = 30_000;
+const FORK_TIMEOUT_MESSAGE =
+  'The fork did not finish in time; the backend may still be working. Try again shortly.';
+
 export class ChatState {
   threadId = $state('');
   threadCreatedAt = $state(0);
@@ -80,6 +92,12 @@ export class ChatState {
    * `thread_save(lastModel)` and the result frame's `model`.
    */
   model = $state<string | undefined>(undefined);
+  /**
+   * Account-level default chat selection (`models_result.default`): the
+   * preselect for a fresh new chat when the user has not picked a model.
+   * `null` keeps the old behavior (no selection, the backend default runs).
+   */
+  defaultModel = $state<DefaultModel | null>(null);
   /** Backend-advertised model catalog (`list_models` / `backend://models`). */
   models = $state<ModelEntry[]>([]);
   /** The catalog fetch has settled (loaded, refused or failed). */
@@ -95,6 +113,8 @@ export class ChatState {
   /** Last `result` usage, for the context meter. Restored in `openThread`. */
   lastUsage = $state<UsageWire | null>(null);
   inFlight = $state(false);
+  /** A sidebar `Fork` is running; guards a second click (roadmap item 5). */
+  forking = $state(false);
 
   // Subagent panel (§8.1: only honest agent_event states).
   subagentRows = $state<SubagentRow[]>([]);
@@ -110,6 +130,12 @@ export class ChatState {
   private orphanDeltas = new Map<string, string[]>();
   private unlisten: (() => void)[] = [];
   private modelsFetching = false;
+  /**
+   * The default preselect is a one-shot per new chat: consumed by the first
+   * application, by a manual pick (any `model` value) or by opening an
+   * existing thread (its stored model, including "none", always wins).
+   */
+  private defaultApplied = false;
 
   constructor(private readonly client: ChibiTransport = transport) {}
 
@@ -182,6 +208,10 @@ export class ChatState {
     this.titleOverride = null;
     this.lastUsage = null;
     this.resetRequestState();
+    // A fresh chat preselects the account default (roadmap item 4) unless the
+    // catalog has not arrived yet — `preselectDefault` also runs when it does.
+    this.defaultApplied = false;
+    this.preselectDefault();
   }
 
   async openThread(id: string): Promise<void> {
@@ -199,6 +229,9 @@ export class ChatState {
     }));
     this.model = stored.lastModel ?? undefined;
     this.cwd = null;
+    // An existing thread keeps its stored model (including "none"): the
+    // default preselect is a new-chat-only behavior (roadmap item 4).
+    this.defaultApplied = true;
     // The snapshot's usage is the meter's persisted view (kept in sync by
     // `save`): reopening a thread shows its real context usage, not 0k.
     const storedUsage = stored.lastUsage;
@@ -268,6 +301,8 @@ export class ChatState {
         threadId: this.threadId === '' ? null : this.threadId,
       });
       this.models = catalog.models;
+      this.defaultModel = catalog.default ?? null;
+      this.preselectDefault();
       this.modelsLoaded = true;
     } catch {
       this.models = [];
@@ -275,6 +310,20 @@ export class ChatState {
     } finally {
       this.modelsFetching = false;
     }
+  }
+
+  /**
+   * New-chat preselect (roadmap item 4): a blank chat with no user choice
+   * adopts the account default the `models_result` frame reported. A manual
+   * pick, an existing thread's stored model (consumed in `openThread`) or a
+   * `default: null` catalog all keep the old no-selection behavior — the
+   * backend then runs its own default, exactly as before.
+   */
+  private preselectDefault(): void {
+    if (this.defaultApplied || this.model !== undefined) return;
+    if (this.messages.length > 0 || this.defaultModel === null) return;
+    this.model = this.defaultModel.model;
+    this.defaultApplied = true;
   }
 
   async sendUserMessage(prompt: string): Promise<void> {
@@ -373,6 +422,132 @@ export class ChatState {
     this.titleOverride = title;
     threads.applyRename(this.threadId, title);
     await this.save();
+  }
+
+  /**
+   * Sidebar `Fork` (roadmap item 5): clone the source thread's backend
+   * history into a fresh thread via `fork_thread` (the backend's
+   * `/new_thread_with_current_context`), then persist a local snapshot for
+   * the copy and open it. The snapshot is only written after the backend's
+   * terminal frame, so a failed fork leaves no ghost sidebar entry; failures
+   * surface through the standard error banner.
+   *
+   * @param sourceId the thread to fork; defaults to the open thread.
+   */
+  async fork(sourceId?: string): Promise<void> {
+    if (this.forking) return;
+    const source = sourceId ?? this.threadId;
+    if (source === '') return;
+    this.forking = true;
+    try {
+      let stored: StoredThread;
+      try {
+        stored = await threads.load(source);
+      } catch (err) {
+        this.reportForkFailure(err);
+        return;
+      }
+      const forkedId = newId();
+      // Subscribe before the invoke (the bridge arms its models wait the
+      // same way, bridge.rs:1244): the destination id is minted here, so
+      // the terminal frame is correlated by thread id and a frame emitted
+      // while the invoke round trip is still in flight cannot be missed.
+      const wait = this.awaitForkOutcome(forkedId);
+      try {
+        await this.client.invoke('fork_thread', {
+          sourceThreadId: source,
+          newThreadId: forkedId,
+        });
+      } catch (err) {
+        wait.cancel();
+        this.reportForkFailure(err);
+        return;
+      }
+      const outcome = await wait.promise;
+      if (!outcome.ok) {
+        errors.push('fork_failed', outcome.message, 'fork_thread');
+        return;
+      }
+      try {
+        await threads.save({
+          ...stored,
+          id: forkedId,
+          title: `Fork of ${stored.title === '' ? 'New chat' : stored.title}`,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+        // Forking the open thread opens the copy; forking a background row
+        // just leaves it in the (already refreshed) sidebar list.
+        if (source === this.threadId) await this.openThread(forkedId);
+      } catch (err) {
+        // The copy either exists by now or was never written; either way
+        // the failure reaches the banner instead of escaping unhandled.
+        this.reportForkFailure(err);
+        return;
+      }
+    } finally {
+      this.forking = false;
+    }
+  }
+
+  /**
+   * Wait for the fork request's terminal frame, subscribed before the
+   * `fork_thread` invoke and correlated by the minted destination thread id
+   * (the request id is only known after the ack, so a frame emitted during
+   * the invoke round trip must not be missed). The destination thread is
+   * not the open one, so the regular handlers ignore its events; the wait
+   * resolves on `result` (success), `error` (the backend's failure message),
+   * a disconnect, or the `FORK_OUTCOME_TIMEOUT_MS` bound. `cancel()`
+   * releases the subscription when the invoke itself already failed.
+   */
+  private awaitForkOutcome(forkedId: string): {
+    promise: Promise<{ ok: boolean; message: string }>;
+    cancel: () => void;
+  } {
+    let settled = false;
+    let cleanup: () => void = () => {};
+    let resolveOutcome: (outcome: { ok: boolean; message: string }) => void = () => {};
+    const finish = (ok: boolean, message: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveOutcome({ ok, message });
+    };
+    const offResult = this.client.on(
+      EVENT_RESULT,
+      (e: { requestId: string; threadId: string }) => {
+        if (e.threadId === forkedId) finish(true, '');
+      },
+    );
+    const offError = this.client.on(
+      EVENT_ERROR,
+      (e: { requestId: string; threadId: string; message: string }) => {
+        if (e.threadId === forkedId) finish(false, e.message);
+      },
+    );
+    const offConnection = this.client.on(EVENT_CONNECTION, (e: { state: string }) => {
+      if (e.state === 'disconnected') {
+        finish(false, 'Connection lost before the fork completed.');
+      }
+    });
+    const timer = setTimeout(() => finish(false, FORK_TIMEOUT_MESSAGE), FORK_OUTCOME_TIMEOUT_MS);
+    cleanup = () => {
+      offResult();
+      offError();
+      offConnection();
+      clearTimeout(timer);
+    };
+    const promise = new Promise<{ ok: boolean; message: string }>((resolve) => {
+      resolveOutcome = resolve;
+    });
+    return { promise, cancel: cleanup };
+  }
+
+  /** Standard failure surface: machine-readable codes to the banner. */
+  private reportForkFailure(err: unknown): void {
+    if (!errors.catchCommandFailure('fork_thread', err)) {
+      errors.push('fork_failed', String(err), 'fork_thread');
+    }
   }
 
   // ------------------------------------------------------------------
@@ -512,8 +687,10 @@ export class ChatState {
   }
 
   /** A re-fetch (`list_models`) fans the same catalog out as this event. */
-  private onModels(event: { models: ModelEntry[] }): void {
+  private onModels(event: { models: ModelEntry[]; default?: DefaultModel | null }): void {
     this.models = event.models;
+    this.defaultModel = event.default ?? null;
+    this.preselectDefault();
     this.modelsLoaded = true;
   }
 

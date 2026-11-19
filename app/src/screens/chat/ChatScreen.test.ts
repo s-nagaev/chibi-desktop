@@ -1258,6 +1258,108 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+
+  it('forks a thread from the context menu and opens the copy', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-src',
+          title: 'Fork me',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ],
+    });
+    // The thread store behind thread_load/thread_save, so the fork's copy
+    // round-trips exactly like the real snapshot store would.
+    const snapshots = new Map<string, StoredThread>();
+    snapshots.set('t-src', {
+      id: 't-src',
+      title: 'Fork me',
+      createdAt: 0,
+      messages: [{ id: 'm1', role: 'user', content: 'question' }],
+    });
+    mock()
+      .respondWith('thread_load', (args) => {
+        const stored = snapshots.get((args as { threadId: string }).threadId);
+        if (!stored) throw new Error('no snapshot');
+        return stored;
+      })
+      .respond('get_cwd', undefined)
+      .respondWith('thread_save', (args) => {
+        const thread = (args as { thread: StoredThread }).thread;
+        snapshots.set(thread.id, thread);
+        return {
+          id: thread.id,
+          title: thread.title,
+          createdAt: thread.createdAt ?? 0,
+          updatedAt: thread.updatedAt ?? 0,
+          messageCount: thread.messages.length,
+        };
+      })
+      .respond('fork_thread', { requestId: 'f-ui', threadId: 'unused' });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Fork me',
+      );
+    });
+
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    (
+      document.body.querySelector('[data-testid="thread-fork-action"]') as HTMLButtonElement
+    ).click();
+    flushSync();
+
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'fork_thread')).toBe(true),
+    );
+    // The terminal listeners attach before the invoke, so the ack is just
+    // a sequencing await here.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const forkArgs = (
+      mock().invocations.filter((i) => i.cmd === 'fork_thread').pop()?.args ?? {}
+    ) as { sourceThreadId: string; newThreadId: string };
+    expect(forkArgs.sourceThreadId).toBe('t-src');
+
+    // The refresh after the copy's save must list both threads.
+    mock().respond('thread_list', [
+      {
+        id: 't-src',
+        title: 'Fork me',
+        createdAt: 0,
+        updatedAt: Date.now(),
+        messageCount: 1,
+      },
+      {
+        id: forkArgs.newThreadId,
+        title: 'Fork of Fork me',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        messageCount: 1,
+      },
+    ]);
+    mock().emit('backend://result', {
+      requestId: 'f-ui',
+      threadId: forkArgs.newThreadId,
+      content: '\u2705 Thread cloned.',
+    });
+
+    await vi.waitFor(() => {
+      // The copy is persisted, listed and opened.
+      const rows = [...document.body.querySelectorAll('[data-testid="thread-item"]')];
+      expect(rows.some((n) => n.textContent?.includes('Fork of Fork me'))).toBe(true);
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Fork of Fork me',
+      );
+    });
+
+    unmount(instance);
+  });
+
   it('renames a non-current thread through a load-mutate-save round-trip', async () => {
     seed({
       threadList: [

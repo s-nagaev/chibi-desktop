@@ -195,7 +195,7 @@ export type InstallProgressEvent = {
 };
 
 // ---------------------------------------------------------------------------
-// Commands (the 23 commands registered in `src-tauri/src/lib.rs`)
+// Commands (the 25 commands registered in `src-tauri/src/lib.rs`)
 // ---------------------------------------------------------------------------
 
 /** App-level settings (`AppSettings`, app_settings.rs). */
@@ -347,6 +347,16 @@ export interface SendRequestAck {
 }
 
 /**
+ * Answer of `fork_thread`: the minted request id plus the destination thread
+ * id. The fork's outcome arrives as `backend://result` / `backend://error`
+ * correlated to the request id, on the destination thread's identity.
+ */
+export interface ForkThreadAck {
+  requestId: string;
+  threadId: string;
+}
+
+/**
  * Machine-readable command failure (`CmdError`). The frontend branches on
  * `code`; `message` is for the user. Codes: not_connected, changed_on_disk,
  * invalid_value, not_found, invalid_thread_id, io, failed.
@@ -359,6 +369,16 @@ export interface CmdError {
 /** Command surface: name → args type → resolve type (camelCase invoke args). */
 export interface CommandMap {
   send_request: [SendRequestArgs, SendRequestAck];
+  /**
+   * Clone a source thread's backend history into a fresh thread (the
+   * backend's `/new_thread_with_current_context` hidden command). The caller
+   * mints the destination thread id; the outcome arrives as a terminal frame
+   * on that id, correlated to the returned request id.
+   */
+  fork_thread: [
+    { sourceThreadId: string; newThreadId: string; name?: string | null },
+    ForkThreadAck,
+  ];
   cancel_request: [{ requestId: string }, void];
   get_cwd: [{ threadId: string }, void];
   /**

@@ -268,6 +268,16 @@ pub struct SendRequestAck {
     pub request_id: String,
 }
 
+/// Answer of `fork_thread`: the minted request id plus the destination thread
+/// id the UI opened. The fork's outcome arrives as `backend://result` /
+/// `backend://error` on the destination thread's identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkThreadAck {
+    pub request_id: String,
+    pub thread_id: String,
+}
+
 /// Effective backend binary resolution (settings screen status row): the
 /// section 5.2 order, reported rather than inferred by the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -511,6 +521,58 @@ impl AppState {
     pub fn thread_delete(&self, thread_id: &str) -> Result<bool, CmdError> {
         Ok(thread_store::delete(&self.data_dir, thread_id)?)
     }
+
+    /// Clone a source thread's backend history into a fresh thread: the
+    /// backend's `/new_thread_with_current_context` hidden command, sent as an
+    /// ordinary request on the destination thread's identity. The bridge
+    /// mints the request id and registers the destination mapping, so every
+    /// event the fork produces is already annotated with the new thread.
+    pub async fn fork_thread(
+        &self,
+        source_thread_id: &str,
+        new_thread_id: &str,
+        name: Option<&str>,
+    ) -> Result<ForkThreadAck, CmdError> {
+        let prompt = fork_prompt(source_thread_id, name)?;
+        let request_id = self
+            .bridge
+            .send_request(SendRequestSpec {
+                prompt,
+                thread_id: new_thread_id.to_owned(),
+                workspace_root: None,
+                editor_context: None,
+                model: None,
+            })
+            .await
+            .map_err(|e| CmdError::from_bridge(self, e))?;
+        Ok(ForkThreadAck {
+            request_id,
+            thread_id: new_thread_id.to_owned(),
+        })
+    }
+}
+
+/// Build the backend's hidden fork command line:
+/// `/new_thread_with_current_context <source_wire_id> [name]`. The source
+/// thread id travels on the wire as its masked-hash id (`wire_thread_id`), the
+/// same conversion every request frame uses; the destination's id comes from
+/// the request frame's own `thread_id` field. An empty source id is rejected
+/// here: a fork without a source would only produce a backend-side
+/// `invalid_argument` round trip.
+fn fork_prompt(source_thread_id: &str, name: Option<&str>) -> Result<String, String> {
+    let source = source_thread_id.trim();
+    if source.is_empty() {
+        return Err("source thread id must not be empty".to_owned());
+    }
+    let mut prompt = format!(
+        "/new_thread_with_current_context {}",
+        crate::bridge::wire_thread_id(source)
+    );
+    if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
+        prompt.push(' ');
+        prompt.push_str(name);
+    }
+    Ok(prompt)
 }
 
 /// Project a parsed document onto the wire snapshot.
@@ -582,6 +644,32 @@ pub async fn send_request(
         .await
         .map(|request_id| SendRequestAck { request_id })
         .map_err(|e| CmdError::from_bridge(&state, e))
+}
+
+/// Fork a thread's context into a new thread: the backend's
+/// `/new_thread_with_current_context` hidden command. `invoke("fork_thread",
+/// { sourceThreadId, newThreadId, name? })` sends the command as an ordinary
+/// request on the destination thread's identity (the backend clones the
+/// source's history into the bucket that id hashes to). The answer is
+/// `{ requestId, threadId }`; the outcome arrives as `backend://result` /
+/// `backend://error` correlated to the request id, on the destination
+/// thread's identity.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn fork_thread(
+    state: State<'_, AppState>,
+    source_thread_id: String,
+    new_thread_id: String,
+    name: Option<String>,
+) -> Result<ForkThreadAck, CmdError> {
+    if new_thread_id.trim().is_empty() {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            "new thread id must not be empty",
+        ));
+    }
+    state
+        .fork_thread(&source_thread_id, &new_thread_id, name.as_deref())
+        .await
 }
 
 /// Cancel one in-flight request (unknown ids fail fast, no wire round trip).
@@ -954,5 +1042,46 @@ mod tests {
         assert_eq!(err.code, codes::CHANGED_ON_DISK);
         let err = CmdError::from("bridge actor stopped".to_owned());
         assert_eq!(err.code, codes::FAILED);
+    }
+
+    #[test]
+    fn fork_prompt_carries_the_wire_source_id_and_optional_name() {
+        let source = "11111111-2222-4333-8444-555555555555";
+        let prompt = fork_prompt(source, None).unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "/new_thread_with_current_context {}",
+                crate::bridge::wire_thread_id(source)
+            )
+        );
+        let named = fork_prompt(source, Some("Fork of demo")).unwrap();
+        assert_eq!(
+            named,
+            format!(
+                "/new_thread_with_current_context {} Fork of demo",
+                crate::bridge::wire_thread_id(source)
+            )
+        );
+    }
+
+    #[test]
+    fn fork_prompt_rejects_an_empty_source() {
+        assert!(fork_prompt("", None).is_err());
+        assert!(fork_prompt("   ", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn fork_thread_fails_cleanly_without_a_connection() {
+        let (state, root) = test_state("fork").await;
+        // The mock bridge is up from launch, so shut it down first: the fork
+        // then lands on the not_connected classification like every command.
+        state.bridge.shutdown_backend().await.unwrap();
+        let err = state
+            .fork_thread("11111111-2222-4333-8444-555555555555", "new", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::NOT_CONNECTED);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

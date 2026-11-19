@@ -128,6 +128,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::send_request,
+            commands::fork_thread,
             commands::cancel_request,
             commands::get_cwd,
             commands::list_models,

@@ -79,6 +79,12 @@
     editValue = effectiveTitle(thread);
   }
 
+  /** Fork this thread's context into a new thread (roadmap item 5). */
+  function fork(thread: ThreadMeta): void {
+    closeMenu();
+    void chat.fork(thread.id);
+  }
+
   function cancelRename(): void {
     editingId = null;
   }
@@ -214,6 +220,16 @@
       data-testid="thread-rename-action"
     >
       Rename
+    </button>
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      disabled={chat.forking}
+      onclick={() => menuFor !== null && fork(menuFor)}
+      data-testid="thread-fork-action"
+    >
+      {chat.forking ? 'Forking…' : 'Fork'}
     </button>
   </div>
 {/if}
