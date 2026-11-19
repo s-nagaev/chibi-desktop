@@ -137,11 +137,6 @@
 />
 
 <aside class="sidebar" aria-label="Threads">
-  <div class="sidebar-header">
-    <div class="logo">c</div>
-    <div class="app-title">chibi<small>desktop</small></div>
-  </div>
-
   <button type="button" class="new-chat" onclick={() => chat.newThread()} data-testid="new-chat">
     <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
     New chat
@@ -242,41 +237,6 @@
     background: var(--bg-sidebar);
     border-right: 1px solid var(--border);
     min-height: 0;
-  }
-
-  .sidebar-header {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    padding: var(--sp-4);
-    padding-bottom: var(--sp-3);
-  }
-
-  .logo {
-    width: 26px;
-    height: 26px;
-    flex: none;
-    display: grid;
-    place-items: center;
-    border-radius: 8px;
-    background: var(--accent);
-    color: var(--accent-ink);
-    font-weight: 700;
-    font-size: 15px;
-  }
-
-  .app-title {
-    font-size: var(--fs-lg);
-    font-weight: 650;
-    letter-spacing: -0.01em;
-  }
-
-  .app-title small {
-    display: block;
-    font-size: var(--fs-xs);
-    font-weight: 400;
-    color: var(--text-faint);
-    letter-spacing: 0;
   }
 
   .new-chat {

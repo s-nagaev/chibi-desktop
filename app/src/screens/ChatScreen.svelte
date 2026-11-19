@@ -89,13 +89,15 @@
 
   <div class="main">
     <header class="topbar">
-      <h1 data-testid="thread-title">{chat.title}</h1>
-      {#if chat.cwd}
-        <span class="chip" title="Working directory sent with every request">
-          <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M1.5 3.5A1 1 0 012.5 2.5h2.2l1.2 1.4h4.1a1 1 0 011 1v4.6a1 1 0 01-1 1h-7.5a1 1 0 01-1-1v-6z" stroke="currentColor" stroke-width="1.1"/></svg>
-          {chat.cwd}
-        </span>
-      {/if}
+      <div class="topbar-center">
+        <h1 data-testid="thread-title">{chat.title}</h1>
+        {#if chat.cwd}
+          <span class="chip" title="Working directory sent with every request">
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M1.5 3.5A1 1 0 012.5 2.5h2.2l1.2 1.4h4.1a1 1 0 011 1v4.6a1 1 0 01-1 1h-7.5a1 1 0 01-1-1v-6z" stroke="currentColor" stroke-width="1.1"/></svg>
+            {chat.cwd}
+          </span>
+        {/if}
+      </div>
     </header>
 
     <div class="conversation" bind:this={conversation} data-testid="conversation">
@@ -154,7 +156,6 @@
   .topbar {
     display: flex;
     align-items: center;
-    gap: var(--sp-3);
     height: var(--topbar-h);
     flex: none;
     padding: 0 var(--sp-5);
@@ -162,7 +163,20 @@
     background: var(--bg-app);
   }
 
+  /* Centered title+cwd pair; auto margins collapse when the content hits the
+     full width, so long titles ellipsize from the left edge instead of
+     overflowing both sides. */
+  .topbar-center {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-width: 0;
+    max-width: 100%;
+    margin: 0 auto;
+  }
+
   .topbar h1 {
+    min-width: 0;
     font-size: var(--fs-md);
     font-weight: 600;
     white-space: nowrap;
@@ -174,6 +188,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
     padding: 3px 10px;
     border-radius: var(--r-full);
     border: 1px solid var(--border);
