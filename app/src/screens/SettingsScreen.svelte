@@ -10,6 +10,7 @@
    */
   import { onMount } from 'svelte';
 
+  import { router } from '../lib/router.svelte';
   import { connection } from '../stores/connection.svelte';
   import { appSettings } from '../stores/settings.svelte';
   import { transport } from '../transport';
@@ -51,6 +52,8 @@
   let loadError = $state('');
   let saveError = $state('');
   let appVersion = $state('');
+  let themeFlash = $state(false);
+  let themeFlashTimer: ReturnType<typeof setTimeout> | undefined;
   let backendInfo = $state<BackendInfo | null>(null);
   let installRunning = $state(false);
   let installDone = $state(false);
@@ -90,13 +93,27 @@
   onMount(() => {
     window.addEventListener('focus', recheckConflict);
     const unlisten = transport.on(EVENT_INSTALL_PROGRESS, onInstallProgress);
+    consumeDeepLink();
     void init();
     return () => {
       window.removeEventListener('focus', recheckConflict);
       unlisten();
       if (flashTimer) clearTimeout(flashTimer);
+      if (themeFlashTimer) clearTimeout(themeFlashTimer);
     };
   });
+
+  /** Status-bar deep-links (`#/settings/theme`): scroll to + flash the theme section. */
+  function consumeDeepLink(): void {
+    if (router.settingsAnchor === '') return;
+    const anchor = router.settingsAnchor;
+    router.settingsAnchor = '';
+    if (anchor !== 'theme') return;
+    scrollToSection('sec-appearance');
+    themeFlash = true;
+    if (themeFlashTimer) clearTimeout(themeFlashTimer);
+    themeFlashTimer = setTimeout(() => (themeFlash = false), 2400);
+  }
 
   async function init(): Promise<void> {
     try {
@@ -582,7 +599,7 @@
       </section>
 
       <!-- ============ Appearance (app-level) ============ -->
-      <section class="section" id="sec-appearance">
+      <section class="section" id="sec-appearance" data-testid="section-appearance">
         <div class="section-head">
           <div class="section-title-row">
             <span class="section-title">Appearance</span>
@@ -590,7 +607,7 @@
           </div>
           <p class="section-desc">App preferences: they apply immediately and are never part of the backend configuration.</p>
         </div>
-        <div class="card app-card">
+        <div class="card app-card" class:theme-flash={themeFlash}>
           <div class="app-note">Application preference — persisted through the desktop app's own settings store, same theme as the chat quick-switcher.</div>
 
           <div class="row-full">
@@ -1197,6 +1214,10 @@
   .card.app-card {
     border-style: dashed;
     border-color: var(--border-strong);
+  }
+  .card.theme-flash {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-dim);
   }
   .lvl-tag {
     font-size: 9.5px;

@@ -2485,7 +2485,9 @@ mod tests {
         })
         .expect("unknown-id rename is delivered");
         drop(tx);
-        handle.await.expect("the pump exits when the channel closes");
+        handle
+            .await
+            .expect("the pump exits when the channel closes");
 
         let events = sink.payloads(EVENT_THREAD_RENAMED);
         assert_eq!(

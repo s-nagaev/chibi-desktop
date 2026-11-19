@@ -34,6 +34,10 @@
   const matches = $derived(matchSlashCommands(value, advertised));
   const popupOpen = $derived(!dismissed && matches.length > 0 && value.startsWith('/'));
   const sendDisabled = $derived(value.trim().length === 0);
+  /** Meter always renders: 0k before the first response, the real value after. */
+  const inputK = $derived(
+    chat.lastUsage ? Math.max(1, Math.round((chat.lastUsage.inputTokens ?? 0) / 1000)) : 0,
+  );
 
   /** Grouped by provider for the picker; value = model id, an unknown stored id stays. */
   const modelGroups = $derived(toGroupedModelOptions(models, chat.model));
@@ -149,15 +153,14 @@
         id="composer-model-select"
         disabled={totalModelOptions(modelGroups) === 0}
       />
-      {#if chat.lastUsage}
+      <div class="composer-right">
         <span class="context-meter" data-testid="context-meter">
-          <b>{Math.max(1, Math.round((chat.lastUsage.inputTokens ?? 0) / 1000))}k</b>
-          {#if chat.lastUsage.contextWindow}
+          <b>{inputK}k</b>
+          {#if chat.lastUsage?.contextWindow}
             / {Math.round(chat.lastUsage.contextWindow / 1000)}k context
           {/if}
         </span>
-      {/if}
-      <button
+        <button
         type="button"
         class="send-btn"
         title="Send (Enter)"
@@ -167,7 +170,8 @@
         data-testid="send-btn"
       >
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 12V2M7 2L2.5 6.5M7 2l4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </button>
+        </button>
+      </div>
     </div>
   </div>
 
@@ -233,6 +237,7 @@
     border: 1px solid var(--border-strong);
     border-radius: var(--r-lg);
     background: var(--bg-input);
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
   }
 
   .composer-box:focus-within {
@@ -270,8 +275,14 @@
     padding: 0 var(--sp-2) var(--sp-2) var(--sp-3);
   }
 
-  .context-meter {
+  .composer-right {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
     margin-left: auto;
+  }
+
+  .context-meter {
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
     color: var(--text-faint);
@@ -291,6 +302,7 @@
     border-radius: var(--r-md);
     background: var(--accent);
     color: var(--accent-ink);
+    transition: background 0.12s ease, opacity 0.12s ease;
   }
 
   .send-btn:hover {

@@ -38,13 +38,20 @@
 </select>
 
 <style>
+  /* Mockup `.model-select`: a rounded mono pill with a built-in chevron. */
   .model-select {
-    padding: var(--sp-1) var(--sp-2);
-    border-radius: var(--r-sm);
-    border: 1px solid var(--border-strong);
-    background: var(--bg-elevated);
-    color: var(--text-faint);
-    font-size: var(--fs-sm);
+    appearance: none;
+    -webkit-appearance: none;
+    padding: 4px 26px 4px 10px;
+    background:
+      var(--bg-panel)
+      url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23857d70' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E")
+      no-repeat right 9px center;
+    border: 1px solid var(--border);
+    border-radius: var(--r-full);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
     cursor: pointer;
     max-width: 240px;
     text-overflow: ellipsis;
