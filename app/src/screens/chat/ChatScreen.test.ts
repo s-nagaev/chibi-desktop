@@ -245,6 +245,173 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('groups the sidebar list by age with headers and omits empty groups', async () => {
+    const day = 86_400_000;
+    seed({
+      threadList: [
+        {
+          id: 't-today',
+          title: 'Fresh chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+        {
+          id: 't-week',
+          title: 'Midweek chat',
+          createdAt: 0,
+          updatedAt: Date.now() - 3 * day,
+          messageCount: 2,
+        },
+        {
+          id: 't-older',
+          title: 'Ancient chat',
+          createdAt: 0,
+          updatedAt: Date.now() - 30 * day,
+          messageCount: 3,
+        },
+      ],
+    });
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(3);
+    });
+    const headers = [...document.body.querySelectorAll('.thread-group')].map(
+      (n) => n.textContent?.trim(),
+    );
+    expect(headers).toEqual(['Today', 'Previous 7 days', 'Older']);
+    // A group with no threads renders no header at all.
+    expect(headers).not.toContain('Yesterday');
+    // Each row sits in the group section under its own heading.
+    const sections = document.body.querySelectorAll('.thread-group-items');
+    expect(sections[0]?.textContent).toContain('Fresh chat');
+    expect(sections[1]?.textContent).toContain('Midweek chat');
+    expect(sections[2]?.textContent).toContain('Ancient chat');
+
+    unmount(instance);
+  });
+
+  it('opens a grouped older thread and highlights it as active', async () => {
+    const day = 86_400_000;
+    seed({
+      threadList: [
+        {
+          id: 't-today',
+          title: 'Fresh chat',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+        {
+          id: 't-older',
+          title: 'Ancient chat',
+          createdAt: 0,
+          updatedAt: Date.now() - 30 * day,
+          messageCount: 2,
+        },
+      ],
+    });
+    mock()
+      .respond('thread_load', {
+        id: 't-older',
+        title: 'Ancient chat',
+        messages: [{ id: 'm1', role: 'user', content: 'ancient question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+
+    const olderRow = [...document.body.querySelectorAll('[data-testid="thread-item"]')].find(
+      (n) => n.textContent?.includes('Ancient chat'),
+    ) as HTMLButtonElement;
+    olderRow.click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Ancient chat',
+      );
+      expect(
+        [...document.body.querySelectorAll('[data-testid="msg-user"]')].some((n) =>
+          n.textContent?.includes('ancient question'),
+        ),
+      ).toBe(true);
+      // The clicked grouped row carries the active highlight.
+      expect(olderRow.closest('.thread')?.classList.contains('active')).toBe(true);
+    });
+
+    unmount(instance);
+  });
+
+  it('renames a thread inside a non-today group', async () => {
+    const day = 86_400_000;
+    seed({
+      threadList: [
+        {
+          id: 't-older',
+          title: 'Ancient chat',
+          createdAt: 0,
+          updatedAt: Date.now() - 30 * day,
+          messageCount: 1,
+        },
+      ],
+    });
+    mock()
+      .respond('thread_load', {
+        id: 't-older',
+        title: 'Ancient chat',
+        messages: [{ id: 'm1', role: 'user', content: 'ancient question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(1);
+    });
+
+    // The row lives in the 'Older' section; the context-menu rename must work
+    // from a grouped row exactly as it did from the flat list.
+    expect(document.body.querySelector('.thread-group')?.textContent?.trim()).toBe('Older');
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    (
+      document.body.querySelector('[data-testid="thread-rename-action"]') as HTMLButtonElement
+    ).click();
+    flushSync();
+    const input = document.body.querySelector(
+      '[data-testid="thread-rename-input"]',
+    ) as HTMLInputElement;
+    expect(input.value).toBe('Ancient chat');
+    input.value = 'Renamed ancient';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    mock().respond('thread_list', [
+      {
+        id: 't-older',
+        title: 'Renamed ancient',
+        createdAt: 0,
+        updatedAt: Date.now() - 30 * day,
+        messageCount: 1,
+      },
+    ]);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-item"]')?.textContent).toContain(
+        'Renamed ancient',
+      );
+      // The row stays in its group after the refresh.
+      expect(document.body.querySelector('.thread-group')?.textContent?.trim()).toBe('Older');
+    });
+
+    unmount(instance);
+  });
+
   it('always renders the context meter, showing 0k before the first response', () => {
     seed();
     const instance = mount(ChatScreen, { target: target() });

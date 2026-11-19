@@ -8,6 +8,7 @@
   import { onMount } from 'svelte';
 
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
+  import { groupThreadsByAge } from '../../stores/groupThreads';
   import { threads } from '../../stores/threads.svelte';
   import type { ThreadMeta } from '../../transport/types';
   import type { ChatState } from './state.svelte';
@@ -21,33 +22,8 @@
     threads.refresh().catch(() => {});
   });
 
-  interface Group {
-    label: string;
-    items: ThreadMeta[];
-  }
-
-  const groups = $derived.by<Group[]>(() => {
-    const today = startOfDay(Date.now());
-    const yesterday = today - 86_400_000;
-    const buckets: Record<string, ThreadMeta[]> = { Today: [], Yesterday: [], Earlier: [] };
-    for (const thread of threads.list) {
-      const key = thread.updatedAt >= today
-        ? 'Today'
-        : thread.updatedAt >= yesterday
-          ? 'Yesterday'
-          : 'Earlier';
-      buckets[key].push(thread);
-    }
-    return (['Today', 'Yesterday', 'Earlier'] as const)
-      .map((label) => ({ label, items: buckets[label] }))
-      .filter((group) => group.items.length > 0);
-  });
-
-  function startOfDay(ts: number): number {
-    const d = new Date(ts);
-    d.setHours(0, 0, 0, 0);
-    return d.getTime();
-  }
+  /** Pure grouping lives in `stores/groupThreads.ts`; re-derives when the store list changes. */
+  const groups = $derived(groupThreadsByAge(threads.list));
 
   async function open(id: string): Promise<void> {
     await chat.openThread(id);
@@ -172,50 +148,52 @@
   </button>
 
   <nav class="thread-scroll">
-    {#each groups as group (group.label)}
-      <div class="thread-group">{group.label}</div>
-      {#each group.items as thread (thread.id)}
-        <div class="thread" class:active={thread.id === chat.threadId}>
-          <button
-            type="button"
-            class="thread-open"
-            onclick={() => open(thread.id)}
-            oncontextmenu={(event) => openMenu(thread, event)}
-            data-testid="thread-item"
-          >
-            {#if editingId === thread.id}
-              <input
-                class="t-edit"
-                data-testid="thread-rename-input"
-                bind:value={editValue}
-                use:autofocus
-                onkeydown={(event) => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    void commitRename(thread.id);
-                  } else if (event.key === 'Escape') {
-                    cancelRename();
-                  }
-                }}
-                onblur={() => void commitRename(thread.id)}
-              />
-            {:else}
-              <span class="t-title">{effectiveTitle(thread)}</span>
-            {/if}
-            <span class="t-meta">{meta(thread)}</span>
-          </button>
-          <button
-            type="button"
-            class="thread-delete"
-            title="Delete thread"
-            aria-label="Delete thread {thread.title}"
-            onclick={() => askDelete(thread)}
-            data-testid="thread-delete"
-          >
-            <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-          </button>
-        </div>
-      {/each}
+    {#each groups as group (group.key)}
+      <div class="thread-group" id="thread-group-{group.key}">{group.label}</div>
+      <div class="thread-group-items" role="group" aria-labelledby="thread-group-{group.key}">
+        {#each group.threads as thread (thread.id)}
+          <div class="thread" class:active={thread.id === chat.threadId}>
+            <button
+              type="button"
+              class="thread-open"
+              onclick={() => open(thread.id)}
+              oncontextmenu={(event) => openMenu(thread, event)}
+              data-testid="thread-item"
+            >
+              {#if editingId === thread.id}
+                <input
+                  class="t-edit"
+                  data-testid="thread-rename-input"
+                  bind:value={editValue}
+                  use:autofocus
+                  onkeydown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      void commitRename(thread.id);
+                    } else if (event.key === 'Escape') {
+                      cancelRename();
+                    }
+                  }}
+                  onblur={() => void commitRename(thread.id)}
+                />
+              {:else}
+                <span class="t-title">{effectiveTitle(thread)}</span>
+              {/if}
+              <span class="t-meta">{meta(thread)}</span>
+            </button>
+            <button
+              type="button"
+              class="thread-delete"
+              title="Delete thread"
+              aria-label="Delete thread {thread.title}"
+              onclick={() => askDelete(thread)}
+              data-testid="thread-delete"
+            >
+              <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        {/each}
+      </div>
     {/each}
     {#if threads.list.length === 0 && !threads.loading}
       <p class="thread-empty">No saved threads yet.</p>
