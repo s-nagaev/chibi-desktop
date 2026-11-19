@@ -1667,6 +1667,257 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
   });
 });
 
+
+describe('ChatScreen folder groups (roadmap item 9)', () => {
+  const mock = () => transport as MockTransport;
+
+  function target(): HTMLElement {
+    document.body.innerHTML = '';
+    const div = document.createElement('div');
+    document.body.appendChild(div);
+    return div;
+  }
+
+  function seedList(group: string | null): ThreadMeta[] {
+    return [
+      {
+        id: 't-grouped',
+        title: 'Grouped chat',
+        createdAt: 0,
+        updatedAt: Date.now(),
+        messageCount: 1,
+        group,
+      },
+      {
+        id: 't-loose',
+        title: 'Loose chat',
+        createdAt: 0,
+        updatedAt: Date.now(),
+        messageCount: 1,
+      },
+    ];
+  }
+
+  function seedTransport(): void {
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        return id === 't-grouped'
+          ? {
+              id: 't-grouped',
+              title: 'Grouped chat',
+              messages: [{ id: 'm1', role: 'user', content: 'grouped question' }],
+              group: 'Work',
+            }
+          : {
+              id: 't-loose',
+              title: 'Loose chat',
+              messages: [{ id: 'm1', role: 'user', content: 'loose question' }],
+              group: null,
+            };
+      })
+      .respond('get_cwd', undefined);
+  }
+
+  /** Right-click on a sidebar row: the shared context-menu entry point. */
+  function openContextMenu(row: Element): void {
+    row.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 12, clientY: 30 }),
+    );
+    flushSync();
+  }
+
+  /** Drive the "Move to group" flow to a new group with the given name. */
+  function moveViaNewGroup(name: string): HTMLInputElement {
+    (document.body.querySelector('[data-testid="thread-move-action"]') as HTMLButtonElement).click();
+    flushSync();
+    (document.body.querySelector('[data-testid="new-group-action"]') as HTMLButtonElement).click();
+    flushSync();
+    const input = document.body.querySelector(
+      '[data-testid="new-group-input"]',
+    ) as HTMLInputElement;
+    expect(input).not.toBeNull();
+    input.value = name;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    return input;
+  }
+
+  function lastSave(): StoredThread {
+    const saves = mock().invocations.filter((i) => i.cmd === 'thread_save');
+    return (saves[saves.length - 1].args as { thread: StoredThread }).thread;
+  }
+
+  it('moves a background thread into a new group from the context menu', async () => {
+    seed({ threadList: seedList(null) });
+    seedTransport();
+    mock().respond('thread_save', {
+      id: 't-loose',
+      title: 'Loose chat',
+      createdAt: 0,
+      updatedAt: 0,
+      messageCount: 1,
+      group: 'Work',
+    });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+
+    // Move the row that is NOT open (row[0] is the startup auto-open thread).
+    openContextMenu(document.body.querySelectorAll('[data-testid="thread-item"]')[1]);
+    const input = moveViaNewGroup('Work');
+    mock().respond('thread_list', seedList('Work'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+    await vi.waitFor(() => {
+      // The save round trip carried the untouched snapshot plus the group.
+      const saved = lastSave();
+      expect(saved.id).toBe('t-loose');
+      expect(saved.group).toBe('Work');
+      expect(saved.messages.map((m) => m.content)).toEqual(['loose question']);
+    });
+    await vi.waitFor(() => {
+      // Folder header first in the sidebar, above the age-group labels.
+      const nav = document.body.querySelector('.thread-scroll') as HTMLElement;
+      const header = nav.querySelector('[data-testid="folder-header"]') as HTMLElement;
+      expect(header.textContent).toContain('Work');
+      expect(header.textContent).toContain('1');
+      expect(header.getAttribute('aria-expanded')).toBe('true');
+      expect(nav.firstElementChild).toBe(header);
+      // Every thread still appears exactly once.
+      expect(nav.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+
+    unmount(instance);
+  });
+
+  it('collapses and re-expands a folder header (session-only state)', async () => {
+    seed({ threadList: seedList('Work') });
+    seedTransport();
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+    const header = document.body.querySelector(
+      '[data-testid="folder-header"]',
+    ) as HTMLButtonElement;
+    expect(header).not.toBeNull();
+    expect(header.getAttribute('aria-expanded')).toBe('true');
+
+    header.click();
+    flushSync();
+    expect(header.getAttribute('aria-expanded')).toBe('false');
+    // Only the ungrouped row remains visible; the folder is hidden, not deleted.
+    expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(1);
+
+    header.click();
+    flushSync();
+    expect(header.getAttribute('aria-expanded')).toBe('true');
+    expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+
+    unmount(instance);
+  });
+
+  it('clears the group with "No group" and returns the thread to the age sections', async () => {
+    seed({ threadList: seedList('Work') });
+    seedTransport();
+    mock().respond('thread_save', {
+      id: 't-grouped',
+      title: 'Grouped chat',
+      createdAt: 0,
+      updatedAt: 0,
+      messageCount: 1,
+      group: null,
+    });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="folder-header"]')).not.toBeNull();
+    });
+
+    // The grouped row is the startup auto-open thread: the move goes through
+    // the chat-state snapshot (the open thread's authoritative save path).
+    openContextMenu(document.body.querySelectorAll('[data-testid="thread-item"]')[0]);
+    (
+      document.body.querySelector('[data-testid="thread-move-action"]') as HTMLButtonElement
+    ).click();
+    flushSync();
+    mock().respond('thread_list', seedList(null));
+    (document.body.querySelector('[data-testid="no-group-action"]') as HTMLButtonElement).click();
+
+    await vi.waitFor(() => {
+      expect(lastSave().group).toBeNull();
+    });
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="folder-header"]')).toBeNull();
+      // Back in the ungrouped "Today" age section, still exactly once.
+      const items = [...document.body.querySelectorAll('[data-testid="thread-item"]')];
+      expect(items.length).toBe(2);
+      expect(items[0].textContent).toContain('Grouped chat');
+    });
+
+    unmount(instance);
+  });
+
+  it('keeps the group of the open thread across its regular snapshot saves', async () => {
+    seed({ threadList: seedList('Work') });
+    seedTransport();
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Grouped chat',
+      );
+      expect(document.body.querySelector('[data-testid="folder-header"]')).not.toBeNull();
+    });
+
+    // The auto-opened thread was loaded with group "Work"; a chat-state save
+    // (driven here by an explicit chat-state move to the same group) must
+    // carry the loaded group forward instead of dropping it.
+    mock()
+      .respond('send_request', { requestId: 'r-grp' })
+      .respond('thread_save', {
+        id: 't-grouped',
+        title: 'Grouped chat',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 1,
+        group: 'Work',
+      });
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="composer-input"]')).not.toBeNull();
+    });
+    const input = document.body.querySelector(
+      '[data-testid="composer-input"]',
+    ) as HTMLTextAreaElement;
+    input.value = 'hello again';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    mock().respond('thread_list', seedList('Work'));
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    mock().emit('backend://result', {
+      requestId: 'r-grp',
+      threadId: 't-grouped',
+      content: 'answer',
+    });
+
+    await vi.waitFor(() => {
+      expect(lastSave().group).toBe('Work');
+    });
+    // The sidebar keeps rendering the folder after the refresh.
+    expect(document.body.querySelector('[data-testid="folder-header"]')).not.toBeNull();
+
+    unmount(instance);
+  });
+});
+
 describe('ChatScreen startup: open the most recent thread', () => {
   it('opens the newest saved thread automatically at startup', async () => {
     seed({

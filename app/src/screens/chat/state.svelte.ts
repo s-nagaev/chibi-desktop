@@ -119,6 +119,12 @@ export class ChatState {
    * survive reload/restart.
    */
   private titleOverride = $state<string | null>(null);
+  /**
+   * Folder group of the open thread (`group` in the snapshot); null means
+   * ungrouped. Restored from `stored.group` in `openThread` so a group move
+   * survives the regular per-turn snapshot save, exactly like the title.
+   */
+  private groupOverride = $state<string | null>(null);
   /** Last `result` usage, for the context meter. Restored in `openThread`. */
   lastUsage = $state<UsageWire | null>(null);
   inFlight = $state(false);
@@ -242,6 +248,7 @@ export class ChatState {
     this.model = undefined;
     this.cwd = null;
     this.titleOverride = null;
+    this.groupOverride = null;
     this.lastUsage = null;
     this.resetRequestState();
     // A fresh chat preselects the account default (roadmap item 4) unless the
@@ -282,6 +289,7 @@ export class ChatState {
     // The stored title is the persisted view of the override (the getter
     // prefers it), so restoring it keeps backend renames across restarts.
     this.titleOverride = stored.title === '' ? null : stored.title;
+    this.groupOverride = stored.group?.trim() ? stored.group : null;
     // The answer arrives as `backend://cwd_update`, not as the call's value;
     // a failed probe is best effort (the chip simply stays hidden).
     this.client.invoke('get_cwd', { threadId: id }).catch(() => {});
@@ -458,6 +466,20 @@ export class ChatState {
     if (title === '' || this.threadId === '') return;
     this.titleOverride = title;
     threads.applyRename(this.threadId, title);
+    await this.save();
+  }
+
+  /**
+   * User-initiated "Move to group" for the open thread (sidebar context
+   * menu): set the override, patch the sidebar entry in place and persist
+   * via the regular snapshot. `null` clears the group. Background threads
+   * go through `threads.setGroup` instead (ThreadSidebar).
+   */
+  async moveToGroup(group: string | null): Promise<void> {
+    if (this.threadId === '') return;
+    const name = group?.trim() ?? '';
+    this.groupOverride = name === '' ? null : name;
+    threads.applyGroup(this.threadId, this.groupOverride);
     await this.save();
   }
 
@@ -837,6 +859,7 @@ export class ChatState {
         .filter((m) => !m.streaming)
         .map((m) => this.toStoredMessage(m)),
       lastModel: this.model ?? null,
+      group: this.groupOverride,
       lastUsage: this.lastUsage
         ? {
             inputTokens: this.lastUsage.inputTokens,

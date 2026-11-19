@@ -253,6 +253,8 @@ export interface ThreadMeta {
   updatedAt: number;
   messageCount: number;
   lastModel?: string | null;
+  /** Optional folder-group name; absent (or null) means ungrouped. */
+  group?: string | null;
 }
 
 export interface StoredUsage {
@@ -282,6 +284,8 @@ export interface StoredThread {
   messages: StoredMessage[];
   lastModel?: string | null;
   lastUsage?: StoredUsage | null;
+  /** Optional folder-group name; absent (or null) means ungrouped. */
+  group?: string | null;
 }
 
 /** One key of the backend dotenv file (`KeyValueWire`). */

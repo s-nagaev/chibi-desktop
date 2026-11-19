@@ -106,6 +106,11 @@ pub struct StoredThread {
     /// Last known turn usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<StoredUsage>,
+    /// Optional folder-group name the sidebar files this thread under
+    /// (roadmap item 9). Absent means ungrouped; the value is free-form
+    /// user text, so it is never interpreted by the shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// Unknown fields of a newer format revision, written back verbatim.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -122,6 +127,9 @@ pub struct ThreadMeta {
     pub updated_at: u64,
     pub message_count: usize,
     pub last_model: Option<String>,
+    /// Optional folder-group name, projected from [`StoredThread::group`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 impl StoredThread {
@@ -134,6 +142,7 @@ impl StoredThread {
             updated_at: self.updated_at,
             message_count: self.messages.len(),
             last_model: self.last_model.clone(),
+            group: self.group.clone(),
         }
     }
 }
@@ -367,6 +376,7 @@ mod tests {
                 output_tokens: 20,
                 context_window: Some(200_000),
             }),
+            group: None,
             extra: Map::new(),
         }
     }
@@ -380,6 +390,40 @@ mod tests {
         assert_eq!(meta.title, "First chat");
         let loaded = load(&root, &thread.id).unwrap();
         assert_eq!(loaded, thread, "every recorded field survives the store");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn group_persists_through_the_store_and_clears_back_to_ungrouped() {
+        let root = temp_root("group");
+        let mut thread = sample_thread("0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6072", "Team chat", 10);
+        thread.group = Some("Work".to_owned());
+        let meta = save(&root, &thread).unwrap();
+        assert_eq!(
+            meta.group.as_deref(),
+            Some("Work"),
+            "meta projects the group"
+        );
+        let loaded = load(&root, &thread.id).unwrap();
+        assert_eq!(loaded.group.as_deref(), Some("Work"));
+        let metas = list(&root).unwrap();
+        assert_eq!(
+            metas[0].group.as_deref(),
+            Some("Work"),
+            "thread_list carries it"
+        );
+
+        // Clearing drops the key from the snapshot entirely: absence is the
+        // ungrouped state, so older readers see no trace of the feature.
+        thread.group = None;
+        save(&root, &thread).unwrap();
+        let body = std::fs::read_to_string(thread_path(&root, &thread.id)).unwrap();
+        assert!(
+            !body.contains("group"),
+            "cleared group must not be serialized"
+        );
+        let metas = list(&root).unwrap();
+        assert_eq!(metas[0].group, None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

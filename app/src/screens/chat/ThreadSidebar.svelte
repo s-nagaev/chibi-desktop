@@ -8,6 +8,7 @@
   import { onMount } from 'svelte';
 
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
+  import { partitionByFolder } from '../../stores/folderGroups';
   import { groupThreadsByAge } from '../../stores/groupThreads';
   import { threads } from '../../stores/threads.svelte';
   import type { ThreadMeta } from '../../transport/types';
@@ -23,8 +24,22 @@
     threads.refresh().catch(() => {});
   });
 
-  /** Pure grouping lives in `stores/groupThreads.ts`; re-derives when the store list changes. */
-  const groups = $derived(groupThreadsByAge(threads.list));
+  /**
+   * Folder groups (roadmap item 9) first, then the ungrouped threads through
+   * the existing age grouping; every thread lands in exactly one section.
+   */
+  const partition = $derived(partitionByFolder(threads.list));
+  const groups = $derived(groupThreadsByAge(partition.ungrouped));
+
+  /**
+   * Collapsed folder headers, per session only (never persisted): a fresh
+   * launch re-expands every group.
+   */
+  let collapsedFolders = $state<Record<string, boolean>>({});
+
+  function toggleFolder(name: string): void {
+    collapsedFolders[name] = !collapsedFolders[name];
+  }
 
   // --- Thread search (roadmap item 2) --------------------------------------
 
@@ -90,12 +105,18 @@
 
   function openMenu(thread: ThreadMeta, event: MouseEvent): void {
     menuFor = thread;
+    moveFor = null;
+    enteringNewGroup = false;
+    newGroupValue = '';
     menuX = event.clientX;
     menuY = event.clientY;
   }
 
   function closeMenu(): void {
     menuFor = null;
+    moveFor = null;
+    enteringNewGroup = false;
+    newGroupValue = '';
   }
 
   function startRename(thread: ThreadMeta): void {
@@ -148,6 +169,47 @@
     node.select();
   }
 
+  // --- Move to group (roadmap item 9) ---------------------------------------
+
+  /** The thread the move flow targets; non-null switches the menu content. */
+  let moveFor = $state<ThreadMeta | null>(null);
+  let enteringNewGroup = $state(false);
+  let newGroupValue = $state('');
+
+  function startMove(thread: ThreadMeta): void {
+    moveFor = thread;
+    enteringNewGroup = false;
+    newGroupValue = '';
+  }
+
+  function commitNewGroup(): void {
+    const name = newGroupValue.trim();
+    if (name === '') return;
+    void commitGroup(name);
+  }
+
+  /**
+   * Assign (or clear with `null`) the folder group. The open thread goes
+   * through the chat state (its snapshot is authoritative and refreshed on
+   * every turn); every other row through a load-mutate-save round trip.
+   */
+  async function commitGroup(name: string | null): Promise<void> {
+    const thread = moveFor;
+    moveFor = null;
+    enteringNewGroup = false;
+    newGroupValue = '';
+    if (thread === null) return;
+    if (thread.id === chat.threadId) {
+      await chat.moveToGroup(name);
+      return;
+    }
+    try {
+      await threads.setGroup(thread.id, name);
+    } catch {
+      // Transport failure keeps the previous placement.
+    }
+  }
+
   function meta(thread: ThreadMeta): string {
     const model = thread.lastModel ? ` \u00b7 ${thread.lastModel}` : '';
     return `${thread.messageCount} messages${model}`;
@@ -158,11 +220,11 @@
   onpointerdown={(event) => {
     const target = event.target as Element | null;
     if (menuFor !== null && !target?.closest('[data-thread-menu]')) {
-      menuFor = null;
+      closeMenu();
     }
   }}
   onkeydown={(event) => {
-    if (event.key === 'Escape' && editingId === null) menuFor = null;
+    if (event.key === 'Escape' && editingId === null) closeMenu();
     handleShortcut(event);
   }}
 />
@@ -186,50 +248,82 @@
   </div>
 
   <nav class="thread-scroll">
+    {#snippet threadRow(thread: ThreadMeta)}
+      <div class="thread" class:active={thread.id === chat.threadId}>
+        <button
+          type="button"
+          class="thread-open"
+          onclick={() => open(thread.id)}
+          oncontextmenu={(event) => openMenu(thread, event)}
+          data-testid="thread-item"
+        >
+          {#if editingId === thread.id}
+            <input
+              class="t-edit"
+              data-testid="thread-rename-input"
+              bind:value={editValue}
+              use:autofocus
+              onkeydown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  void commitRename(thread.id);
+                } else if (event.key === 'Escape') {
+                  cancelRename();
+                }
+              }}
+              onblur={() => void commitRename(thread.id)}
+            />
+          {:else}
+            <span class="t-title">{effectiveTitle(thread)}</span>
+          {/if}
+          <span class="t-meta">{meta(thread)}</span>
+        </button>
+        <button
+          type="button"
+          class="thread-delete"
+          title="Delete thread"
+          aria-label="Delete thread {thread.title}"
+          onclick={() => askDelete(thread)}
+          data-testid="thread-delete"
+        >
+          <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    {/snippet}
+
+    {#each partition.folders as folder (folder.name)}
+      <button
+        type="button"
+        class="thread-group folder-header"
+        onclick={() => toggleFolder(folder.name)}
+        aria-expanded={!collapsedFolders[folder.name]}
+        data-testid="folder-header"
+      >
+        <svg
+          class="chev"
+          class:collapsed={collapsedFolders[folder.name]}
+          width="8"
+          height="8"
+          viewBox="0 0 8 8"
+          fill="none"
+          aria-hidden="true"
+        ><path d="M2 1l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span class="folder-name">{folder.name}</span>
+        <span class="folder-count">{folder.threads.length}</span>
+      </button>
+      {#if !collapsedFolders[folder.name]}
+        <div class="thread-group-items" role="group" aria-label="{folder.name} group">
+          {#each folder.threads as thread (thread.id)}
+            {@render threadRow(thread)}
+          {/each}
+        </div>
+      {/if}
+    {/each}
     {#each groups as group (group.key)}
       <div class="thread-group" id="thread-group-{group.key}">{group.label}</div>
       <div class="thread-group-items" role="group" aria-labelledby="thread-group-{group.key}">
         {#each group.threads as thread (thread.id)}
-          <div class="thread" class:active={thread.id === chat.threadId}>
-            <button
-              type="button"
-              class="thread-open"
-              onclick={() => open(thread.id)}
-              oncontextmenu={(event) => openMenu(thread, event)}
-              data-testid="thread-item"
-            >
-              {#if editingId === thread.id}
-                <input
-                  class="t-edit"
-                  data-testid="thread-rename-input"
-                  bind:value={editValue}
-                  use:autofocus
-                  onkeydown={(event) => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault();
-                      void commitRename(thread.id);
-                    } else if (event.key === 'Escape') {
-                      cancelRename();
-                    }
-                  }}
-                  onblur={() => void commitRename(thread.id)}
-                />
-              {:else}
-                <span class="t-title">{effectiveTitle(thread)}</span>
-              {/if}
-              <span class="t-meta">{meta(thread)}</span>
-            </button>
-            <button
-              type="button"
-              class="thread-delete"
-              title="Delete thread"
-              aria-label="Delete thread {thread.title}"
-              onclick={() => askDelete(thread)}
-              data-testid="thread-delete"
-            >
-              <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-            </button>
-          </div>
+          {@render threadRow(thread)}
         {/each}
       </div>
     {/each}
@@ -249,25 +343,84 @@
     data-testid="thread-context-menu"
     style="left: {menuX}px; top: {menuY}px;"
   >
-    <button
-      type="button"
-      class="ctx-item"
-      role="menuitem"
-      onclick={() => menuFor !== null && startRename(menuFor)}
-      data-testid="thread-rename-action"
-    >
-      Rename
-    </button>
-    <button
-      type="button"
-      class="ctx-item"
-      role="menuitem"
-      disabled={chat.forking}
-      onclick={() => menuFor !== null && fork(menuFor)}
-      data-testid="thread-fork-action"
-    >
-      {chat.forking ? 'Forking…' : 'Fork'}
-    </button>
+    {#if moveFor === null}
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => menuFor !== null && startRename(menuFor)}
+        data-testid="thread-rename-action"
+      >
+        Rename
+      </button>
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => menuFor !== null && startMove(menuFor)}
+        data-testid="thread-move-action"
+      >
+        Move to group
+      </button>
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        disabled={chat.forking}
+        onclick={() => menuFor !== null && fork(menuFor)}
+        data-testid="thread-fork-action"
+      >
+        {chat.forking ? 'Forking…' : 'Fork'}
+      </button>
+    {:else}
+      {#each partition.folders as folder (folder.name)}
+        <button
+          type="button"
+          class="ctx-item"
+          role="menuitem"
+          onclick={() => void commitGroup(folder.name)}
+          data-testid="folder-option"
+        >
+          {folder.name}
+        </button>
+      {/each}
+      {#if enteringNewGroup}
+        <input
+          class="g-edit"
+          placeholder="New group name"
+          data-testid="new-group-input"
+          bind:value={newGroupValue}
+          use:autofocus
+          onkeydown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              commitNewGroup();
+            } else if (event.key === 'Escape') {
+              closeMenu();
+            }
+          }}
+        />
+      {:else}
+        <button
+          type="button"
+          class="ctx-item"
+          role="menuitem"
+          onclick={() => (enteringNewGroup = true)}
+          data-testid="new-group-action"
+        >
+          New group…
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => void commitGroup(null)}
+        data-testid="no-group-action"
+      >
+        No group
+      </button>
+    {/if}
   </div>
 {/if}
 
@@ -355,6 +508,59 @@
     letter-spacing: 0.09em;
     color: var(--text-faint);
     padding: var(--sp-3) var(--sp-2) var(--sp-1);
+  }
+
+  /* Collapsible folder header (roadmap item 9): same look as the age labels,
+     plus the chevron and thread count. */
+  .folder-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    border: none;
+    background: none;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .folder-header .chev {
+    flex: none;
+    transform: rotate(90deg);
+    transition: transform 120ms ease;
+  }
+
+  .folder-header .chev.collapsed {
+    transform: rotate(0deg);
+  }
+
+  .folder-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .folder-count {
+    flex: none;
+    margin-left: auto;
+    font-weight: 400;
+    letter-spacing: 0;
+    text-transform: none;
+  }
+
+  .g-edit {
+    display: block;
+    width: 100%;
+    margin: 2px 0;
+    padding: 4px 8px;
+    border: 1px solid var(--accent);
+    border-radius: var(--r-sm);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+  }
+
+  .g-edit:focus {
+    outline: none;
   }
 
   .thread {
