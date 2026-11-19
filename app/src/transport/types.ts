@@ -212,7 +212,7 @@ export type InstallProgressEvent = {
 };
 
 // ---------------------------------------------------------------------------
-// Commands (the 26 commands registered in `src-tauri/src/lib.rs`)
+// Commands (the 30 commands registered in `src-tauri/src/lib.rs`)
 // ---------------------------------------------------------------------------
 
 /** App-level settings (`AppSettings`, app_settings.rs). */
@@ -443,6 +443,27 @@ export interface CommandMap {
    * shell answers locally (no backend traffic); the query travels trimmed.
    */
   thread_search: [{ query: string }, ThreadHit[]];
+  /**
+   * Persisted folder group names (roadmap item 9 follow-up), canonical
+   * case-insensitive alphabetical order. The list lives beside the thread
+   * snapshots, so a group that holds no thread survives a restart.
+   */
+  group_list: [undefined, string[]];
+  /**
+   * Create one persisted group. A blank name fails with `invalid_value`; an
+   * existing name (case-insensitive, after trimming) is not duplicated.
+   */
+  group_create: [{ name: string }, string[]];
+  /**
+   * Rename one persisted group and re-file its threads. A blank name fails
+   * with `invalid_value`; a target that already exists (case-insensitive)
+   * merges the two groups.
+   */
+  group_rename: [{ from: string; to: string }, string[]];
+  /**
+   * Delete one persisted group and ungroup its threads; no chat is deleted.
+   */
+  group_delete: [{ name: string }, string[]];
   app_version: [undefined, string];
 }
 

@@ -1,15 +1,17 @@
 <script lang="ts">
   /**
    * Thread sidebar (mockup `.sidebar`): list from the threads store, day
-   * grouping, new chat, open, delete (modal confirm) and rename (context
-   * menu + inline edit). The store owns persistence CRUD; this component
-   * only calls it.
+   * grouping, folder groups with their own context menu (create on the
+   * background, rename and delete on a header), new chat, open, delete (modal
+   * confirm) and rename (context menu + inline edit). The stores own
+   * persistence CRUD; this component only calls them.
    */
   import { onMount } from 'svelte';
 
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
   import { partitionByFolder } from '../../stores/folderGroups';
   import { groupThreadsByAge } from '../../stores/groupThreads';
+  import { groups } from '../../stores/groups.svelte';
   import { threads } from '../../stores/threads.svelte';
   import type { ThreadMeta } from '../../transport/types';
   import type { ChatState } from './state.svelte';
@@ -22,14 +24,16 @@
     // A failed mount-time refresh (transport not ready, etc.) must not become
     // an unhandled rejection in the webview; the sidebar shows the empty state.
     threads.refresh().catch(() => {});
+    groups.refresh().catch(() => {});
   });
 
   /**
    * Folder groups (roadmap item 9) first, then the ungrouped threads through
-   * the existing age grouping; every thread lands in exactly one section.
+   * the existing age grouping; every thread lands in exactly one section. The
+   * persisted group list is unioned in, so an empty group still renders.
    */
-  const partition = $derived(partitionByFolder(threads.list));
-  const groups = $derived(groupThreadsByAge(partition.ungrouped));
+  const partition = $derived(partitionByFolder(threads.list, groups.list));
+  const ageGroups = $derived(groupThreadsByAge(partition.ungrouped));
 
   /**
    * Collapsed folder headers, per session only (never persisted): a fresh
@@ -59,7 +63,14 @@
     const typing =
       target !== null &&
       (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
-    if (event.key !== '/' || typing || searchOpen || pendingDelete !== null) return;
+    if (
+      event.key !== '/' ||
+      typing ||
+      searchOpen ||
+      pendingDelete !== null ||
+      pendingGroupDelete !== null
+    )
+      return;
     event.preventDefault();
     openSearch();
   }
@@ -108,6 +119,8 @@
     moveFor = null;
     enteringNewGroup = false;
     newGroupValue = '';
+    closeBackgroundMenu();
+    closeGroupMenu();
     menuX = event.clientX;
     menuY = event.clientY;
   }
@@ -214,6 +227,150 @@
     const model = thread.lastModel ? ` \u00b7 ${thread.lastModel}` : '';
     return `${thread.messageCount} messages${model}`;
   }
+
+  // --- Group management (roadmap item 9 follow-up) --------------------------
+
+  /** The thread-list background menu ("New group"), at its own coordinates. */
+  let bgMenuOpen = $state(false);
+  let bgMenuX = $state(0);
+  let bgMenuY = $state(0);
+  /** The background menu is showing its inline name entry. */
+  let creatingGroup = $state(false);
+  let newGroupName = $state('');
+
+  /** The group whose header menu (Rename / Delete) is open. */
+  let groupMenuFor = $state<string | null>(null);
+  let groupMenuX = $state(0);
+  let groupMenuY = $state(0);
+  /** The group being renamed inline in its header row. */
+  let renamingGroup = $state<string | null>(null);
+  let groupRenameValue = $state('');
+  /** The group whose delete confirmation modal is open. */
+  let pendingGroupDelete = $state<string | null>(null);
+
+  /**
+   * Right-click on the thread-list background opens the "New group" menu. A
+   * right-click on a thread row or on a group header belongs to that target:
+   * those elements carry their own handler and this guard leaves their event
+   * alone, so the three targets never overlap.
+   */
+  function openBackgroundMenu(event: MouseEvent): void {
+    const target = event.target as Element | null;
+    if (target?.closest('.thread') || target?.closest('[data-testid="folder-header"]')) return;
+    event.preventDefault();
+    closeMenu();
+    closeGroupMenu();
+    bgMenuOpen = true;
+    creatingGroup = false;
+    newGroupName = '';
+    bgMenuX = event.clientX;
+    bgMenuY = event.clientY;
+  }
+
+  function closeBackgroundMenu(): void {
+    bgMenuOpen = false;
+    creatingGroup = false;
+    newGroupName = '';
+  }
+
+  /** The "New group" item switches the menu into its inline name entry. */
+  function startNewGroup(): void {
+    creatingGroup = true;
+    newGroupName = '';
+  }
+
+  /**
+   * Commit the background "New group" entry. A blank name is dropped. A name
+   * that already exists (case-insensitive, after trimming) is not duplicated:
+   * the persisted list is deduplicated, so the entry simply closes and the
+   * existing group stays as it is.
+   */
+  async function commitNewGroupFromBackground(): Promise<void> {
+    const name = newGroupName.trim();
+    closeBackgroundMenu();
+    if (name === '') return;
+    try {
+      await groups.create(name);
+    } catch {
+      // A transport failure leaves the previous group list in place.
+    }
+  }
+
+  function openGroupMenu(name: string, event: MouseEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    closeMenu();
+    closeBackgroundMenu();
+    groupMenuFor = name;
+    groupMenuX = event.clientX;
+    groupMenuY = event.clientY;
+  }
+
+  function closeGroupMenu(): void {
+    groupMenuFor = null;
+  }
+
+  function startGroupRename(name: string): void {
+    closeGroupMenu();
+    renamingGroup = name;
+    groupRenameValue = name;
+  }
+
+  /** Escape and blur cancel the inline rename; nothing is persisted. */
+  function cancelGroupRename(): void {
+    renamingGroup = null;
+  }
+
+  /**
+   * Commit the inline group rename. Enter saves; Escape and blur cancel. A
+   * blank name is rejected and a name equal to the current one
+   * (case-insensitively) is a no-op. The shell renames the group and re-files
+   * its threads, then the sidebar list is refreshed so the rows follow.
+   */
+  async function commitGroupRename(name: string): Promise<void> {
+    // Enter already committed (the input unmounted): the trailing blur of the
+    // removal must be a no-op.
+    if (renamingGroup !== name) return;
+    renamingGroup = null;
+    const next = groupRenameValue.trim();
+    if (next === '' || next.toLowerCase() === name.toLowerCase()) return;
+    try {
+      await groups.rename(name, next);
+      // The open thread's own group override must follow the rename, or its
+      // next regular snapshot save would restore the old name.
+      chat.applyGroupRename(name, next);
+      await threads.refresh();
+    } catch {
+      // A transport failure keeps the previous name everywhere.
+    }
+  }
+
+  function askGroupDelete(name: string): void {
+    closeGroupMenu();
+    pendingGroupDelete = name;
+  }
+
+  function cancelGroupDelete(): void {
+    pendingGroupDelete = null;
+  }
+
+  /**
+   * Confirm the group delete: the group leaves the persisted list and its
+   * threads lose their group, so they reappear ungrouped. No chat is deleted;
+   * the thread list is refreshed so the sidebar shows the ungrouped rows.
+   */
+  async function removeGroup(): Promise<void> {
+    const name = pendingGroupDelete;
+    pendingGroupDelete = null;
+    if (name === null) return;
+    try {
+      await groups.remove(name);
+      chat.clearGroup(name);
+      await threads.refresh();
+    } catch {
+      // The group and its threads stay as they were.
+    }
+  }
 </script>
 
 <svelte:window
@@ -222,9 +379,19 @@
     if (menuFor !== null && !target?.closest('[data-thread-menu]')) {
       closeMenu();
     }
+    if (bgMenuOpen && !target?.closest('[data-sidebar-menu]')) {
+      closeBackgroundMenu();
+    }
+    if (groupMenuFor !== null && !target?.closest('[data-group-menu]')) {
+      closeGroupMenu();
+    }
   }}
   onkeydown={(event) => {
-    if (event.key === 'Escape' && editingId === null) closeMenu();
+    if (event.key === 'Escape' && editingId === null) {
+      closeMenu();
+      closeBackgroundMenu();
+      closeGroupMenu();
+    }
     handleShortcut(event);
   }}
 />
@@ -247,7 +414,7 @@
     </button>
   </div>
 
-  <nav class="thread-scroll">
+  <nav class="thread-scroll" data-testid="thread-scroll" oncontextmenu={openBackgroundMenu}>
     {#snippet threadRow(thread: ThreadMeta)}
       <div class="thread" class:active={thread.id === chat.threadId}>
         <button
@@ -292,25 +459,46 @@
     {/snippet}
 
     {#each partition.folders as folder (folder.name)}
-      <button
-        type="button"
-        class="thread-group folder-header"
-        onclick={() => toggleFolder(folder.name)}
-        aria-expanded={!collapsedFolders[folder.name]}
-        data-testid="folder-header"
-      >
-        <svg
-          class="chev"
-          class:collapsed={collapsedFolders[folder.name]}
-          width="8"
-          height="8"
-          viewBox="0 0 8 8"
-          fill="none"
-          aria-hidden="true"
-        ><path d="M2 1l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span class="folder-name">{folder.name}</span>
-        <span class="folder-count">{folder.threads.length}</span>
-      </button>
+      {#if renamingGroup === folder.name}
+        <div class="thread-group folder-header">
+          <input
+            class="g-edit"
+            data-testid="group-rename-input"
+            bind:value={groupRenameValue}
+            use:autofocus
+            onkeydown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                void commitGroupRename(folder.name);
+              } else if (event.key === 'Escape') {
+                cancelGroupRename();
+              }
+            }}
+            onblur={cancelGroupRename}
+          />
+        </div>
+      {:else}
+        <button
+          type="button"
+          class="thread-group folder-header"
+          onclick={() => toggleFolder(folder.name)}
+          oncontextmenu={(event) => openGroupMenu(folder.name, event)}
+          aria-expanded={!collapsedFolders[folder.name]}
+          data-testid="folder-header"
+        >
+          <svg
+            class="chev"
+            class:collapsed={collapsedFolders[folder.name]}
+            width="8"
+            height="8"
+            viewBox="0 0 8 8"
+            fill="none"
+            aria-hidden="true"
+          ><path d="M2 1l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="folder-name">{folder.name}</span>
+          <span class="folder-count">{folder.threads.length}</span>
+        </button>
+      {/if}
       {#if !collapsedFolders[folder.name]}
         <div class="thread-group-items" role="group" aria-label="{folder.name} group">
           {#each folder.threads as thread (thread.id)}
@@ -319,7 +507,7 @@
         </div>
       {/if}
     {/each}
-    {#each groups as group (group.key)}
+    {#each ageGroups as group (group.key)}
       <div class="thread-group" id="thread-group-{group.key}">{group.label}</div>
       <div class="thread-group-items" role="group" aria-labelledby="thread-group-{group.key}">
         {#each group.threads as thread (thread.id)}
@@ -422,6 +610,90 @@
       </button>
     {/if}
   </div>
+{/if}
+
+{#if bgMenuOpen}
+  <div
+    class="ctx-menu"
+    role="menu"
+    data-sidebar-menu=""
+    data-testid="sidebar-context-menu"
+    style="left: {bgMenuX}px; top: {bgMenuY}px;"
+  >
+    {#if creatingGroup}
+      <input
+        class="g-edit"
+        placeholder="New group name"
+        data-testid="new-group-input"
+        bind:value={newGroupName}
+        use:autofocus
+        onkeydown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            void commitNewGroupFromBackground();
+          } else if (event.key === 'Escape') {
+            closeBackgroundMenu();
+          }
+        }}
+      />
+    {:else}
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={startNewGroup}
+        data-testid="sidebar-new-group-action"
+      >
+        New group
+      </button>
+    {/if}
+  </div>
+{/if}
+
+{#if groupMenuFor !== null}
+  <div
+    class="ctx-menu"
+    role="menu"
+    data-group-menu=""
+    data-testid="group-context-menu"
+    style="left: {groupMenuX}px; top: {groupMenuY}px;"
+  >
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      onclick={() => groupMenuFor !== null && startGroupRename(groupMenuFor)}
+      data-testid="group-rename-action"
+    >
+      Rename
+    </button>
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      onclick={() => groupMenuFor !== null && askGroupDelete(groupMenuFor)}
+      data-testid="group-delete-action"
+    >
+      Delete
+    </button>
+  </div>
+{/if}
+
+{#if pendingGroupDelete !== null}
+  <ConfirmDialog
+    title="Delete group"
+    onconfirm={() => void removeGroup()}
+    oncancel={cancelGroupDelete}
+  >
+    <p class="del-text">
+      Delete group
+      <span class="del-title" title={pendingGroupDelete}>"{pendingGroupDelete}"</span>?
+    </p>
+    <p>
+      The chats in this group are not deleted: they stay in your sidebar and simply become
+      ungrouped.
+    </p>
+  </ConfirmDialog>
 {/if}
 
 {#if pendingDelete !== null}

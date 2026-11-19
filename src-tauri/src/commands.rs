@@ -125,6 +125,7 @@ impl From<StoreError> for CmdError {
         match err {
             StoreError::InvalidId(_) => Self::new(codes::INVALID_THREAD_ID, err.to_string()),
             StoreError::NotFound(_) => Self::new(codes::NOT_FOUND, err.to_string()),
+            StoreError::InvalidGroupName(_) => Self::new(codes::INVALID_VALUE, err.to_string()),
             StoreError::Corrupt { .. } | StoreError::Io(_) => Self::new(codes::IO, err.to_string()),
         }
     }
@@ -530,6 +531,32 @@ impl AppState {
         Ok(thread_store::search(&self.data_dir, query)?)
     }
 
+    /// Persisted folder group names (roadmap item 9 follow-up), canonical
+    /// order. Strictly local: the list lives beside the thread snapshots and
+    /// never reaches the backend.
+    pub fn group_list(&self) -> Result<Vec<String>, CmdError> {
+        Ok(thread_store::list_groups(&self.data_dir)?)
+    }
+
+    /// Create one persisted group; answers the new canonical list. A blank
+    /// name is refused, an existing one (case-insensitive) is not duplicated.
+    pub fn group_create(&self, name: &str) -> Result<Vec<String>, CmdError> {
+        Ok(thread_store::create_group(&self.data_dir, name)?)
+    }
+
+    /// Rename one persisted group and re-file its threads; answers the new
+    /// canonical list. Blank names are refused; a target that already exists
+    /// (case-insensitive) merges the two groups.
+    pub fn group_rename(&self, from: &str, to: &str) -> Result<Vec<String>, CmdError> {
+        Ok(thread_store::rename_group(&self.data_dir, from, to)?)
+    }
+
+    /// Delete one persisted group and ungroup its threads (no chat is
+    /// deleted); answers the new canonical list.
+    pub fn group_delete(&self, name: &str) -> Result<Vec<String>, CmdError> {
+        Ok(thread_store::delete_group(&self.data_dir, name)?)
+    }
+
     /// Clone a source thread's backend history into a fresh thread: the
     /// backend's `/new_thread_with_current_context` hidden command, sent as an
     /// ordinary request on the destination thread's identity. The bridge
@@ -911,6 +938,43 @@ pub fn thread_search(
     state.thread_search(&query)
 }
 
+/// Persisted folder group names (roadmap item 9 follow-up), in canonical
+/// case-insensitive alphabetical order. `invoke("group_list")` answers the
+/// explicit groups, including the ones that currently hold no thread.
+#[tauri::command]
+pub fn group_list(state: State<'_, AppState>) -> Result<Vec<String>, CmdError> {
+    state.group_list()
+}
+
+/// Create one persisted group: `invoke("group_create", { name })` answers the
+/// new canonical list. A blank name fails with `invalid_value`; an existing
+/// name (case-insensitive) is not duplicated.
+#[tauri::command]
+pub fn group_create(state: State<'_, AppState>, name: String) -> Result<Vec<String>, CmdError> {
+    state.group_create(&name)
+}
+
+/// Rename one persisted group and re-file its threads:
+/// `invoke("group_rename", { from, to })` answers the new canonical list.
+/// Blank names fail with `invalid_value`; a target that already exists
+/// (case-insensitive) merges the two groups.
+#[tauri::command]
+pub fn group_rename(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+) -> Result<Vec<String>, CmdError> {
+    state.group_rename(&from, &to)
+}
+
+/// Delete one persisted group and ungroup its threads:
+/// `invoke("group_delete", { name })` answers the new canonical list. No chat
+/// is deleted, the threads of the group stay and become ungrouped.
+#[tauri::command]
+pub fn group_delete(state: State<'_, AppState>, name: String) -> Result<Vec<String>, CmdError> {
+    state.group_delete(&name)
+}
+
 /// Crate version, for the sidebar's About/footer row.
 #[tauri::command]
 pub fn app_version() -> String {
@@ -1002,6 +1066,45 @@ mod tests {
             "a title-only hit reports no body match"
         );
         assert!(state.thread_search("   ").unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_commands_round_trip_and_regroup_threads_through_the_state() {
+        let (state, root) = test_state("groups").await;
+        assert!(state.group_list().unwrap().is_empty());
+
+        let mut thread = sample_thread();
+        thread.group = Some("Work".to_owned());
+        state.thread_save(&thread).unwrap();
+
+        assert_eq!(state.group_create("Work").unwrap(), ["Work"]);
+        assert_eq!(
+            state.group_create("  ").unwrap_err().code,
+            codes::INVALID_VALUE,
+            "a blank group name is refused"
+        );
+
+        let renamed = state.group_rename("work", "Personal").unwrap();
+        assert_eq!(renamed, ["Personal"]);
+        assert_eq!(
+            state.thread_load(&thread.id).unwrap().group.as_deref(),
+            Some("Personal"),
+            "the thread follows the rename"
+        );
+        assert_eq!(
+            state.thread_list().unwrap()[0].group.as_deref(),
+            Some("Personal")
+        );
+
+        let after_delete = state.group_delete("Personal").unwrap();
+        assert!(after_delete.is_empty());
+        assert!(state.thread_list().unwrap()[0].group.is_none());
+        assert_eq!(
+            state.thread_list().unwrap().len(),
+            1,
+            "deleting a group never deletes a chat"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

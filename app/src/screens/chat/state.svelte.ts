@@ -484,6 +484,30 @@ export class ChatState {
   }
 
   /**
+   * Keep the open thread's group override in step with a sidebar group rename
+   * (roadmap item 9 follow-up): when the open thread sat in the renamed group,
+   * its override follows the new name, so the next regular snapshot save does
+   * not restore the old one. A name comparison is case-insensitive, the same
+   * identity the sidebar groups by.
+   */
+  applyGroupRename(from: string, to: string): void {
+    const current = this.groupOverride;
+    if (current === null || current.toLowerCase() !== from.trim().toLowerCase()) return;
+    this.groupOverride = to.trim();
+  }
+
+  /**
+   * Drop the open thread's group override when its group is deleted (roadmap
+   * item 9 follow-up): the thread becomes ungrouped, so the next snapshot save
+   * persists it without a group instead of resurrecting the deleted name.
+   */
+  clearGroup(name: string): void {
+    const current = this.groupOverride;
+    if (current === null || current.toLowerCase() !== name.trim().toLowerCase()) return;
+    this.groupOverride = null;
+  }
+
+  /**
    * Sidebar `Fork` (roadmap item 5): clone the source thread's backend
    * history into a fresh thread via `fork_thread` (the backend's
    * `/new_thread_with_current_context`), then persist a local snapshot for

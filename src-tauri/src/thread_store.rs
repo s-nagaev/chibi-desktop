@@ -29,6 +29,12 @@ use serde_json::{Map, Value};
 /// Directory (relative to the desktop data root) holding thread snapshots.
 pub const THREADS_DIR: &str = "threads";
 
+/// File (relative to the desktop data root) holding the persisted folder
+/// group names (roadmap item 9 follow-up). It sits beside `threads/`, so the
+/// explicit group list survives a restart on its own, including the groups
+/// that currently hold no thread.
+pub const GROUPS_FILE: &str = "groups.json";
+
 /// Role of a [`StoredMessage`] bubble. Kept as a plain string so a role a
 /// future build records survives a round trip through this module.
 pub const ROLE_USER: &str = "user";
@@ -45,6 +51,9 @@ pub enum StoreError {
     /// No snapshot for that thread id.
     #[error("thread not found: {0}")]
     NotFound(String),
+    /// The group name is unusable (empty after trimming).
+    #[error("invalid group name: {0}")]
+    InvalidGroupName(String),
     /// The snapshot exists but is not a JSON thread document.
     #[error("corrupt thread snapshot `{path}`: {reason}")]
     Corrupt { path: String, reason: String },
@@ -114,6 +123,17 @@ pub struct StoredThread {
     /// Unknown fields of a newer format revision, written back verbatim.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// The `groups.json` document: the explicit folder group names. A struct (not
+/// a bare array) leaves room for future fields without breaking the format,
+/// matching the additive discipline of the thread snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GroupsFile {
+    /// Group names, canonical order.
+    #[serde(default)]
+    pub groups: Vec<String>,
 }
 
 /// Sidebar projection of one snapshot: everything `thread_list` needs without
@@ -475,6 +495,185 @@ pub fn delete(root: &Path, thread_id: &str) -> Result<bool, StoreError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(StoreError::Io(e)),
     }
+}
+
+/// Path of the persisted group list under an explicit data root.
+pub fn groups_path(root: &Path) -> PathBuf {
+    root.join(GROUPS_FILE)
+}
+
+/// Canonical form of a group name: trimmed. An empty result means "no group",
+/// so a blank name can never create a phantom header.
+pub fn normalize_group_name(name: &str) -> String {
+    name.trim().to_owned()
+}
+
+/// The case-insensitive identity of a group name: trimmed, lowercased. Two
+/// names that differ only by case or surrounding spaces share one identity.
+fn group_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// Canonicalize a group list: trim every name, drop the blanks, keep the first
+/// spelling of a case-insensitive collision and sort case-insensitively
+/// alphabetical. This is the one form of the list this store writes.
+fn canonical_groups(names: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for raw in names {
+        let name = normalize_group_name(&raw);
+        if name.is_empty() || !seen.insert(group_key(&name)) {
+            continue;
+        }
+        out.push(name);
+    }
+    out.sort_by_key(|name| name.to_lowercase());
+    out
+}
+
+/// Persisted group names in canonical order. A missing file means "no groups
+/// yet" and answers an empty list, so an older data root loads unchanged and
+/// needs no migration. A corrupt document degrades to an empty list with a
+/// diagnostics trace: the group list is auxiliary sidebar state and must never
+/// keep the app from starting.
+pub fn list_groups(root: &Path) -> Result<Vec<String>, StoreError> {
+    let path = groups_path(root);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    match serde_json::from_str::<GroupsFile>(&text) {
+        Ok(file) => Ok(canonical_groups(file.groups)),
+        Err(e) => {
+            chibi_client::diag::append_client_event(format!(
+                "group_list: skipping {}: {e}",
+                path.display()
+            ));
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Write the persisted group list atomically (temp file + rename, the same
+/// discipline as a thread snapshot) and answer the stored canonical list.
+pub fn save_groups(root: &Path, groups: &[String]) -> Result<Vec<String>, StoreError> {
+    let stored = canonical_groups(groups.to_vec());
+    let file = GroupsFile {
+        groups: stored.clone(),
+    };
+    let body = serde_json::to_string_pretty(&file).map_err(|e| StoreError::Corrupt {
+        path: groups_path(root).display().to_string(),
+        reason: e.to_string(),
+    })?;
+    std::fs::create_dir_all(root)?;
+    write_atomic(root, GROUPS_FILE, body.as_bytes())?;
+    Ok(stored)
+}
+
+/// Create one persisted group and answer the new list. A blank name is
+/// refused; a name that already exists (case-insensitive, after trimming) is
+/// not duplicated, its existing spelling is kept.
+pub fn create_group(root: &Path, name: &str) -> Result<Vec<String>, StoreError> {
+    let name = normalize_group_name(name);
+    if name.is_empty() {
+        return Err(StoreError::InvalidGroupName(name));
+    }
+    let mut groups = list_groups(root)?;
+    groups.push(name);
+    save_groups(root, &groups)
+}
+
+/// Rename one persisted group and re-file its threads: the group list carries
+/// one entry under the new name, and the `group` field of every thread that
+/// used the old name is rewritten, so the chats stay together. A blank target
+/// is refused. A target that already exists merges the two groups: the list
+/// keeps a single entry and the threads join it under that existing spelling.
+pub fn rename_group(root: &Path, from: &str, to: &str) -> Result<Vec<String>, StoreError> {
+    let from_key = group_key(from);
+    if from_key.is_empty() {
+        return Err(StoreError::InvalidGroupName(from.to_owned()));
+    }
+    let to = normalize_group_name(to);
+    if to.is_empty() {
+        return Err(StoreError::InvalidGroupName(to));
+    }
+    let mut groups = list_groups(root)?;
+    // The target's existing spelling wins on a merge, so the list and the
+    // threads never disagree about the casing.
+    let target = groups
+        .iter()
+        .find(|g| group_key(g) == group_key(&to))
+        .cloned()
+        .unwrap_or(to);
+    groups.retain(|g| group_key(g) != from_key);
+    groups.push(target.clone());
+    regroup_threads(root, &from_key, Some(&target))?;
+    save_groups(root, &groups)
+}
+
+/// Delete one persisted group and ungroup its threads: the group leaves the
+/// list and every thread that used it loses the `group` field. No thread file
+/// and no thread data is deleted; the chats stay reachable and ungrouped. A
+/// blank name is refused.
+pub fn delete_group(root: &Path, name: &str) -> Result<Vec<String>, StoreError> {
+    let key = group_key(name);
+    if key.is_empty() {
+        return Err(StoreError::InvalidGroupName(name.to_owned()));
+    }
+    let remaining: Vec<String> = list_groups(root)?
+        .into_iter()
+        .filter(|g| group_key(g) != key)
+        .collect();
+    regroup_threads(root, &key, None)?;
+    save_groups(root, &remaining)
+}
+
+/// Rewrite the `group` field of every stored thread whose group matches
+/// `from_key` case-insensitively: `Some(name)` renames it, `None` ungroups it.
+/// Thread snapshots are only ever rewritten, never deleted; an unreadable or
+/// corrupt one is skipped with a diagnostics trace, like [`list`], so one bad
+/// file never blocks a group operation.
+fn regroup_threads(root: &Path, from_key: &str, to: Option<&str>) -> Result<(), StoreError> {
+    let dir = threads_dir(root);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                chibi_client::diag::append_client_event(format!("regroup_threads: {e}"));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let mut thread = match read_snapshot(&path) {
+            Ok(thread) => thread,
+            Err(e) => {
+                chibi_client::diag::append_client_event(format!(
+                    "regroup_threads: skipping {}: {e}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let matches = thread
+            .group
+            .as_deref()
+            .is_some_and(|g| group_key(g) == from_key);
+        if !matches {
+            continue;
+        }
+        thread.group = to.map(str::to_owned);
+        save(root, &thread)?;
+    }
+    Ok(())
 }
 
 fn validate_id(thread_id: &str) -> Result<&str, StoreError> {
@@ -1252,5 +1451,177 @@ mod tests {
         assert_eq!(value["id"], json!("shape-hit"));
         assert_eq!(value["updatedAt"], json!(3));
         assert_eq!(value["messageCount"], json!(2));
+    }
+
+    /// Thread carrying one group, for the group-store tests.
+    fn thread_in_group(id: &str, title: &str, group: Option<&str>) -> StoredThread {
+        let mut thread = sample_thread(id, title, 10);
+        thread.group = group.map(str::to_owned);
+        thread
+    }
+
+    #[test]
+    fn groups_are_created_canonicalized_and_reload_clean() {
+        let root = temp_root("groups-create");
+        assert!(
+            list_groups(&root).unwrap().is_empty(),
+            "a missing groups file means no groups and needs no migration"
+        );
+
+        create_group(&root, "  Work  ").unwrap();
+        create_group(&root, "Home").unwrap();
+        let after_duplicate = create_group(&root, "work").unwrap();
+        assert_eq!(
+            after_duplicate,
+            ["Home", "Work"],
+            "trimmed, deduplicated case-insensitively, alphabetical"
+        );
+
+        // The list sits beside the thread snapshots, under the same root, and
+        // a fresh read (the restart path) sees exactly the same value.
+        assert_eq!(groups_path(&root).parent(), Some(root.as_path()));
+        assert_eq!(list_groups(&root).unwrap(), after_duplicate);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn create_group_refuses_a_blank_name() {
+        let root = temp_root("groups-blank");
+        let err = create_group(&root, "   ").unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidGroupName(_)),
+            "got {err:?}"
+        );
+        assert!(
+            !groups_path(&root).exists(),
+            "a refused create writes nothing at all"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rename_group_refiles_its_threads_and_merges_into_an_existing_name() {
+        let root = temp_root("groups-rename");
+        save(&root, &thread_in_group("g1", "One", Some("Work"))).unwrap();
+        save(&root, &thread_in_group("g2", "Two", Some("  work "))).unwrap();
+        save(&root, &thread_in_group("g3", "Three", Some("Home"))).unwrap();
+        save(&root, &thread_in_group("g4", "Four", None)).unwrap();
+        create_group(&root, "Work").unwrap();
+        create_group(&root, "Home").unwrap();
+
+        // Renaming by a case variant renames every thread that used the name.
+        let renamed = rename_group(&root, "WORK", "  Personal  ").unwrap();
+        assert_eq!(renamed, ["Home", "Personal"]);
+        assert_eq!(
+            load(&root, "g1").unwrap().group.as_deref(),
+            Some("Personal")
+        );
+        assert_eq!(
+            load(&root, "g2").unwrap().group.as_deref(),
+            Some("Personal"),
+            "a thread whose group differed only by case joins the rename"
+        );
+        assert_eq!(load(&root, "g3").unwrap().group.as_deref(), Some("Home"));
+        assert_eq!(load(&root, "g4").unwrap().group, None);
+        assert_eq!(
+            load(&root, "g1").unwrap().messages.len(),
+            2,
+            "only the group field changed, the chat data is untouched"
+        );
+
+        // Renaming into an existing name merges: one entry, one spelling.
+        let merged = rename_group(&root, "Personal", "home").unwrap();
+        assert_eq!(merged, ["Home"], "the existing spelling wins");
+        assert_eq!(load(&root, "g1").unwrap().group.as_deref(), Some("Home"));
+        assert_eq!(load(&root, "g2").unwrap().group.as_deref(), Some("Home"));
+        assert_eq!(load(&root, "g3").unwrap().group.as_deref(), Some("Home"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rename_group_refuses_a_blank_target() {
+        let root = temp_root("groups-rename-blank");
+        create_group(&root, "Work").unwrap();
+        let err = rename_group(&root, "Work", "  ").unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidGroupName(_)),
+            "got {err:?}"
+        );
+        assert_eq!(list_groups(&root).unwrap(), ["Work"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn delete_group_ungroups_its_threads_and_keeps_them() {
+        let root = temp_root("groups-delete");
+        save(&root, &thread_in_group("d1", "One", Some("Work"))).unwrap();
+        save(&root, &thread_in_group("d2", "Two", Some("work"))).unwrap();
+        save(&root, &thread_in_group("d3", "Three", Some("Home"))).unwrap();
+        create_group(&root, "Work").unwrap();
+        create_group(&root, "Home").unwrap();
+
+        let remaining = delete_group(&root, "WORK").unwrap();
+        assert_eq!(remaining, ["Home"]);
+
+        let d1 = load(&root, "d1").unwrap();
+        let d2 = load(&root, "d2").unwrap();
+        assert_eq!(d1.group, None, "the group field is cleared");
+        assert_eq!(d2.group, None, "a case variant is cleared too");
+        assert_eq!(d1.messages.len(), 2, "the chat data stays");
+        assert_eq!(d1.title, "One", "the snapshot is otherwise unchanged");
+        assert_eq!(load(&root, "d3").unwrap().group.as_deref(), Some("Home"));
+        assert_eq!(
+            list(&root).unwrap().len(),
+            3,
+            "no thread file was deleted, every chat is still listed"
+        );
+        // Clearing drops the key from the snapshot entirely: absence is the
+        // ungrouped state.
+        let body = std::fs::read_to_string(thread_path(&root, "d1")).unwrap();
+        assert!(!body.contains("group"), "cleared group is not serialized");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn deleting_an_empty_group_removes_it_and_touches_no_thread() {
+        let root = temp_root("groups-delete-empty");
+        save(&root, &thread_in_group("e1", "One", Some("Home"))).unwrap();
+        create_group(&root, "Empty").unwrap();
+        create_group(&root, "Home").unwrap();
+
+        assert_eq!(delete_group(&root, "empty").unwrap(), ["Home"]);
+        assert_eq!(list_groups(&root).unwrap(), ["Home"]);
+        assert_eq!(load(&root, "e1").unwrap().group.as_deref(), Some("Home"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn regroup_threads_skips_a_corrupt_snapshot_without_aborting() {
+        let root = temp_root("groups-corrupt");
+        save(&root, &thread_in_group("c1", "One", Some("Work"))).unwrap();
+        std::fs::write(threads_dir(&root).join("broken.json"), "{not json").unwrap();
+        create_group(&root, "Work").unwrap();
+
+        let remaining = delete_group(&root, "Work").unwrap();
+        assert!(remaining.is_empty());
+        assert_eq!(load(&root, "c1").unwrap().group, None);
+        assert!(
+            threads_dir(&root).join("broken.json").exists(),
+            "an unreadable snapshot is reported and left in place"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn groups_wire_shape_is_a_camel_case_document() {
+        let file = GroupsFile {
+            groups: vec!["Work".to_owned(), "Home".to_owned()],
+        };
+        let value = serde_json::to_value(&file).unwrap();
+        assert_eq!(value["groups"], json!(["Work", "Home"]));
+        let parsed: GroupsFile = serde_json::from_str(r#"{"groups":["A"]}"#).unwrap();
+        assert_eq!(parsed.groups, ["A"]);
+        let legacy: GroupsFile = serde_json::from_str("{}").unwrap();
+        assert!(legacy.groups.is_empty(), "a bare document reads as empty");
     }
 }
