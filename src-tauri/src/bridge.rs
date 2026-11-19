@@ -256,6 +256,15 @@ pub struct ReadyInfo {
     /// it is false, instead of invoking `list_models` against a backend that
     /// would only reject the frame.
     pub models: bool,
+    /// Subagent event stream. The ready frame itself carries no server-side
+    /// `subagents` flag (the Python backend's ready capabilities are just
+    /// `commands` + `models`); the opt-in runs the other way: this bridge
+    /// declares `subagents: true` in its initialize frame
+    /// (backend_client.rs) and the backend then delivers mid-turn
+    /// `agent_event` frames. A backend without subagent support ignores the
+    /// flag and simply never emits frames, so this reports the bridge-side
+    /// opt-in and the frontend uses it as the panel's gate.
+    pub subagents: bool,
 }
 
 /// One entry of the model catalog, in the frontend's camelCase wire shape.
@@ -836,6 +845,7 @@ impl Actor {
                     "protocolVersion": info.protocol_version,
                     "commands": info.commands,
                     "models": info.models,
+                    "subagents": info.subagents,
                 })),
             );
         }
@@ -888,6 +898,7 @@ impl Actor {
                     protocol_version: 1,
                     commands: pipeline.commands().to_vec(),
                     models: pipeline.models_capability(),
+                    subagents: true,
                 };
                 let cmd_tx = self.self_tx.clone();
                 self.session_seq += 1;
@@ -1014,6 +1025,9 @@ impl Actor {
             // it advertises the capability the live path reads from the ready
             // frame: the selector behaves identically in `--mock` mode.
             models: true,
+            // Mirror the live path's opt-in so the subagent panel gate is
+            // exercised in `--mock` mode too.
+            subagents: true,
         }));
         self.set_connection(connection::CONNECTED, None);
     }
@@ -2236,9 +2250,11 @@ mod tests {
             protocol_version: 1,
             commands: vec!["/help".to_owned()],
             models: true,
+            subagents: true,
         }));
         let payload = sink.payloads(EVENT_READY).pop().expect("ready emitted");
         assert_eq!(payload["models"], json!(true));
+        assert_eq!(payload["subagents"], json!(true));
         assert_eq!(payload["protocolVersion"], json!(1));
 
         actor.publish_ready(Some(ReadyInfo {
@@ -2246,6 +2262,7 @@ mod tests {
             protocol_version: 1,
             commands: Vec::new(),
             models: false,
+            subagents: false,
         }));
         let payload = sink.payloads(EVENT_READY).pop().expect("ready emitted");
         assert_eq!(
@@ -2253,6 +2270,7 @@ mod tests {
             json!(false),
             "an unadvertised capability is reported, not dropped"
         );
+        assert_eq!(payload["subagents"], json!(false));
     }
 
     /// Section 9.3 backoff curve: attempt N waits `base * 2^(N-1)` — the

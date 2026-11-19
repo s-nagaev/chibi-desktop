@@ -46,7 +46,7 @@ const CATALOG = {
 };
 
 function seed(
-  overrides: { threadList?: ThreadMeta[]; models?: boolean } = {},
+  overrides: { threadList?: ThreadMeta[]; models?: boolean; subagents?: boolean } = {},
 ): void {
   mock()
     .respond('get_connection_state', { state: 'connected', mock: true })
@@ -54,6 +54,7 @@ function seed(
       protocolVersion: 1,
       commands: [],
       models: overrides.models ?? false,
+      subagents: overrides.subagents ?? false,
     })
     .respond('get_app_settings', SEED_SETTINGS)
     .respond('thread_list', overrides.threadList ?? []);
@@ -606,11 +607,15 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
   });
 
   it('renders subagent rows from agent_event traffic', async () => {
-    seed();
+    seed({ subagents: true });
     mock()
       .respond('send_request', { requestId: 'r-a' })
       .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
     const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    // The gate arms asynchronously (get_ready_info resolves after mount);
+    // one macrotask flush is enough for the scripted invoke to settle.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     flushSync();
 
     type('spawn subagents');
@@ -624,7 +629,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       requestId: 'r-a',
       threadId,
       event: 'started',
-      active: true,
+      active: 1,
       total: 2,
       name: 'explore',
     });
@@ -632,7 +637,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       requestId: 'r-a',
       threadId,
       event: 'started',
-      active: true,
+      active: 2,
       total: 2,
       name: 'run-tests',
     });

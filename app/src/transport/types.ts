@@ -68,6 +68,15 @@ export interface ReadyInfo {
    * when it is false.
    */
   models: boolean;
+  /**
+   * Subagent event stream. The ready frame itself carries no server-side
+   * `subagents` flag; the opt-in runs the other way (the bridge declares
+   * `subagents: true` in its initialize frame and the backend then delivers
+   * `agent_event` frames). Optional on the wire for an older bridge that
+   * does not know the field; absent means off, keeping the subagent panel
+   * fully inert.
+   */
+  subagents?: boolean;
 }
 
 export type StatusEvent = { requestId: string; threadId: string; state: 'queued' | 'running' };
@@ -112,11 +121,19 @@ export interface BackgroundMessageEvent {
   thoughts?: string;
 }
 
+/**
+ * Mid-turn subagent lifecycle frame (`backend://agent_event`), gated on the
+ * bridge's `subagents` opt-in. `event` is `started`/`finished`; `active` is
+ * the backend's snapshot of running subagents for the request (a count, not
+ * a flag) and `total` the spawned count. `name` is the subagent label; the
+ * backend's force-emitted zero-active `finished` (its authoritative retire
+ * signal for a turn's background activity) omits it.
+ */
 export interface AgentEventEvent {
   requestId: string;
   threadId: string;
-  event: string;
-  active: boolean;
+  event: 'started' | 'finished';
+  active: number;
   total?: number;
   name?: string;
 }

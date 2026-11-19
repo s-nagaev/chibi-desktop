@@ -111,7 +111,9 @@
       </div>
     </div>
 
-    <SubagentPanel {chat} />
+    {#if chat.subagentsEnabled}
+      <SubagentPanel {chat} />
+    {/if}
 
     {#if chat.lostPrompt !== null}
       <div class="lost-banner" role="alert" data-testid="lost-banner">

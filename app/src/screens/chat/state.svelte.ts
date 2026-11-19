@@ -82,6 +82,15 @@ const FORK_OUTCOME_TIMEOUT_MS = 30_000;
 const FORK_TIMEOUT_MESSAGE =
   'The fork did not finish in time; the backend may still be working. Try again shortly.';
 
+/**
+ * Bounded panel (§8.1): a turn never renders more than this many rows. When
+ * the cap is exceeded, the oldest finished row is evicted first (a running
+ * row is only dropped when every row is still running, a rare deeply
+ * concurrent run). The `done` count lives in a counter, so eviction never
+ * corrupts the summary.
+ */
+const MAX_SUBAGENT_ROWS = 20;
+
 export class ChatState {
   threadId = $state('');
   threadCreatedAt = $state(0);
@@ -116,10 +125,16 @@ export class ChatState {
   /** A sidebar `Fork` is running; guards a second click (roadmap item 5). */
   forking = $state(false);
 
-  // Subagent panel (§8.1: only honest agent_event states).
+  // Subagent panel (§8.1: only honest agent_event states). The panel is
+  // gated on `capabilities.subagents` (the bridge's opt-in, surfaced through
+  // the ready info): when the gate is off the listener is never attached and
+  // the rows stay empty, so the feature is fully inert.
+  subagentsEnabled = $state(false);
   subagentRows = $state<SubagentRow[]>([]);
   private subagentTotal = 0;
   private subagentStarted = 0;
+  /** Finished subagents of the current turn; survives row eviction. */
+  private subagentDone = 0;
 
   // Lost requests (§9.2): marked on `disconnected`, re-submit as offer only.
   lostCount = $state(0);
@@ -129,6 +144,8 @@ export class ChatState {
   /** Deltas that raced ahead of the `send_request` ack. */
   private orphanDeltas = new Map<string, string[]>();
   private unlisten: (() => void)[] = [];
+  /** The live `agent_event` subscription, present only while gated on. */
+  private agentEventUnlisten: (() => void) | null = null;
   private modelsFetching = false;
   /**
    * The default preselect is a one-shot per new chat: consumed by the first
@@ -153,7 +170,6 @@ export class ChatState {
     on(EVENT_RESULT, (e) => this.onResult(e));
     on(EVENT_ERROR, (e) => this.onError(e));
     on(EVENT_MESSAGE, (e) => this.onBackgroundMessage(e));
-    on(EVENT_AGENT_EVENT, (e) => this.onAgentEvent(e));
     on(EVENT_CONNECTION, (e) => this.onConnection(e));
     on(EVENT_CWD_UPDATE, (e) => this.onCwdUpdate(e));
     on(EVENT_THREAD_RENAMED, (e) => this.onThreadRenamed(e));
@@ -166,6 +182,7 @@ export class ChatState {
   private detach(): void {
     for (const off of this.unlisten) off();
     this.unlisten = [];
+    this.agentEventUnlisten = null;
   }
 
   // ------------------------------------------------------------------
@@ -187,12 +204,31 @@ export class ChatState {
 
   get subagentSummary(): SubagentSummary {
     const running = this.subagentRows.filter((r) => r.state === 'running').length;
-    const done = this.subagentRows.filter((r) => r.state === 'done').length;
     return {
       running,
-      done,
+      // A counter, not a row filter: the bounded list may evict finished
+      // rows, and the count must still be honest afterwards.
+      done: this.subagentDone,
       queued: Math.max(0, this.subagentTotal - this.subagentStarted),
     };
+  }
+
+  /**
+   * Subagent gate (§8.1): the ready info is the single capability source.
+   * Turning the gate off detaches the `agent_event` listener, so an
+   * unsupported backend leaves the feature with no listeners and no DOM.
+   */
+  private applySubagentCapability(ready: ReadyInfo | null | undefined): void {
+    const enabled = ready?.subagents === true;
+    this.subagentsEnabled = enabled;
+    if (enabled && this.agentEventUnlisten === null) {
+      this.unlisten.push(this.client.on(EVENT_AGENT_EVENT, (e) => this.onAgentEvent(e)));
+      this.agentEventUnlisten = this.unlisten[this.unlisten.length - 1];
+    } else if (!enabled && this.agentEventUnlisten !== null) {
+      this.agentEventUnlisten();
+      this.unlisten = this.unlisten.filter((off) => off !== this.agentEventUnlisten);
+      this.agentEventUnlisten = null;
+    }
   }
 
   // ------------------------------------------------------------------
@@ -292,6 +328,7 @@ export class ChatState {
     this.modelsFetching = true;
     try {
       const ready: ReadyInfo | null = await this.client.invoke('get_ready_info');
+      this.applySubagentCapability(ready);
       if (ready?.models !== true) {
         this.models = [];
         this.modelsLoaded = true;
@@ -598,6 +635,18 @@ export class ChatState {
     this.pending.delete(event.requestId);
     this.syncInFlight();
     if (event.usage) this.lastUsage = event.usage;
+    // Turn completion (researched backend semantics): the backend seals the
+    // request state right before writing the result frame. Activity that
+    // already drained is cleared now; background subagents that outlive the
+    // result keep reporting (the backend still accepts their events), and
+    // its authoritative zero-active finished retires them. The next turn's
+    // send (or a thread switch) resets whatever remains.
+    if (this.subagentRows.every((r) => r.state === 'done')) {
+      this.subagentRows = [];
+      this.subagentTotal = 0;
+      this.subagentStarted = 0;
+      this.subagentDone = 0;
+    }
     void this.save();
   }
 
@@ -637,23 +686,58 @@ export class ChatState {
 
   private onAgentEvent(event: AgentEventEvent): void {
     if (event.threadId !== this.threadId) return;
+    // The backend's force-emitted zero-active `finished` (name omitted) is
+    // the authoritative retire signal: it closes out a turn's background
+    // subagent activity after the result frame sealed the request (the
+    // Python stdio runner emits it with name=None, force=True).
+    if (event.name === undefined && event.active === 0) {
+      for (const row of this.subagentRows) {
+        if (row.state === 'running') {
+          row.state = 'done';
+          this.subagentDone++;
+        }
+      }
+      return;
+    }
     const name = event.name ?? 'subagent';
     if (event.event === 'started') {
       this.subagentStarted++;
       this.subagentTotal = event.total ?? this.subagentTotal;
       const row = this.subagentRows.find((r) => r.name === name);
       if (row) row.state = 'running';
-      else this.subagentRows.push({ name, state: 'running' });
+      else {
+        this.subagentRows.push({ name, state: 'running' });
+        this.trimSubagentRows();
+      }
       return;
     }
     if (event.event === 'finished') {
       const row = this.subagentRows.find((r) => r.name === name);
-      if (row) row.state = 'done';
-      else this.subagentRows.push({ name, state: 'done' });
-      // The zero-active finished is the authoritative retire signal (§8.1).
-      if (!event.active) {
-        for (const r of this.subagentRows) r.state = 'done';
+      if (row) {
+        if (row.state === 'running') this.subagentDone++;
+        row.state = 'done';
+      } else {
+        this.subagentRows.push({ name, state: 'done' });
+        this.subagentDone++;
+        this.trimSubagentRows();
       }
+      // A zero-active finished retires every row still running.
+      if (event.active === 0) {
+        for (const r of this.subagentRows) {
+          if (r.state === 'running') {
+            r.state = 'done';
+            this.subagentDone++;
+          }
+        }
+      }
+    }
+  }
+
+  /** Enforce the bounded list: oldest finished rows go first. */
+  private trimSubagentRows(): void {
+    while (this.subagentRows.length > MAX_SUBAGENT_ROWS) {
+      const doneIdx = this.subagentRows.findIndex((r) => r.state === 'done');
+      this.subagentRows.splice(doneIdx === -1 ? 0 : doneIdx, 1);
     }
   }
 
@@ -696,6 +780,9 @@ export class ChatState {
 
   /** The catalog became available after the first attempt missed it. */
   private onReady(event: ReadyInfo): void {
+    // A fresh handshake re-advertises everything: re-apply the subagent gate
+    // even when the catalog was already loaded.
+    this.applySubagentCapability(event);
     if (event.models && this.models.length === 0) void this.refreshModels();
   }
 
@@ -710,6 +797,7 @@ export class ChatState {
     this.subagentRows = [];
     this.subagentTotal = 0;
     this.subagentStarted = 0;
+    this.subagentDone = 0;
   }
 
   private syncInFlight(): void {
