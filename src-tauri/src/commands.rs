@@ -31,7 +31,7 @@ use crate::bridge::{
     Bridge, ConnectionState, EditorContext, ModelsCatalog, ReadyInfo, SendRequestSpec,
 };
 use crate::install::{InstallManager, InstallPlan, rung_from_id};
-use crate::thread_store::{self, StoreError, StoredThread, ThreadMeta};
+use crate::thread_store::{self, StoreError, StoredThread, ThreadHit, ThreadMeta};
 
 /// Shared Tauri state: the connection bridge, the desktop data root and the
 /// installer manager. Managed once at startup (`lib.rs`) and handed to every
@@ -522,6 +522,14 @@ impl AppState {
         Ok(thread_store::delete(&self.data_dir, thread_id)?)
     }
 
+    /// Case-insensitive search over the stored thread titles and message
+    /// bodies (roadmap item 2), newest first and capped by
+    /// [`thread_store::SEARCH_LIMIT`]. Strictly local: nothing reaches the
+    /// backend.
+    pub fn thread_search(&self, query: &str) -> Result<Vec<ThreadHit>, CmdError> {
+        Ok(thread_store::search(&self.data_dir, query)?)
+    }
+
     /// Clone a source thread's backend history into a fresh thread: the
     /// backend's `/new_thread_with_current_context` hidden command, sent as an
     /// ordinary request on the destination thread's identity. The bridge
@@ -891,6 +899,18 @@ pub fn thread_delete(state: State<'_, AppState>, thread_id: String) -> Result<bo
     state.thread_delete(&thread_id)
 }
 
+/// Case-insensitive search over the stored thread titles and message bodies
+/// (roadmap item 2): `invoke("thread_search", { query })` answers a
+/// newest-first list of hits with a match count and a plain-text snippet. It
+/// never touches the backend connection, so it works while disconnected.
+#[tauri::command(rename_all = "camelCase")]
+pub fn thread_search(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<ThreadHit>, CmdError> {
+    state.thread_search(&query)
+}
+
 /// Crate version, for the sidebar's About/footer row.
 #[tauri::command]
 pub fn app_version() -> String {
@@ -961,6 +981,27 @@ mod tests {
         assert!(!state.thread_delete(&sample_thread().id).unwrap());
         assert!(state.thread_list().unwrap().is_empty());
 
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn thread_search_answers_local_content_hits_through_the_state() {
+        let (state, root) = test_state("thread-search").await;
+        let mut thread = sample_thread();
+        thread.messages[0].content = "look at the redis cache invalidation".to_owned();
+        state.thread_save(&thread).unwrap();
+
+        let hits = state.thread_search("cache").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meta.id, thread.id);
+        assert_eq!(hits[0].match_count, 1);
+        assert!(hits[0].snippet.is_some(), "a body hit carries a snippet");
+        assert_eq!(
+            state.thread_search("Command surface").unwrap()[0].match_count,
+            0,
+            "a title-only hit reports no body match"
+        );
+        assert!(state.thread_search("   ").unwrap().is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

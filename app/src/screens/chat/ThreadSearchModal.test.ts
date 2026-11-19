@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
-import type { ThreadMeta } from '../../transport/types';
+import type { ThreadHit, ThreadMeta } from '../../transport/types';
 import type { ChatState } from './state.svelte';
 import ThreadSidebar from './ThreadSidebar.svelte';
 
@@ -88,11 +88,25 @@ function type(query: string): void {
   flushSync();
 }
 
+function snippets(): Element[] {
+  return [...document.body.querySelectorAll('[data-testid="search-snippet"]')];
+}
+
+/** Count of `thread_search` invocations so far (the transport is a singleton). */
+function searchCalls(): number {
+  return mock().invocations.filter((i) => i.cmd === 'thread_search').length;
+}
+
+const DEBOUNCE_MS = 250;
+
 afterEach(() => {
   if (instance !== null) {
     unmount(instance);
     instance = null;
   }
+  // The transport singleton outlives a test: a leftover script must never
+  // reach a later test's modal.
+  mock().respond('thread_search', new Error('unscripted thread_search'));
 });
 
 describe('thread search modal', () => {
@@ -188,5 +202,140 @@ describe('thread search modal', () => {
     searchInput().click();
     flushSync();
     expect(backdrop()).not.toBeNull();
+  });
+
+  // --- Content search (roadmap item 2) --------------------------------------
+
+  function bodyHit(id: string, title: string, snippet: string): ThreadHit {
+    return {
+      id,
+      title,
+      createdAt: NOW,
+      updatedAt: NOW,
+      messageCount: 2,
+      matchCount: 2,
+      snippet,
+    };
+  }
+
+  it('adds message-body matches with a snippet after the typing pause', async () => {
+    await mountSidebar();
+    openSearch();
+    mock().respond('thread_search', [bodyHit('t-body', 'Weekly journal', '…bridge inspection…')]);
+
+    vi.useFakeTimers();
+    try {
+      type('inspection');
+      // No title matches the query: the content answer is what fills the list.
+      expect(searchResults().length).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(DEBOUNCE_MS);
+      flushSync();
+
+      expect(searchResults().length).toBe(1);
+      expect(searchResults()[0].textContent).toContain('Weekly journal');
+      expect(snippets()).toHaveLength(1);
+      expect(snippets()[0].textContent).toContain('bridge inspection');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('runs the local search only once, after the typing pause', async () => {
+    await mountSidebar();
+    openSearch();
+    const baseline = searchCalls();
+
+    vi.useFakeTimers();
+    try {
+      type('bridge');
+      type('bridge i');
+      type('bridge in');
+      expect(searchCalls()).toBe(baseline);
+
+      await vi.advanceTimersByTimeAsync(DEBOUNCE_MS - 1);
+      expect(searchCalls()).toBe(baseline);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(searchCalls()).toBe(baseline + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows a thread that matches in title and content exactly once, with its snippet', async () => {
+    await mountSidebar();
+    openSearch();
+    mock().respond('thread_search', [
+      bodyHit('t-today', 'Bridge refactor plan', '…the bridge plan…'),
+    ]);
+
+    vi.useFakeTimers();
+    try {
+      type('bridge');
+      expect(searchResults().length).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(DEBOUNCE_MS);
+      flushSync();
+
+      expect(searchResults().length).toBe(2);
+      expect(snippets()).toHaveLength(1);
+      expect(searchResults()[0].textContent).toContain('Bridge refactor plan');
+      expect(searchResults()[0].textContent).toContain('the bridge plan');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores a content answer whose query is no longer current', async () => {
+    await mountSidebar();
+    openSearch();
+    let resolveSearch: (hits: ThreadHit[]) => void = () => {};
+    mock().respondWith(
+      'thread_search',
+      (() =>
+        new Promise<ThreadHit[]>((resolve) => {
+          resolveSearch = resolve;
+        })) as unknown as (args: unknown) => ThreadHit[],
+    );
+
+    vi.useFakeTimers();
+    try {
+      type('bridge');
+      await vi.advanceTimersByTimeAsync(DEBOUNCE_MS); // the search is in flight
+      type('cycling');
+
+      resolveSearch([bodyHit('t-stale', 'Stale hit', 'stale result')]);
+      await vi.advanceTimersByTimeAsync(1);
+      flushSync();
+
+      expect(searchResults().length).toBe(1);
+      expect(searchResults()[0].textContent).toContain('Cycling route notes');
+      expect(snippets()).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the title matches standing when the local search fails', async () => {
+    await mountSidebar();
+    openSearch();
+    mock().respond(
+      'thread_search',
+      Object.assign(new Error('io failure'), { code: 'io', message: 'io failure' }),
+    );
+
+    vi.useFakeTimers();
+    try {
+      type('bridge');
+      await vi.advanceTimersByTimeAsync(DEBOUNCE_MS);
+      flushSync();
+
+      expect(searchResults().length).toBe(2);
+      expect(snippets()).toHaveLength(0);
+      expect(backdrop()).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

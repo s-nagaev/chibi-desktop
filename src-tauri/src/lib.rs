@@ -151,6 +151,7 @@ pub fn run() {
             commands::thread_load,
             commands::thread_save,
             commands::thread_delete,
+            commands::thread_search,
             commands::app_version,
         ])
         // Section 5.3: closing the window takes the same graceful path as the

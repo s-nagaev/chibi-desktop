@@ -212,7 +212,7 @@ export type InstallProgressEvent = {
 };
 
 // ---------------------------------------------------------------------------
-// Commands (the 25 commands registered in `src-tauri/src/lib.rs`)
+// Commands (the 26 commands registered in `src-tauri/src/lib.rs`)
 // ---------------------------------------------------------------------------
 
 /** App-level settings (`AppSettings`, app_settings.rs). */
@@ -255,6 +255,17 @@ export interface ThreadMeta {
   lastModel?: string | null;
   /** Optional folder-group name; absent (or null) means ungrouped. */
   group?: string | null;
+}
+
+/**
+ * One hit of `thread_search` (`thread_store::ThreadHit`): a `ThreadMeta` plus
+ * how many message bodies matched and a one-line excerpt around the first
+ * body match. A thread that matched through its title alone reports
+ * `matchCount: 0` and no snippet.
+ */
+export interface ThreadHit extends ThreadMeta {
+  matchCount: number;
+  snippet?: string | null;
 }
 
 export interface StoredUsage {
@@ -427,6 +438,11 @@ export interface CommandMap {
   thread_load: [{ threadId: string }, StoredThread];
   thread_save: [{ thread: StoredThread }, ThreadMeta];
   thread_delete: [{ threadId: string }, boolean];
+  /**
+   * Case-insensitive search over the stored titles and message bodies. The
+   * shell answers locally (no backend traffic); the query travels trimmed.
+   */
+  thread_search: [{ query: string }, ThreadHit[]];
   app_version: [undefined, string];
 }
 

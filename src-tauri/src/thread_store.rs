@@ -147,6 +147,38 @@ impl StoredThread {
     }
 }
 
+/// Maximum number of hits [`search`] returns: the modal shows a short result
+/// list, not the whole archive.
+pub const SEARCH_LIMIT: usize = 50;
+
+/// Characters of context kept on each side of the first match of a snippet.
+const SNIPPET_CONTEXT_CHARS: usize = 60;
+
+/// Hard cap of a snippet in characters, so one snippet fits one UI line.
+const SNIPPET_MAX_CHARS: usize = 200;
+
+/// Mark placed where a snippet elides text.
+const SNIPPET_ELLIPSIS: char = '…';
+
+/// One hit of a content search (roadmap item 2): the sidebar projection of the
+/// thread, how many message bodies matched, and a one-line excerpt around the
+/// first body match. A thread that matched through its title alone carries
+/// `match_count: 0` and no snippet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHit {
+    /// The sidebar projection, flattened so the hit carries the same fields as
+    /// one `thread_list` row.
+    #[serde(flatten)]
+    pub meta: ThreadMeta,
+    /// Number of case-insensitive matches across the thread's message bodies.
+    pub match_count: usize,
+    /// Plain-text excerpt around the first body match; absent for a title-only
+    /// match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
 /// Fresh stable thread id (UUID v4), matching the protocol's client-chosen
 /// id convention.
 pub fn new_thread_id() -> String {
@@ -224,6 +256,186 @@ pub fn list(root: &Path) -> Result<Vec<ThreadMeta>, StoreError> {
             .then_with(|| a.id.cmp(&b.id))
     });
     Ok(metas)
+}
+
+/// Case-insensitively search the stored threads by title and message body
+/// (roadmap item 2), returning at most [`SEARCH_LIMIT`] hits newest first with
+/// the same id tiebreak as [`list`].
+///
+/// An empty or whitespace-only query answers an empty list without touching
+/// the filesystem: the caller does not search in that state. A snapshot that
+/// fails to parse is skipped like in [`list`], so one bad file never hides the
+/// rest of the results.
+pub fn search(root: &Path, query: &str) -> Result<Vec<ThreadHit>, StoreError> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = threads_dir(root);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    let mut hits = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                chibi_client::diag::append_client_event(format!("thread_search: {e}"));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        match read_snapshot(&path) {
+            Ok(thread) => {
+                if let Some(hit) = match_thread(&thread, &needle) {
+                    hits.push(hit);
+                }
+            }
+            Err(e) => chibi_client::diag::append_client_event(format!(
+                "thread_search: skipping {}: {e}",
+                path.display()
+            )),
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.meta
+            .updated_at
+            .cmp(&a.meta.updated_at)
+            .then_with(|| a.meta.id.cmp(&b.meta.id))
+    });
+    hits.truncate(SEARCH_LIMIT);
+    Ok(hits)
+}
+
+/// Match one thread against an already lowercased `needle`: the title counts as
+/// a match on its own, every message body contributes its match count, and the
+/// first body match produces the snippet.
+fn match_thread(thread: &StoredThread, needle: &str) -> Option<ThreadHit> {
+    let title_match = thread.title.to_lowercase().contains(needle);
+    let mut match_count = 0usize;
+    let mut snippet: Option<String> = None;
+    for message in &thread.messages {
+        let (count, first) = find_matches(&message.content, needle);
+        if count == 0 {
+            continue;
+        }
+        match_count += count;
+        if snippet.is_none()
+            && let Some((start, end)) = first
+        {
+            snippet = Some(build_snippet(&message.content, start, end));
+        }
+    }
+    if !title_match && match_count == 0 {
+        return None;
+    }
+    Some(ThreadHit {
+        meta: thread.meta(),
+        match_count,
+        snippet,
+    })
+}
+
+/// Number of non-overlapping case-insensitive matches of a lowercased `needle`
+/// in `text`, plus the byte range of the first match inside `text`.
+///
+/// The comparison runs on a lowercased copy of `text` (so Unicode folding is
+/// the standard one) that remembers, for every byte, which original character
+/// produced it: the reported range is therefore always a pair of character
+/// boundaries in the original text, even where lowercase expansion is not
+/// byte-for-byte.
+fn find_matches(text: &str, needle: &str) -> (usize, Option<(usize, usize)>) {
+    if needle.is_empty() {
+        return (0, None);
+    }
+    let (lowered, origin) = lowercase_with_origin(text);
+    let mut count = 0usize;
+    let mut first = None;
+    let mut from = 0usize;
+    while let Some(rel) = lowered[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        if first.is_none() {
+            first = Some((origin[start], origin[end]));
+        }
+        count += 1;
+        from = end;
+    }
+    (count, first)
+}
+
+/// Lowercase `text` and record, for every byte of the result, the byte index of
+/// the original character it came from. The map has one extra trailing entry
+/// (the original length), so a match ending at the very end of the text still
+/// maps to a valid boundary.
+fn lowercase_with_origin(text: &str) -> (String, Vec<usize>) {
+    let mut lowered = String::with_capacity(text.len());
+    let mut origin = Vec::with_capacity(text.len() + 1);
+    for (idx, ch) in text.char_indices() {
+        let before = lowered.len();
+        lowered.extend(ch.to_lowercase());
+        for _ in before..lowered.len() {
+            origin.push(idx);
+        }
+    }
+    origin.push(text.len());
+    (lowered, origin)
+}
+
+/// Plain-text excerpt around one match: [`SNIPPET_CONTEXT_CHARS`] characters of
+/// context on each side, whitespace collapsed to single spaces, [`SNIPPET_MAX_CHARS`]
+/// cap, and [`SNIPPET_ELLIPSIS`] marking text elided at either end. The result
+/// stays usable on one UI line.
+fn build_snippet(text: &str, start: usize, end: usize) -> String {
+    let window_start = step_back(text, start, SNIPPET_CONTEXT_CHARS);
+    let window_end = step_forward(text, end, SNIPPET_CONTEXT_CHARS);
+    let collapsed = text[window_start..window_end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut snippet = String::new();
+    if window_start > 0 {
+        snippet.push(SNIPPET_ELLIPSIS);
+    }
+    snippet.push_str(&collapsed);
+    if window_end < text.len() {
+        snippet.push(SNIPPET_ELLIPSIS);
+    }
+    if snippet.chars().count() > SNIPPET_MAX_CHARS {
+        snippet = snippet.chars().take(SNIPPET_MAX_CHARS - 1).collect();
+        snippet.push(SNIPPET_ELLIPSIS);
+    }
+    snippet
+}
+
+/// Byte index `n` characters before `idx`, saturating at the text start.
+fn step_back(text: &str, idx: usize, n: usize) -> usize {
+    if n == 0 {
+        return idx;
+    }
+    text[..idx]
+        .char_indices()
+        .rev()
+        .nth(n - 1)
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+/// Byte index `n` characters after `idx`, saturating at the text end.
+fn step_forward(text: &str, idx: usize, n: usize) -> usize {
+    if n == 0 {
+        return idx;
+    }
+    text[idx..]
+        .char_indices()
+        .nth(n)
+        .map(|(i, _)| idx + i)
+        .unwrap_or(text.len())
 }
 
 /// Load one thread snapshot by id.
@@ -775,5 +987,270 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "no temp files left: {leftovers:?}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Thread with one user message whose body is `content`, for the search
+    /// tests (the title is independent of the body).
+    fn thread_with_body(id: &str, title: &str, updated_at: u64, content: &str) -> StoredThread {
+        let mut thread = sample_thread(id, title, updated_at);
+        thread.messages = vec![StoredMessage {
+            id: "m1".to_owned(),
+            role: ROLE_USER.to_owned(),
+            content: content.to_owned(),
+            created_at: 1,
+            ..StoredMessage::default()
+        }];
+        thread
+    }
+
+    #[test]
+    fn search_matches_a_message_body_and_reports_a_snippet() {
+        let root = temp_root("search-content");
+        save(
+            &root,
+            &thread_with_body(
+                "search-1",
+                "Unrelated title",
+                10,
+                "Please look at the redis cache invalidation path",
+            ),
+        )
+        .unwrap();
+
+        let hits = search(&root, "cache").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meta.id, "search-1");
+        assert_eq!(hits[0].meta.title, "Unrelated title");
+        assert_eq!(hits[0].match_count, 1, "one body match");
+        let snippet = hits[0]
+            .snippet
+            .as_deref()
+            .expect("a body hit has a snippet");
+        assert!(
+            snippet.contains("cache invalidation"),
+            "snippet keeps the match in context: {snippet}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_matches_a_title_without_a_snippet() {
+        let root = temp_root("search-title");
+        save(
+            &root,
+            &thread_with_body("search-2", "Bridge refactor plan", 5, "nothing to see"),
+        )
+        .unwrap();
+
+        let hits = search(&root, "refactor").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meta.title, "Bridge refactor plan");
+        assert_eq!(hits[0].match_count, 0, "a title-only hit has no body match");
+        assert_eq!(hits[0].snippet, None, "and therefore no snippet");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_is_case_insensitive_in_titles_and_bodies() {
+        let root = temp_root("search-case");
+        save(
+            &root,
+            &thread_with_body("search-3", "Cycling notes", 5, "Ride to the Vistula"),
+        )
+        .unwrap();
+
+        assert_eq!(search(&root, "CYCLING").unwrap().len(), 1, "title folded");
+        let body_hits = search(&root, "vistula").unwrap();
+        assert_eq!(body_hits.len(), 1, "body folded");
+        assert_eq!(body_hits[0].match_count, 1);
+        assert_eq!(search(&root, "VISTULA").unwrap()[0].match_count, 1);
+        assert!(
+            search(&root, "kubernetes").unwrap().is_empty(),
+            "a miss is a miss"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_counts_every_body_match_of_one_thread() {
+        let root = temp_root("search-count");
+        save(
+            &root,
+            &thread_with_body("search-4", "Counting", 5, "match one match two match"),
+        )
+        .unwrap();
+
+        let hits = search(&root, "match").unwrap();
+        assert_eq!(hits.len(), 1, "one thread, one hit");
+        assert_eq!(hits[0].match_count, 3, "every occurrence counts");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_skips_a_malformed_snapshot_without_aborting() {
+        let root = temp_root("search-corrupt");
+        save(
+            &root,
+            &thread_with_body("search-5", "Alpha target", 10, "unrelated body"),
+        )
+        .unwrap();
+        std::fs::write(threads_dir(&root).join("broken.json"), "{not json").unwrap();
+        std::fs::write(threads_dir(&root).join("notes.txt"), "alpha but not json").unwrap();
+
+        let hits = search(&root, "alpha").unwrap();
+        assert_eq!(hits.len(), 1, "the good thread still answers");
+        assert_eq!(hits[0].meta.id, "search-5");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_orders_hits_newest_first_and_reuses_the_list_tiebreak() {
+        let root = temp_root("search-order");
+        save(
+            &root,
+            &thread_with_body("older", "needle older", 10, "body"),
+        )
+        .unwrap();
+        save(
+            &root,
+            &thread_with_body("newer", "needle newer", 20, "body"),
+        )
+        .unwrap();
+        save(&root, &thread_with_body("same-a", "needle a", 20, "body")).unwrap();
+        save(&root, &thread_with_body("same-b", "needle b", 20, "body")).unwrap();
+
+        let hits = search(&root, "needle").unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.meta.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["newer", "same-a", "same-b", "older"],
+            "newest first, id ascending as the tiebreak"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_caps_the_number_of_hits() {
+        let root = temp_root("search-cap");
+        for n in 0..SEARCH_LIMIT + 5 {
+            save(
+                &root,
+                &thread_with_body(
+                    &format!("cap-{n:03}"),
+                    &format!("needle {n}"),
+                    n as u64,
+                    "body",
+                ),
+            )
+            .unwrap();
+        }
+
+        let hits = search(&root, "needle").unwrap();
+        assert_eq!(hits.len(), SEARCH_LIMIT, "the hit list is bounded");
+        // Newest first: the highest updatedAt of the seeded set leads.
+        assert_eq!(hits[0].meta.title, format!("needle {}", SEARCH_LIMIT + 4));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_with_an_empty_query_returns_nothing_and_touches_no_fs() {
+        let root = temp_root("search-empty");
+        assert!(search(&root, "").unwrap().is_empty());
+        assert!(search(&root, "   \n\t ").unwrap().is_empty());
+        assert!(
+            !threads_dir(&root).exists(),
+            "an empty query must not even read the threads directory"
+        );
+
+        save(
+            &root,
+            &thread_with_body("search-6", "anything", 1, "anything"),
+        )
+        .unwrap();
+        assert!(
+            search(&root, "").unwrap().is_empty(),
+            "an empty query answers nothing even when matches exist"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_snippet_collapses_whitespace_and_caps_its_length() {
+        let root = temp_root("search-snippet");
+        save(
+            &root,
+            &thread_with_body(
+                "search-7",
+                "title",
+                1,
+                "first\n\n\tline   NEEDLE   second line\n\nend",
+            ),
+        )
+        .unwrap();
+
+        let hits = search(&root, "needle").unwrap();
+        let snippet = hits[0].snippet.as_deref().unwrap();
+        assert!(
+            !snippet.contains('\n') && !snippet.contains('\t'),
+            "whitespace is collapsed: {snippet:?}"
+        );
+        assert!(snippet.contains("line NEEDLE second line"), "{snippet:?}");
+
+        let long = format!("{}NEEDLE{}", "a".repeat(400), "b".repeat(400));
+        let root2 = temp_root("search-snippet-long");
+        save(&root2, &thread_with_body("search-8", "title", 1, &long)).unwrap();
+        let snippet = search(&root2, "needle").unwrap()[0]
+            .snippet
+            .clone()
+            .unwrap();
+        assert!(
+            snippet.chars().count() <= SNIPPET_MAX_CHARS,
+            "snippet is capped, got {} chars",
+            snippet.chars().count()
+        );
+        assert!(
+            snippet.starts_with('…') && snippet.ends_with('…'),
+            "elided ends are marked: {snippet:?}"
+        );
+        assert!(snippet.contains("NEEDLE"), "{snippet:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&root2).unwrap();
+    }
+
+    /// A character whose lowercase expansion is several characters (U+0130 is
+    /// `i` + a combining dot) must not shift the snippet off a character
+    /// boundary: the origin map keeps the reported range on the original text.
+    #[test]
+    fn search_keeps_snippets_on_char_boundaries_across_lowercase_expansion() {
+        let root = temp_root("search-unicode");
+        save(
+            &root,
+            &thread_with_body("search-9", "title", 1, "İstanbul trip planning"),
+        )
+        .unwrap();
+
+        let hits = search(&root, "stanbul").unwrap();
+        assert_eq!(hits.len(), 1);
+        let snippet = hits[0].snippet.as_deref().unwrap();
+        assert!(
+            snippet.contains("stanbul trip planning"),
+            "snippet: {snippet}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stored_hit_wire_shape_is_camel_case() {
+        let hit = ThreadHit {
+            meta: sample_thread("shape-hit", "shape", 3).meta(),
+            match_count: 2,
+            snippet: Some("…match…".to_owned()),
+        };
+        let value = serde_json::to_value(&hit).unwrap();
+        assert_eq!(value["matchCount"], json!(2));
+        assert_eq!(value["snippet"], json!("…match…"));
+        assert_eq!(value["id"], json!("shape-hit"));
+        assert_eq!(value["updatedAt"], json!(3));
+        assert_eq!(value["messageCount"], json!(2));
     }
 }
