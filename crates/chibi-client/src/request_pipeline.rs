@@ -42,6 +42,17 @@
 //!   [`RequestPipeline::models_capability`] so callers never put a `models`
 //!   frame on the wire unconditionally (an unadvertised message type is
 //!   rejected with an error frame).
+//! * **Backend discovery across launch contexts**: the real spawn resolves
+//!   `<program>` from `CHIBI_BACKEND_BIN`, then the persisted install path,
+//!   then a bare `chibi` ([`resolve_backend_program`]). The bare name used to
+//!   depend entirely on the launching environment, and a GUI-launched macOS app
+//!   inherits only `/usr/bin:/bin:/usr/sbin:/sbin`, so a pipx or Homebrew
+//!   `chibi` was invisible. The fallback therefore also searches the well-known
+//!   install directories ([`backend_candidate_dirs`]) and spawns the first
+//!   executable it finds by absolute path. Once the handshake proves that
+//!   binary works, its path is persisted to [`crate::backend_store`], so later
+//!   launches skip the search. Neither the search nor the persistence can
+//!   override an explicit override or an already-persisted path.
 //!
 //! Architecture: ONE owner actor task holds the pending map (no locks, no
 //! data races). The public handle only clones cheap channel endpoints:
@@ -66,7 +77,7 @@
 //! Fixtures: `crates/chibi-protocol/tests/fixtures/ide_protocol/`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,6 +89,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::backend_client::{BackendError, ReapHandle, spawn_argv};
+use crate::backend_install::{TargetOs, search_dirs};
 use crate::diag_sink::{DiagLogSink, DiagSink, SharedDiagSink};
 
 /// How long [`Command::Shutdown`] waits for the backend to exit gracefully
@@ -501,22 +513,41 @@ impl RequestPipeline {
         let script_path =
             std::env::var("CHIBI_FAKE_BACKEND").unwrap_or_else(|_| "chibi".to_owned());
 
-        let mut argv: Vec<std::ffi::OsString> = if script_path == "chibi" {
-            real_backend_argv()
-        } else {
-            // Fake backend (tests): python3 tests/fake_backend.py --workspace <root>
-            vec![
-                "python3".into(),
-                script_path.clone().into(),
-                "--workspace".into(),
-                workspace_root.as_os_str().to_owned(),
-            ]
-        };
-        argv.extend(extra_args.iter().map(Into::into));
-
-        let extra_path_dirs: Vec<std::path::PathBuf> = extra_bin_dir
+        // The extra bin dirs are computed before the argv is built: the search
+        // for a bare `chibi` looks in them exactly like the child's own lookup.
+        let mut extra_path_dirs: Vec<PathBuf> = extra_bin_dir
             .map(|d| vec![d.to_path_buf()])
             .unwrap_or_default();
+
+        let (mut argv, discovered): (Vec<std::ffi::OsString>, Option<PathBuf>) =
+            if script_path == "chibi" {
+                let spawn = real_backend_spawn(&extra_path_dirs);
+                (spawn.argv, spawn.discovered)
+            } else {
+                (
+                    // Fake backend (tests): python3 tests/fake_backend.py --workspace <root>
+                    vec![
+                        "python3".into(),
+                        script_path.clone().into(),
+                        "--workspace".into(),
+                        workspace_root.as_os_str().to_owned(),
+                    ],
+                    None,
+                )
+            };
+        argv.extend(extra_args.iter().map(Into::into));
+
+        // A discovered backend's directory also joins the child PATH prepend
+        // (the existing extra_path_dirs mechanism), so the backend's own
+        // helpers stay findable under the same minimal launch environment that
+        // hid the binary itself.
+        if let Some(dir) = discovered.as_deref().and_then(Path::parent) {
+            let dir = dir.to_path_buf();
+            if !extra_path_dirs.contains(&dir) {
+                extra_path_dirs.push(dir);
+            }
+        }
+
         let mut client = spawn_argv(
             &workspace_root.display().to_string(),
             argv,
@@ -525,6 +556,15 @@ impl RequestPipeline {
         )
         .await?;
         let ready = client.handshake().await?;
+        // Verified: the handshake answered, so the discovered binary is a
+        // working backend. Record its absolute path (backend_store) so the next
+        // launch resolves it without depending on the launching environment. An
+        // explicit override and an already-persisted path are never searched,
+        // so nothing is written for them, and nothing is written before the
+        // handshake succeeds.
+        if let Some(path) = discovered {
+            crate::backend_store::save_backend_path(&path);
+        }
         let server_version = ready.server.as_ref().map(|s| s.version.clone());
         // Feature gates captured from the same ready frame: the desktop bridge
         // reads them instead of sending `models` unconditionally.
@@ -1093,8 +1133,10 @@ async fn handle_shutdown(state: &mut ActorState) -> Result<(), BackendError> {
 
 /// Backend program resolution order for the real spawn: explicit
 /// `CHIBI_BACKEND_BIN` → persisted install path (`backend_store`, written by
-/// the setup screen's installer) → plain `chibi` from PATH. Pure helper so
-/// the order itself is unit-testable without touching process env.
+/// the setup screen's installer and by a verified spawn of a discovered
+/// `chibi`) → plain `chibi` to be looked up. Pure helper so the order itself
+/// is unit-testable without touching process env or the store; the bare
+/// fallback is turned into an absolute path by [`real_backend_spawn_at`].
 fn resolve_backend_program(
     env_override: Option<&std::ffi::OsStr>,
     persisted: Option<&std::path::Path>,
@@ -1107,22 +1149,123 @@ fn resolve_backend_program(
     if let Some(p) = persisted {
         return p.as_os_str().to_owned();
     }
-    std::ffi::OsString::from("chibi")
+    std::ffi::OsString::from(BACKEND_PROGRAM_NAME)
+}
+
+/// Name the backend is looked up under. Also the marker for "nothing was
+/// resolved explicitly", the only case in which a directory search runs.
+const BACKEND_PROGRAM_NAME: &str = "chibi";
+
+/// Is `path` a regular file the OS can execute? Symlinks are followed (a pipx
+/// shim is a symlink into its venv), so what matters is the target's execute
+/// bit. Mirrors what the child's own `PATH` lookup accepts: a directory entry
+/// or a non-executable file never wins. Off Unix a regular file is enough,
+/// because the platform resolves the extension itself.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Directories searched for an installed `chibi` when neither
+/// `CHIBI_BACKEND_BIN` nor a persisted path resolved, in order: the spawn's
+/// `extra_path_dirs` (installer R1-A, the same list prepended to the child's
+/// `PATH`), then the client's own `PATH` entries and the well-known install
+/// locations. [`search_dirs`] supplies the last group (`/opt/homebrew/bin`,
+/// `/usr/local/bin`, `$HOME/.local/bin`, `$HOME/.pyenv/shims` on Unix): a
+/// GUI-launched macOS app inherits only `/usr/bin:/bin:/usr/sbin:/sbin`, so a
+/// pipx or Homebrew install is otherwise invisible. Pure over its inputs.
+fn backend_candidate_dirs(
+    extra_path_dirs: &[PathBuf],
+    path_env: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    extra_path_dirs
+        .iter()
+        .cloned()
+        .chain(search_dirs(TargetOs::current(), path_env))
+        .collect()
+}
+
+/// The first `chibi` inside `dirs` that is an executable regular file, in
+/// order. `dirs` is already ordered by precedence ([`backend_candidate_dirs`]),
+/// so the first hit is the winner.
+fn find_installed_backend(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(BACKEND_PROGRAM_NAME))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// One resolved real-backend spawn: the argv the child is started with, plus
+/// the absolute path of the program when the bare `chibi` fallback was found
+/// by the directory search.
+struct RealBackendSpawn {
+    argv: Vec<std::ffi::OsString>,
+    /// `Some` only for the bare `chibi` fallback whose search found a file. An
+    /// explicit `CHIBI_BACKEND_BIN` and a path already in the store are durable
+    /// on their own, so there is nothing new to record for them and the search
+    /// must not override either.
+    discovered: Option<PathBuf>,
+}
+
+/// [`real_backend_spawn`] over explicit inputs, so the resolution and the
+/// search are testable without touching the process environment or the store.
+/// `candidate_dirs` is searched only for the bare `chibi` fallback; an
+/// override or a persisted path is spawned exactly as it was given.
+fn real_backend_spawn_at(
+    env_override: Option<&std::ffi::OsStr>,
+    persisted: Option<&Path>,
+    candidate_dirs: &[PathBuf],
+) -> RealBackendSpawn {
+    let program = resolve_backend_program(env_override, persisted);
+    let discovered = (program == std::ffi::OsStr::new(BACKEND_PROGRAM_NAME))
+        .then(|| find_installed_backend(candidate_dirs))
+        .flatten();
+    let program = match &discovered {
+        Some(path) => path.as_os_str().to_owned(),
+        None => program,
+    };
+    RealBackendSpawn {
+        argv: vec![program, "stdio".into(), "--tui".into()],
+        discovered,
+    }
+}
+
+/// Real-backend spawn resolution over the real process state:
+/// `CHIBI_BACKEND_BIN` → persisted install path (R1-B) → a `chibi` found in
+/// [`backend_candidate_dirs`], with that last win reported as `discovered` so
+/// the caller can persist it once the handshake verified it.
+fn real_backend_spawn(extra_path_dirs: &[PathBuf]) -> RealBackendSpawn {
+    let persisted = crate::backend_store::load_backend_path();
+    let env_override = std::env::var_os("CHIBI_BACKEND_BIN");
+    let path_env = std::env::var_os("PATH");
+    let candidate_dirs = backend_candidate_dirs(extra_path_dirs, path_env.as_deref());
+    real_backend_spawn_at(
+        env_override.as_deref(),
+        persisted.as_deref(),
+        &candidate_dirs,
+    )
 }
 
 /// Real-backend spawn argv: `<program> stdio --tui`, nothing else; the
 /// workspace root travels inside request frames, never on the command line.
 /// Shared by the initial spawn and reconnect so the two never diverge.
-/// `<program>` follows [`resolve_backend_program`]: `CHIBI_BACKEND_BIN`,
-/// then the persisted install path (R1-B), then the PATH `chibi` lookup.
+/// `<program>` follows [`real_backend_spawn`]: `CHIBI_BACKEND_BIN`, then the
+/// persisted install path (R1-B), then a `chibi` discovered in the standard
+/// install directories.
 fn real_backend_argv() -> Vec<std::ffi::OsString> {
-    let persisted = crate::backend_store::load_backend_path();
-    let env = std::env::var_os("CHIBI_BACKEND_BIN");
-    vec![
-        resolve_backend_program(env.as_deref(), persisted.as_deref()),
-        "stdio".into(),
-        "--tui".into(),
-    ]
+    real_backend_spawn(&[]).argv
 }
 
 /// `Command::Reconnect`: tear down whatever is left, respawn + re-handshake a
@@ -1454,6 +1597,220 @@ mod tests {
             std::ffi::OsString::from("/persisted/chibi"),
             "empty env value counts as unset"
         );
+    }
+
+    use std::ffi::OsString;
+
+    /// A throwaway directory for the discovery tests, so no test touches the
+    /// process environment or a real install.
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "chibi-desktop-spawn-test-{tag}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An executable file named `chibi` inside `dir` (mode 0o755 on Unix, so
+    /// the execute-bit gate accepts it).
+    fn write_executable_chibi(dir: &Path) -> PathBuf {
+        let bin = dir.join(BACKEND_PROGRAM_NAME);
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bin
+    }
+
+    /// The bare `chibi` fallback is resolved to the absolute path of the first
+    /// executable candidate: the standard install directories the fix appends
+    /// are searched exactly like the `PATH` entries, so a GUI-launched app
+    /// (minimal `PATH`) spawns the binary by full path instead of a bare name
+    /// the OS cannot resolve. A miss stays a miss.
+    #[test]
+    fn bare_chibi_is_resolved_to_the_first_executable_candidate() {
+        let first = temp_dir("discover-first");
+        let second = temp_dir("discover-second");
+        let first_bin = write_executable_chibi(&first);
+        let _second_bin = write_executable_chibi(&second);
+
+        let spawn = real_backend_spawn_at(None, None, &[first.clone(), second.clone()]);
+        assert_eq!(spawn.discovered, Some(first_bin.clone()));
+        assert_eq!(
+            spawn.argv[0],
+            first_bin.clone().into_os_string(),
+            "the spawn uses the absolute path, not the bare name"
+        );
+        assert_eq!(
+            &spawn.argv[1..],
+            &[OsString::from("stdio"), OsString::from("--tui")]
+        );
+
+        let empty = temp_dir("discover-empty");
+        let missed = real_backend_spawn_at(None, None, std::slice::from_ref(&empty));
+        assert_eq!(missed.discovered, None, "a miss is not a guess");
+        assert_eq!(
+            missed.argv[0],
+            OsString::from(BACKEND_PROGRAM_NAME),
+            "no candidate: the bare name is left to the OS lookup"
+        );
+
+        std::fs::remove_dir_all(first).unwrap();
+        std::fs::remove_dir_all(second).unwrap();
+        std::fs::remove_dir_all(empty).unwrap();
+    }
+
+    /// The search accepts only a real program: a directory named `chibi` and a
+    /// non-executable file named `chibi` are both skipped in favour of a later
+    /// executable, exactly like the OS's own `PATH` lookup. The pipx shim case
+    /// (a symlink to the venv binary) is covered by `is_executable_file`
+    /// following symlinks.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_or_non_executable_chibi_is_not_a_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir_as_name = temp_dir("candidate-dir");
+        std::fs::create_dir_all(dir_as_name.join(BACKEND_PROGRAM_NAME)).unwrap();
+
+        let flat = temp_dir("candidate-flat");
+        let not_executable = flat.join(BACKEND_PROGRAM_NAME);
+        std::fs::write(&not_executable, "data").unwrap();
+        std::fs::set_permissions(&not_executable, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let real = temp_dir("candidate-real");
+        let real_bin = write_executable_chibi(&real);
+
+        let spawn = real_backend_spawn_at(
+            None,
+            None,
+            &[dir_as_name.clone(), flat.clone(), real.clone()],
+        );
+        assert_eq!(spawn.discovered, Some(real_bin));
+
+        std::fs::remove_dir_all(dir_as_name).unwrap();
+        std::fs::remove_dir_all(flat).unwrap();
+        std::fs::remove_dir_all(real).unwrap();
+    }
+
+    /// The search never fires for a program that is already durable: an
+    /// explicit `CHIBI_BACKEND_BIN` and a persisted store path are taken
+    /// verbatim, so the search can never override either and nothing durable is
+    /// rewritten from a guess. An empty env value counts as unset, so it still
+    /// falls through to the search.
+    #[test]
+    fn explicit_or_persisted_program_is_never_rediscovered() {
+        let dir = temp_dir("no-rediscover");
+        let bin = write_executable_chibi(&dir);
+        let candidates = std::slice::from_ref(&dir);
+
+        let explicit = real_backend_spawn_at(
+            Some(std::ffi::OsStr::new("/explicit/chibi")),
+            None,
+            candidates,
+        );
+        assert_eq!(explicit.argv[0], OsString::from("/explicit/chibi"));
+        assert_eq!(
+            explicit.discovered, None,
+            "an override needs no persistence"
+        );
+
+        let persisted = Path::new("/persisted/chibi");
+        let from_store = real_backend_spawn_at(None, Some(persisted), candidates);
+        assert_eq!(from_store.argv[0], OsString::from("/persisted/chibi"));
+        assert_eq!(
+            from_store.discovered, None,
+            "an already persisted path needs no persistence"
+        );
+
+        let empty_env = real_backend_spawn_at(Some(std::ffi::OsStr::new("")), None, candidates);
+        assert_eq!(
+            empty_env.discovered,
+            Some(bin),
+            "an empty override counts as unset and falls through to the search"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The standard install directories the fix appends are part of the
+    /// production candidate list, after the spawn's extra bin dirs and the
+    /// client's own `PATH` entries. Asserted on the Unix well-known absolutes
+    /// (machine-independent), with the `HOME`-derived `~/.local/bin` checked
+    /// only when `HOME` is set.
+    #[test]
+    fn candidate_dirs_append_the_standard_install_locations() {
+        let extra = PathBuf::from("/extra/bin");
+        let dirs = backend_candidate_dirs(
+            std::slice::from_ref(&extra),
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+        );
+        assert_eq!(dirs.first(), Some(&extra), "extra bin dirs come first");
+        let has = |p: PathBuf| dirs.contains(&p);
+        assert!(
+            has(PathBuf::from("/usr/bin")),
+            "PATH entries are searched: {dirs:?}"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                has(PathBuf::from("/usr/local/bin")),
+                "system install dir is searched: {dirs:?}"
+            );
+            assert!(
+                has(PathBuf::from("/opt/homebrew/bin")),
+                "Apple-silicon Homebrew is searched: {dirs:?}"
+            );
+            if let Some(home) = std::env::var_os("HOME") {
+                assert!(
+                    has(PathBuf::from(home).join(".local/bin")),
+                    "pipx ~/.local/bin is searched: {dirs:?}"
+                );
+            }
+        }
+    }
+
+    /// Regression (a GUI launch lost a backend only the shell `PATH` could
+    /// find): the absolute path a verified spawn discovered survives a store
+    /// round trip, and the next resolution uses it verbatim instead of the
+    /// search the GUI environment cannot satisfy.
+    #[test]
+    fn a_discovered_path_survives_the_store_round_trip_into_the_next_launch() {
+        let root = temp_dir("round-trip-store");
+        let bin_dir = temp_dir("round-trip-bin");
+        let bin = write_executable_chibi(&bin_dir);
+
+        // Launch 1: a rich candidate list finds the binary; the spawn reports
+        // the absolute path so the pipeline can persist it after the handshake.
+        let first = real_backend_spawn_at(None, None, std::slice::from_ref(&bin_dir));
+        let discovered = first.discovered.expect("the search finds the binary");
+        assert_eq!(discovered, bin);
+        assert_eq!(first.argv[0], bin.clone().into_os_string());
+        crate::backend_store::save_backend_path_at(&root, &discovered).unwrap();
+
+        // Launch 2: the same store but a GUI-like minimal candidate list. The
+        // persisted path answers, so the search is never consulted again.
+        let persisted = crate::backend_store::load_backend_path_at(&root);
+        let second = real_backend_spawn_at(
+            None,
+            persisted.as_deref(),
+            &[PathBuf::from("/usr/bin"), PathBuf::from("/bin")],
+        );
+        assert_eq!(second.argv[0], bin.clone().into_os_string());
+        assert_eq!(
+            &second.argv[1..],
+            &[OsString::from("stdio"), OsString::from("--tui")]
+        );
+        assert_eq!(
+            second.discovered, None,
+            "a persisted resolution is not rewritten"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(bin_dir).unwrap();
     }
 
     /// Reader hardening: a frame with an unknown `type` tag must not vanish
