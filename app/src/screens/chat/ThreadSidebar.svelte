@@ -13,6 +13,7 @@
   import type { ThreadMeta } from '../../transport/types';
   import type { ChatState } from './state.svelte';
   import StatusBar from './StatusBar.svelte';
+  import ThreadSearchModal from './ThreadSearchModal.svelte';
 
   let { chat }: { chat: ChatState } = $props();
 
@@ -24,6 +25,30 @@
 
   /** Pure grouping lives in `stores/groupThreads.ts`; re-derives when the store list changes. */
   const groups = $derived(groupThreadsByAge(threads.list));
+
+  // --- Thread search (roadmap item 2) --------------------------------------
+
+  let searchOpen = $state(false);
+
+  function openSearch(): void {
+    searchOpen = true;
+  }
+
+  function closeSearch(): void {
+    searchOpen = false;
+  }
+
+  /** `/` opens the search modal anywhere, except while typing in a field. */
+  function handleShortcut(event: KeyboardEvent): void {
+    const target = event.target as HTMLElement | null;
+    const typing =
+      target !== null &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+    if (event.key !== '/' || typing || searchOpen || pendingDelete !== null) return;
+    event.preventDefault();
+    openSearch();
+  }
+
 
   async function open(id: string): Promise<void> {
     await chat.openThread(id);
@@ -137,16 +162,28 @@
     }
   }}
   onkeydown={(event) => {
-    if (event.key !== 'Escape' || editingId !== null) return;
-    menuFor = null;
+    if (event.key === 'Escape' && editingId === null) menuFor = null;
+    handleShortcut(event);
   }}
 />
 
 <aside class="sidebar" aria-label="Threads">
-  <button type="button" class="new-chat" onclick={() => chat.newThread()} data-testid="new-chat">
-    <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-    New chat
-  </button>
+  <div class="sidebar-header">
+    <button type="button" class="new-chat" onclick={() => chat.newThread()} data-testid="new-chat">
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      New chat
+    </button>
+    <button
+      type="button"
+      class="search-btn"
+      title="Search threads"
+      aria-label="Search threads"
+      onclick={openSearch}
+      data-testid="search-threads"
+    >
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="6" cy="6" r="4" stroke="currentColor" stroke-width="1.6"/><path d="M9.2 9.2 12 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
+  </div>
 
   <nav class="thread-scroll">
     {#each groups as group (group.key)}
@@ -244,6 +281,10 @@
   </ConfirmDialog>
 {/if}
 
+{#if searchOpen}
+  <ThreadSearchModal {chat} onclose={closeSearch} />
+{/if}
+
 <style>
   .sidebar {
     width: var(--sidebar-w);
@@ -255,11 +296,19 @@
     min-height: 0;
   }
 
-  .new-chat {
+  .sidebar-header {
     display: flex;
-    align-items: center;
+    align-items: stretch;
     gap: var(--sp-2);
     margin: 0 var(--sp-3) var(--sp-3);
+  }
+
+  .new-chat {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-2);
     padding: 9px 12px;
     border: 1px dashed var(--border-strong);
     border-radius: var(--r-md);
@@ -269,6 +318,23 @@
   }
 
   .new-chat:hover {
+    border-color: var(--accent);
+    color: var(--accent-text);
+    background: var(--accent-dim);
+  }
+
+  .search-btn {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 12px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-md);
+    color: var(--text-secondary);
+  }
+
+  .search-btn:hover {
     border-color: var(--accent);
     color: var(--accent-text);
     background: var(--accent-dim);
