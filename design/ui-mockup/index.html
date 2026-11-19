@@ -34,30 +34,6 @@
     padding: var(--sp-4);
     padding-bottom: var(--sp-3);
   }
-  .logo {
-    width: 26px;
-    height: 26px;
-    flex: none;
-    display: grid;
-    place-items: center;
-    border-radius: 8px;
-    background: var(--accent);
-    color: var(--accent-ink);
-    font-weight: 700;
-    font-size: 15px;
-  }
-  .app-title {
-    font-size: var(--fs-lg);
-    font-weight: 650;
-    letter-spacing: -0.01em;
-  }
-  .app-title small {
-    display: block;
-    font-size: var(--fs-xs);
-    font-weight: 400;
-    color: var(--text-faint);
-    letter-spacing: 0;
-  }
   .collapse-btn {
     margin-left: auto;
     color: var(--text-faint);
@@ -639,8 +615,6 @@
   <!-- ============ Sidebar ============ -->
   <aside class="sidebar" id="sidebar">
     <div class="sidebar-header">
-      <div class="logo">c</div>
-      <div class="app-title">chibi<small>desktop · v0.4.1</small></div>
       <button class="collapse-btn" id="collapseBtn" title="Collapse sidebar" aria-label="Collapse sidebar">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M10 3L5 8l5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
@@ -690,6 +664,7 @@
   <!-- ============ Main ============ -->
   <main class="main">
     <header class="topbar">
+      <span class="spacer"></span>
       <h1 id="threadTitle">Refactor stdio transport</h1>
       <span class="chip" title="Working directory sent with every request">
         <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M1.5 3.5A1 1 0 012.5 2.5h2.2l1.2 1.4h4.1a1 1 0 011 1v4.6a1 1 0 01-1 1h-7.5a1 1 0 01-1-1v-6z" stroke="currentColor" stroke-width="1.1"/></svg>

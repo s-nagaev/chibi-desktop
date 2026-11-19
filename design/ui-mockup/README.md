@@ -19,6 +19,10 @@ Or open any of the three screens directly — they cross-link to each other:
 | `settings.html` | Settings |
 | `onboarding.html` | First-run wizard |
 
+> **Note (Nov 2026):** updated to match the app. The sidebar no longer has a
+> brand block (logo + "chibi desktop" title), and the topbar title plus cwd chip
+> are horizontally centered.
+
 ## Theme system
 
 ### Architecture
