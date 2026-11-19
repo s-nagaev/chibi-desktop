@@ -11,6 +11,8 @@
   import { ChatState } from './chat/state.svelte';
   import ThreadSidebar from './chat/ThreadSidebar.svelte';
   import MessageBubble from './chat/MessageBubble.svelte';
+  import MessageContextMenu from './chat/MessageContextMenu.svelte';
+  import type { ChatMessage } from './chat/state.svelte';
   import SubagentPanel from './chat/SubagentPanel.svelte';
   import Composer from './chat/Composer.svelte';
 
@@ -82,7 +84,61 @@
 
     if (ownSend || switched || pinned) conversation.scrollTop = conversation.scrollHeight;
   });
+
+  // --- Message copy context menu (roadmap item 6, Copy / Copy as Markdown) ---
+
+  let menuMessage = $state<ChatMessage | null>(null);
+  let menuX = $state(0);
+  let menuY = $state(0);
+
+  // Delegated on the transcript (a JS listener, like the scroll probe): any
+  // right-click inside a bubble opens the menu at the cursor; right-clicks
+  // elsewhere keep the native menu.
+  function handleMessageContextMenu(event: MouseEvent): void {
+    const target = event.target as Element | null;
+    const bubble = target?.closest('[data-msg-id]');
+    if (bubble === null || bubble === undefined) return;
+    const message = chat.messages.find((m) => m.id === bubble.getAttribute('data-msg-id'));
+    if (message === undefined) return;
+    event.preventDefault();
+    menuMessage = message;
+    menuX = event.clientX;
+    menuY = event.clientY;
+  }
+
+  function closeMessageMenu(): void {
+    menuMessage = null;
+  }
+
+  $effect(() => {
+    const el = conversation;
+    if (!el) return;
+    el.addEventListener('contextmenu', handleMessageContextMenu);
+    return () => el.removeEventListener('contextmenu', handleMessageContextMenu);
+  });
+
+  // Scrolling the conversation away closes the menu with it.
+  $effect(() => {
+    if (menuMessage === null) return;
+    const el = conversation;
+    if (!el) return;
+    const onScroll = (): void => closeMessageMenu();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  });
 </script>
+
+<svelte:window
+  onpointerdown={(event) => {
+    const target = event.target as Element | null;
+    if (menuMessage !== null && target?.closest('[data-msg-menu]') === null) {
+      closeMessageMenu();
+    }
+  }}
+  onkeydown={(event) => {
+    if (event.key === 'Escape' && menuMessage !== null) closeMessageMenu();
+  }}
+/>
 
 <div class="chat" data-testid="chat-screen">
   <ThreadSidebar {chat} />
@@ -137,6 +193,15 @@
       <Composer {chat} {advertised} models={chat.models} />
     </div>
   </div>
+
+  {#if menuMessage !== null}
+    <MessageContextMenu
+      x={menuX}
+      y={menuY}
+      text={menuMessage.content}
+      onclose={closeMessageMenu}
+    />
+  {/if}
 </div>
 
 <style>
