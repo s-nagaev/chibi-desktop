@@ -31,8 +31,12 @@ pnpm tauri dev                                 # dev loop: Vite on :1420 + Tauri
 pnpm tauri build                               # packaged app (bundle targets per tauri.conf.json)
 ```
 
-- There is no CI in this repo yet (no `.github/`), so these gates run
-  locally and all of them must be green before any commit. `Cargo.lock` is
+- CI runs these gates in GitHub Actions on every pull request and every
+  push to `main`; `.github/workflows/ci.yml` has three jobs: `frontend`
+  (vitest, `svelte-check`, `tsc --noEmit -p tsconfig.ci.json`), `linters`
+  (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+  -- -D warnings`) and `tests` (`cargo test --workspace`). All of them
+  must be green before any commit, locally as well. `Cargo.lock` is
   committed and kept in sync with `Cargo.toml` changes via a normal
   build/update commit.
 - Dev loop is `pnpm tauri dev` (it runs `pnpm -C app dev` and opens the
@@ -249,8 +253,29 @@ don't reshape.
 - One-line commits, `Type: summary`, imperative mood — `Feat:`, `Fix:`,
   `Docs:`, `Refactor:`, `Chore:`, `Revert:` (see `git log --oneline`).
   Commit with `--no-gpg-sign`.
-- Versions live in three places that must move together:
-  `Cargo.toml` (`workspace.package.version`, inherited by all members) and
-  `src-tauri/tauri.conf.json` / the `package.json` files. There is no
-  release workflow or CHANGELOG yet — keep the version fields consistent
-  by hand and do not invent release automation for this repo.
+- The app version lives in three fields that move together:
+  `Cargo.toml` (`workspace.package.version`, inherited by all members,
+  `src-tauri` included), `src-tauri/tauri.conf.json` and
+  `app/package.json`. All three stay at a plain `1.0.0`: the WiX/msi
+  bundler rejects non-numeric prerelease identifiers in the app version
+  ("optional pre-release identifier in app version must be numeric-only"),
+  so `rc1`, `rc2`, ... live only in the git tag and the release title. The
+  root `package.json` version is unrelated to releases and stays `0.1.0`.
+  `Cargo.lock` follows the workspace version on build.
+- `.github/workflows/release.yml` fires on `release: published` (and
+  `workflow_dispatch` as a smoke run) and builds four matrix legs through
+  `pnpm tauri build`: linux-x86_64 (`deb`, `appimage`), macos-arm and
+  macos-intel (`app`, `dmg`), windows-x86_64 (`msi`, `nsis`). A `finalize`
+  job flattens the per-leg artifacts, writes `SHA256SUMS.txt` and attaches
+  the archives, the native installers and `SHA256SUMS.txt` to the release.
+- Cutting a prerelease: commit, push, create an annotated tag
+  `vX.Y.Z-rcN`, push the tag, then create the GitHub release, for example
+  `gh release create v1.0.0-rc2 --prerelease --title "chibi-desktop 1.0.0-rc2" --notes ...`.
+  The release event runs `release.yml` at the tagged commit, so a workflow
+  fix needs a new commit plus a moved tag: delete the remote tag, recreate
+  it on the fix commit, then `gh release edit --draft=false --prerelease`
+  to republish (deleting a release's tag turns the release into a draft).
+  Archive names strip the leading `v` from the tag (tag `v1.0.0-rc2`
+  becomes `chibi-desktop-1.0.0-rc2-*`); the binary version comes from
+  `Cargo.toml` at build time. The final `1.0.0` is the same flow without
+  the `-rcN` suffix and without `--prerelease`.
