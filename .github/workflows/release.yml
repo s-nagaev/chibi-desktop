@@ -91,7 +91,7 @@ jobs:
       # bundle, and the bundle target list is passed per leg because the
       # configured list spans all three platforms.
       - name: Build (Tauri bundles)
-        run: pnpm tauri build --target ${{ matrix.target }} --bundles "${{ matrix.bundles }}"
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Package (unix)
         if: runner.os != 'Windows'
