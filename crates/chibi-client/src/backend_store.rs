@@ -7,6 +7,14 @@
 //! find the binary again on the next launch, without the user exporting
 //! `CHIBI_BACKEND_BIN` by hand.
 //!
+//! Writers: the installer, the app setting `backendBin`, and the request
+//! pipeline after a handshake verified a `chibi` that the standard install
+//! directory search had found. The last one covers the launch-context case: a
+//! binary that is reachable only through the launching environment (an
+//! interactive shell's `PATH`) would be lost on the next launch, because a GUI
+//! launch inherits only the system `PATH`. Persisting the verified absolute
+//! path makes the binary discoverable from any launch context.
+//!
 //! The store is one small JSON document under the desktop data root
 //! (`<data>/chibi-desktop/backend.json`, `CHIBI_DESKTOP_HOME` override). It
 //! holds exactly one non-secret key: the absolute path of the verified
@@ -22,8 +30,8 @@
 //!
 //! The persisted path is NOT `CHIBI_BACKEND_BIN`: the env var stays the
 //! user's explicit escape hatch; the store only feeds the spawn resolution
-//! order (`CHIBI_BACKEND_BIN` → persisted path → `PATH` lookup); see
-//! [`crate::request_pipeline`].
+//! order (`CHIBI_BACKEND_BIN` → persisted path → standard install directory
+//! search); see [`crate::request_pipeline`].
 
 use std::io;
 use std::path::{Path, PathBuf};

@@ -6,6 +6,7 @@
  * leaves as commands over the `ChibiTransport` interface.
  */
 import { transport } from '../../transport';
+import { errors } from '../../stores/errors.svelte';
 import { threads } from '../../stores/threads.svelte';
 import {
   EVENT_AGENT_EVENT,
@@ -24,6 +25,7 @@ import {
 import type {
   AgentEventEvent,
   ChibiTransport,
+  DefaultModel,
   ModelEntry,
   ReadyInfo,
   StoredMessage,
@@ -70,6 +72,25 @@ function newId(): string {
     : `id-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+/**
+ * Client-side bound for the fork outcome wait (the frontend mirror of the
+ * bridge's per-request deadlines, e.g. `MODELS_ANSWER_TIMEOUT`): a backend
+ * that accepts `fork_thread` and never answers must release `forking` and
+ * surface an error instead of disabling Fork for the rest of the session.
+ */
+const FORK_OUTCOME_TIMEOUT_MS = 30_000;
+const FORK_TIMEOUT_MESSAGE =
+  'The fork did not finish in time; the backend may still be working. Try again shortly.';
+
+/**
+ * Bounded panel (§8.1): a turn never renders more than this many rows. When
+ * the cap is exceeded, the oldest finished row is evicted first (a running
+ * row is only dropped when every row is still running, a rare deeply
+ * concurrent run). The `done` count lives in a counter, so eviction never
+ * corrupts the summary.
+ */
+const MAX_SUBAGENT_ROWS = 20;
+
 export class ChatState {
   threadId = $state('');
   threadCreatedAt = $state(0);
@@ -80,6 +101,12 @@ export class ChatState {
    * `thread_save(lastModel)` and the result frame's `model`.
    */
   model = $state<string | undefined>(undefined);
+  /**
+   * Account-level default chat selection (`models_result.default`): the
+   * preselect for a fresh new chat when the user has not picked a model.
+   * `null` keeps the old behavior (no selection, the backend default runs).
+   */
+  defaultModel = $state<DefaultModel | null>(null);
   /** Backend-advertised model catalog (`list_models` / `backend://models`). */
   models = $state<ModelEntry[]>([]);
   /** The catalog fetch has settled (loaded, refused or failed). */
@@ -92,14 +119,28 @@ export class ChatState {
    * survive reload/restart.
    */
   private titleOverride = $state<string | null>(null);
+  /**
+   * Folder group of the open thread (`group` in the snapshot); null means
+   * ungrouped. Restored from `stored.group` in `openThread` so a group move
+   * survives the regular per-turn snapshot save, exactly like the title.
+   */
+  private groupOverride = $state<string | null>(null);
   /** Last `result` usage, for the context meter. Restored in `openThread`. */
   lastUsage = $state<UsageWire | null>(null);
   inFlight = $state(false);
+  /** A sidebar `Fork` is running; guards a second click (roadmap item 5). */
+  forking = $state(false);
 
-  // Subagent panel (§8.1: only honest agent_event states).
+  // Subagent panel (§8.1: only honest agent_event states). The panel is
+  // gated on `capabilities.subagents` (the bridge's opt-in, surfaced through
+  // the ready info): when the gate is off the listener is never attached and
+  // the rows stay empty, so the feature is fully inert.
+  subagentsEnabled = $state(false);
   subagentRows = $state<SubagentRow[]>([]);
   private subagentTotal = 0;
   private subagentStarted = 0;
+  /** Finished subagents of the current turn; survives row eviction. */
+  private subagentDone = 0;
 
   // Lost requests (§9.2): marked on `disconnected`, re-submit as offer only.
   lostCount = $state(0);
@@ -109,7 +150,15 @@ export class ChatState {
   /** Deltas that raced ahead of the `send_request` ack. */
   private orphanDeltas = new Map<string, string[]>();
   private unlisten: (() => void)[] = [];
+  /** The live `agent_event` subscription, present only while gated on. */
+  private agentEventUnlisten: (() => void) | null = null;
   private modelsFetching = false;
+  /**
+   * The default preselect is a one-shot per new chat: consumed by the first
+   * application, by a manual pick (any `model` value) or by opening an
+   * existing thread (its stored model, including "none", always wins).
+   */
+  private defaultApplied = false;
 
   constructor(private readonly client: ChibiTransport = transport) {}
 
@@ -127,7 +176,6 @@ export class ChatState {
     on(EVENT_RESULT, (e) => this.onResult(e));
     on(EVENT_ERROR, (e) => this.onError(e));
     on(EVENT_MESSAGE, (e) => this.onBackgroundMessage(e));
-    on(EVENT_AGENT_EVENT, (e) => this.onAgentEvent(e));
     on(EVENT_CONNECTION, (e) => this.onConnection(e));
     on(EVENT_CWD_UPDATE, (e) => this.onCwdUpdate(e));
     on(EVENT_THREAD_RENAMED, (e) => this.onThreadRenamed(e));
@@ -140,6 +188,7 @@ export class ChatState {
   private detach(): void {
     for (const off of this.unlisten) off();
     this.unlisten = [];
+    this.agentEventUnlisten = null;
   }
 
   // ------------------------------------------------------------------
@@ -161,12 +210,31 @@ export class ChatState {
 
   get subagentSummary(): SubagentSummary {
     const running = this.subagentRows.filter((r) => r.state === 'running').length;
-    const done = this.subagentRows.filter((r) => r.state === 'done').length;
     return {
       running,
-      done,
+      // A counter, not a row filter: the bounded list may evict finished
+      // rows, and the count must still be honest afterwards.
+      done: this.subagentDone,
       queued: Math.max(0, this.subagentTotal - this.subagentStarted),
     };
+  }
+
+  /**
+   * Subagent gate (§8.1): the ready info is the single capability source.
+   * Turning the gate off detaches the `agent_event` listener, so an
+   * unsupported backend leaves the feature with no listeners and no DOM.
+   */
+  private applySubagentCapability(ready: ReadyInfo | null | undefined): void {
+    const enabled = ready?.subagents === true;
+    this.subagentsEnabled = enabled;
+    if (enabled && this.agentEventUnlisten === null) {
+      this.unlisten.push(this.client.on(EVENT_AGENT_EVENT, (e) => this.onAgentEvent(e)));
+      this.agentEventUnlisten = this.unlisten[this.unlisten.length - 1];
+    } else if (!enabled && this.agentEventUnlisten !== null) {
+      this.agentEventUnlisten();
+      this.unlisten = this.unlisten.filter((off) => off !== this.agentEventUnlisten);
+      this.agentEventUnlisten = null;
+    }
   }
 
   // ------------------------------------------------------------------
@@ -180,8 +248,13 @@ export class ChatState {
     this.model = undefined;
     this.cwd = null;
     this.titleOverride = null;
+    this.groupOverride = null;
     this.lastUsage = null;
     this.resetRequestState();
+    // A fresh chat preselects the account default (roadmap item 4) unless the
+    // catalog has not arrived yet — `preselectDefault` also runs when it does.
+    this.defaultApplied = false;
+    this.preselectDefault();
   }
 
   async openThread(id: string): Promise<void> {
@@ -199,6 +272,9 @@ export class ChatState {
     }));
     this.model = stored.lastModel ?? undefined;
     this.cwd = null;
+    // An existing thread keeps its stored model (including "none"): the
+    // default preselect is a new-chat-only behavior (roadmap item 4).
+    this.defaultApplied = true;
     // The snapshot's usage is the meter's persisted view (kept in sync by
     // `save`): reopening a thread shows its real context usage, not 0k.
     const storedUsage = stored.lastUsage;
@@ -213,6 +289,7 @@ export class ChatState {
     // The stored title is the persisted view of the override (the getter
     // prefers it), so restoring it keeps backend renames across restarts.
     this.titleOverride = stored.title === '' ? null : stored.title;
+    this.groupOverride = stored.group?.trim() ? stored.group : null;
     // The answer arrives as `backend://cwd_update`, not as the call's value;
     // a failed probe is best effort (the chip simply stays hidden).
     this.client.invoke('get_cwd', { threadId: id }).catch(() => {});
@@ -259,6 +336,7 @@ export class ChatState {
     this.modelsFetching = true;
     try {
       const ready: ReadyInfo | null = await this.client.invoke('get_ready_info');
+      this.applySubagentCapability(ready);
       if (ready?.models !== true) {
         this.models = [];
         this.modelsLoaded = true;
@@ -268,6 +346,8 @@ export class ChatState {
         threadId: this.threadId === '' ? null : this.threadId,
       });
       this.models = catalog.models;
+      this.defaultModel = catalog.default ?? null;
+      this.preselectDefault();
       this.modelsLoaded = true;
     } catch {
       this.models = [];
@@ -275,6 +355,20 @@ export class ChatState {
     } finally {
       this.modelsFetching = false;
     }
+  }
+
+  /**
+   * New-chat preselect (roadmap item 4): a blank chat with no user choice
+   * adopts the account default the `models_result` frame reported. A manual
+   * pick, an existing thread's stored model (consumed in `openThread`) or a
+   * `default: null` catalog all keep the old no-selection behavior — the
+   * backend then runs its own default, exactly as before.
+   */
+  private preselectDefault(): void {
+    if (this.defaultApplied || this.model !== undefined) return;
+    if (this.messages.length > 0 || this.defaultModel === null) return;
+    this.model = this.defaultModel.model;
+    this.defaultApplied = true;
   }
 
   async sendUserMessage(prompt: string): Promise<void> {
@@ -375,6 +469,170 @@ export class ChatState {
     await this.save();
   }
 
+  /**
+   * User-initiated "Move to group" for the open thread (sidebar context
+   * menu): set the override, patch the sidebar entry in place and persist
+   * via the regular snapshot. `null` clears the group. Background threads
+   * go through `threads.setGroup` instead (ThreadSidebar).
+   */
+  async moveToGroup(group: string | null): Promise<void> {
+    if (this.threadId === '') return;
+    const name = group?.trim() ?? '';
+    this.groupOverride = name === '' ? null : name;
+    threads.applyGroup(this.threadId, this.groupOverride);
+    await this.save();
+  }
+
+  /**
+   * Keep the open thread's group override in step with a sidebar group rename
+   * (roadmap item 9 follow-up): when the open thread sat in the renamed group,
+   * its override follows the new name, so the next regular snapshot save does
+   * not restore the old one. A name comparison is case-insensitive, the same
+   * identity the sidebar groups by.
+   */
+  applyGroupRename(from: string, to: string): void {
+    const current = this.groupOverride;
+    if (current === null || current.toLowerCase() !== from.trim().toLowerCase()) return;
+    this.groupOverride = to.trim();
+  }
+
+  /**
+   * Drop the open thread's group override when its group is deleted (roadmap
+   * item 9 follow-up): the thread becomes ungrouped, so the next snapshot save
+   * persists it without a group instead of resurrecting the deleted name.
+   */
+  clearGroup(name: string): void {
+    const current = this.groupOverride;
+    if (current === null || current.toLowerCase() !== name.trim().toLowerCase()) return;
+    this.groupOverride = null;
+  }
+
+  /**
+   * Sidebar `Fork` (roadmap item 5): clone the source thread's backend
+   * history into a fresh thread via `fork_thread` (the backend's
+   * `/new_thread_with_current_context`), then persist a local snapshot for
+   * the copy and open it. The snapshot is only written after the backend's
+   * terminal frame, so a failed fork leaves no ghost sidebar entry; failures
+   * surface through the standard error banner.
+   *
+   * @param sourceId the thread to fork; defaults to the open thread.
+   */
+  async fork(sourceId?: string): Promise<void> {
+    if (this.forking) return;
+    const source = sourceId ?? this.threadId;
+    if (source === '') return;
+    this.forking = true;
+    try {
+      let stored: StoredThread;
+      try {
+        stored = await threads.load(source);
+      } catch (err) {
+        this.reportForkFailure(err);
+        return;
+      }
+      const forkedId = newId();
+      // Subscribe before the invoke (the bridge arms its models wait the
+      // same way, bridge.rs:1244): the destination id is minted here, so
+      // the terminal frame is correlated by thread id and a frame emitted
+      // while the invoke round trip is still in flight cannot be missed.
+      const wait = this.awaitForkOutcome(forkedId);
+      try {
+        await this.client.invoke('fork_thread', {
+          sourceThreadId: source,
+          newThreadId: forkedId,
+        });
+      } catch (err) {
+        wait.cancel();
+        this.reportForkFailure(err);
+        return;
+      }
+      const outcome = await wait.promise;
+      if (!outcome.ok) {
+        errors.push('fork_failed', outcome.message, 'fork_thread');
+        return;
+      }
+      try {
+        await threads.save({
+          ...stored,
+          id: forkedId,
+          title: `Fork of ${stored.title === '' ? 'New chat' : stored.title}`,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+        // Forking the open thread opens the copy; forking a background row
+        // just leaves it in the (already refreshed) sidebar list.
+        if (source === this.threadId) await this.openThread(forkedId);
+      } catch (err) {
+        // The copy either exists by now or was never written; either way
+        // the failure reaches the banner instead of escaping unhandled.
+        this.reportForkFailure(err);
+        return;
+      }
+    } finally {
+      this.forking = false;
+    }
+  }
+
+  /**
+   * Wait for the fork request's terminal frame, subscribed before the
+   * `fork_thread` invoke and correlated by the minted destination thread id
+   * (the request id is only known after the ack, so a frame emitted during
+   * the invoke round trip must not be missed). The destination thread is
+   * not the open one, so the regular handlers ignore its events; the wait
+   * resolves on `result` (success), `error` (the backend's failure message),
+   * a disconnect, or the `FORK_OUTCOME_TIMEOUT_MS` bound. `cancel()`
+   * releases the subscription when the invoke itself already failed.
+   */
+  private awaitForkOutcome(forkedId: string): {
+    promise: Promise<{ ok: boolean; message: string }>;
+    cancel: () => void;
+  } {
+    let settled = false;
+    let cleanup: () => void = () => {};
+    let resolveOutcome: (outcome: { ok: boolean; message: string }) => void = () => {};
+    const finish = (ok: boolean, message: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveOutcome({ ok, message });
+    };
+    const offResult = this.client.on(
+      EVENT_RESULT,
+      (e: { requestId: string; threadId: string }) => {
+        if (e.threadId === forkedId) finish(true, '');
+      },
+    );
+    const offError = this.client.on(
+      EVENT_ERROR,
+      (e: { requestId: string; threadId: string; message: string }) => {
+        if (e.threadId === forkedId) finish(false, e.message);
+      },
+    );
+    const offConnection = this.client.on(EVENT_CONNECTION, (e: { state: string }) => {
+      if (e.state === 'disconnected') {
+        finish(false, 'Connection lost before the fork completed.');
+      }
+    });
+    const timer = setTimeout(() => finish(false, FORK_TIMEOUT_MESSAGE), FORK_OUTCOME_TIMEOUT_MS);
+    cleanup = () => {
+      offResult();
+      offError();
+      offConnection();
+      clearTimeout(timer);
+    };
+    const promise = new Promise<{ ok: boolean; message: string }>((resolve) => {
+      resolveOutcome = resolve;
+    });
+    return { promise, cancel: cleanup };
+  }
+
+  /** Standard failure surface: machine-readable codes to the banner. */
+  private reportForkFailure(err: unknown): void {
+    if (!errors.catchCommandFailure('fork_thread', err)) {
+      errors.push('fork_failed', String(err), 'fork_thread');
+    }
+  }
+
   // ------------------------------------------------------------------
   // Event handlers
   // ------------------------------------------------------------------
@@ -423,6 +681,18 @@ export class ChatState {
     this.pending.delete(event.requestId);
     this.syncInFlight();
     if (event.usage) this.lastUsage = event.usage;
+    // Turn completion (researched backend semantics): the backend seals the
+    // request state right before writing the result frame. Activity that
+    // already drained is cleared now; background subagents that outlive the
+    // result keep reporting (the backend still accepts their events), and
+    // its authoritative zero-active finished retires them. The next turn's
+    // send (or a thread switch) resets whatever remains.
+    if (this.subagentRows.every((r) => r.state === 'done')) {
+      this.subagentRows = [];
+      this.subagentTotal = 0;
+      this.subagentStarted = 0;
+      this.subagentDone = 0;
+    }
     void this.save();
   }
 
@@ -462,23 +732,58 @@ export class ChatState {
 
   private onAgentEvent(event: AgentEventEvent): void {
     if (event.threadId !== this.threadId) return;
+    // The backend's force-emitted zero-active `finished` (name omitted) is
+    // the authoritative retire signal: it closes out a turn's background
+    // subagent activity after the result frame sealed the request (the
+    // Python stdio runner emits it with name=None, force=True).
+    if (event.name === undefined && event.active === 0) {
+      for (const row of this.subagentRows) {
+        if (row.state === 'running') {
+          row.state = 'done';
+          this.subagentDone++;
+        }
+      }
+      return;
+    }
     const name = event.name ?? 'subagent';
     if (event.event === 'started') {
       this.subagentStarted++;
       this.subagentTotal = event.total ?? this.subagentTotal;
       const row = this.subagentRows.find((r) => r.name === name);
       if (row) row.state = 'running';
-      else this.subagentRows.push({ name, state: 'running' });
+      else {
+        this.subagentRows.push({ name, state: 'running' });
+        this.trimSubagentRows();
+      }
       return;
     }
     if (event.event === 'finished') {
       const row = this.subagentRows.find((r) => r.name === name);
-      if (row) row.state = 'done';
-      else this.subagentRows.push({ name, state: 'done' });
-      // The zero-active finished is the authoritative retire signal (§8.1).
-      if (!event.active) {
-        for (const r of this.subagentRows) r.state = 'done';
+      if (row) {
+        if (row.state === 'running') this.subagentDone++;
+        row.state = 'done';
+      } else {
+        this.subagentRows.push({ name, state: 'done' });
+        this.subagentDone++;
+        this.trimSubagentRows();
       }
+      // A zero-active finished retires every row still running.
+      if (event.active === 0) {
+        for (const r of this.subagentRows) {
+          if (r.state === 'running') {
+            r.state = 'done';
+            this.subagentDone++;
+          }
+        }
+      }
+    }
+  }
+
+  /** Enforce the bounded list: oldest finished rows go first. */
+  private trimSubagentRows(): void {
+    while (this.subagentRows.length > MAX_SUBAGENT_ROWS) {
+      const doneIdx = this.subagentRows.findIndex((r) => r.state === 'done');
+      this.subagentRows.splice(doneIdx === -1 ? 0 : doneIdx, 1);
     }
   }
 
@@ -512,13 +817,18 @@ export class ChatState {
   }
 
   /** A re-fetch (`list_models`) fans the same catalog out as this event. */
-  private onModels(event: { models: ModelEntry[] }): void {
+  private onModels(event: { models: ModelEntry[]; default?: DefaultModel | null }): void {
     this.models = event.models;
+    this.defaultModel = event.default ?? null;
+    this.preselectDefault();
     this.modelsLoaded = true;
   }
 
   /** The catalog became available after the first attempt missed it. */
   private onReady(event: ReadyInfo): void {
+    // A fresh handshake re-advertises everything: re-apply the subagent gate
+    // even when the catalog was already loaded.
+    this.applySubagentCapability(event);
     if (event.models && this.models.length === 0) void this.refreshModels();
   }
 
@@ -533,6 +843,7 @@ export class ChatState {
     this.subagentRows = [];
     this.subagentTotal = 0;
     this.subagentStarted = 0;
+    this.subagentDone = 0;
   }
 
   private syncInFlight(): void {
@@ -572,6 +883,7 @@ export class ChatState {
         .filter((m) => !m.streaming)
         .map((m) => this.toStoredMessage(m)),
       lastModel: this.model ?? null,
+      group: this.groupOverride,
       lastUsage: this.lastUsage
         ? {
             inputTokens: this.lastUsage.inputTokens,

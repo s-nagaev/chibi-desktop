@@ -1,18 +1,22 @@
 <script lang="ts">
   /**
    * Thread sidebar (mockup `.sidebar`): list from the threads store, day
-   * grouping, new chat, open, delete (modal confirm) and rename (context
-   * menu + inline edit). The store owns persistence CRUD; this component
-   * only calls it.
+   * grouping, folder groups with their own context menu (create on the
+   * background, rename and delete on a header), new chat, open, delete (modal
+   * confirm) and rename (context menu + inline edit). The stores own
+   * persistence CRUD; this component only calls them.
    */
   import { onMount } from 'svelte';
 
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
+  import { partitionByFolder } from '../../stores/folderGroups';
   import { groupThreadsByAge } from '../../stores/groupThreads';
+  import { groups } from '../../stores/groups.svelte';
   import { threads } from '../../stores/threads.svelte';
   import type { ThreadMeta } from '../../transport/types';
   import type { ChatState } from './state.svelte';
   import StatusBar from './StatusBar.svelte';
+  import ThreadSearchModal from './ThreadSearchModal.svelte';
 
   let { chat }: { chat: ChatState } = $props();
 
@@ -20,10 +24,57 @@
     // A failed mount-time refresh (transport not ready, etc.) must not become
     // an unhandled rejection in the webview; the sidebar shows the empty state.
     threads.refresh().catch(() => {});
+    groups.refresh().catch(() => {});
   });
 
-  /** Pure grouping lives in `stores/groupThreads.ts`; re-derives when the store list changes. */
-  const groups = $derived(groupThreadsByAge(threads.list));
+  /**
+   * Folder groups (roadmap item 9) first, then the ungrouped threads through
+   * the existing age grouping; every thread lands in exactly one section. The
+   * persisted group list is unioned in, so an empty group still renders.
+   */
+  const partition = $derived(partitionByFolder(threads.list, groups.list));
+  const ageGroups = $derived(groupThreadsByAge(partition.ungrouped));
+
+  /**
+   * Collapsed folder headers, per session only (never persisted): a fresh
+   * launch re-expands every group.
+   */
+  let collapsedFolders = $state<Record<string, boolean>>({});
+
+  function toggleFolder(name: string): void {
+    collapsedFolders[name] = !collapsedFolders[name];
+  }
+
+  // --- Thread search (roadmap item 2) --------------------------------------
+
+  let searchOpen = $state(false);
+
+  function openSearch(): void {
+    searchOpen = true;
+  }
+
+  function closeSearch(): void {
+    searchOpen = false;
+  }
+
+  /** `/` opens the search modal anywhere, except while typing in a field. */
+  function handleShortcut(event: KeyboardEvent): void {
+    const target = event.target as HTMLElement | null;
+    const typing =
+      target !== null &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+    if (
+      event.key !== '/' ||
+      typing ||
+      searchOpen ||
+      pendingDelete !== null ||
+      pendingGroupDelete !== null
+    )
+      return;
+    event.preventDefault();
+    openSearch();
+  }
+
 
   async function open(id: string): Promise<void> {
     await chat.openThread(id);
@@ -65,18 +116,32 @@
 
   function openMenu(thread: ThreadMeta, event: MouseEvent): void {
     menuFor = thread;
+    moveFor = null;
+    enteringNewGroup = false;
+    newGroupValue = '';
+    closeBackgroundMenu();
+    closeGroupMenu();
     menuX = event.clientX;
     menuY = event.clientY;
   }
 
   function closeMenu(): void {
     menuFor = null;
+    moveFor = null;
+    enteringNewGroup = false;
+    newGroupValue = '';
   }
 
   function startRename(thread: ThreadMeta): void {
     closeMenu();
     editingId = thread.id;
     editValue = effectiveTitle(thread);
+  }
+
+  /** Fork this thread's context into a new thread (roadmap item 5). */
+  function fork(thread: ThreadMeta): void {
+    closeMenu();
+    void chat.fork(thread.id);
   }
 
   function cancelRename(): void {
@@ -117,9 +182,194 @@
     node.select();
   }
 
+  // --- Move to group (roadmap item 9) ---------------------------------------
+
+  /** The thread the move flow targets; non-null switches the menu content. */
+  let moveFor = $state<ThreadMeta | null>(null);
+  let enteringNewGroup = $state(false);
+  let newGroupValue = $state('');
+
+  function startMove(thread: ThreadMeta): void {
+    moveFor = thread;
+    enteringNewGroup = false;
+    newGroupValue = '';
+  }
+
+  function commitNewGroup(): void {
+    const name = newGroupValue.trim();
+    if (name === '') return;
+    void commitGroup(name);
+  }
+
+  /**
+   * Assign (or clear with `null`) the folder group. The open thread goes
+   * through the chat state (its snapshot is authoritative and refreshed on
+   * every turn); every other row through a load-mutate-save round trip.
+   */
+  async function commitGroup(name: string | null): Promise<void> {
+    const thread = moveFor;
+    moveFor = null;
+    enteringNewGroup = false;
+    newGroupValue = '';
+    if (thread === null) return;
+    if (thread.id === chat.threadId) {
+      await chat.moveToGroup(name);
+      return;
+    }
+    try {
+      await threads.setGroup(thread.id, name);
+    } catch {
+      // Transport failure keeps the previous placement.
+    }
+  }
+
   function meta(thread: ThreadMeta): string {
     const model = thread.lastModel ? ` \u00b7 ${thread.lastModel}` : '';
     return `${thread.messageCount} messages${model}`;
+  }
+
+  // --- Group management (roadmap item 9 follow-up) --------------------------
+
+  /** The thread-list background menu ("New group"), at its own coordinates. */
+  let bgMenuOpen = $state(false);
+  let bgMenuX = $state(0);
+  let bgMenuY = $state(0);
+  /** The background menu is showing its inline name entry. */
+  let creatingGroup = $state(false);
+  let newGroupName = $state('');
+
+  /** The group whose header menu (Rename / Delete) is open. */
+  let groupMenuFor = $state<string | null>(null);
+  let groupMenuX = $state(0);
+  let groupMenuY = $state(0);
+  /** The group being renamed inline in its header row. */
+  let renamingGroup = $state<string | null>(null);
+  let groupRenameValue = $state('');
+  /** The group whose delete confirmation modal is open. */
+  let pendingGroupDelete = $state<string | null>(null);
+
+  /**
+   * Right-click on the thread-list background opens the "New group" menu. A
+   * right-click on a thread row or on a group header belongs to that target:
+   * those elements carry their own handler and this guard leaves their event
+   * alone, so the three targets never overlap.
+   */
+  function openBackgroundMenu(event: MouseEvent): void {
+    const target = event.target as Element | null;
+    if (target?.closest('.thread') || target?.closest('[data-testid="folder-header"]')) return;
+    event.preventDefault();
+    closeMenu();
+    closeGroupMenu();
+    bgMenuOpen = true;
+    creatingGroup = false;
+    newGroupName = '';
+    bgMenuX = event.clientX;
+    bgMenuY = event.clientY;
+  }
+
+  function closeBackgroundMenu(): void {
+    bgMenuOpen = false;
+    creatingGroup = false;
+    newGroupName = '';
+  }
+
+  /** The "New group" item switches the menu into its inline name entry. */
+  function startNewGroup(): void {
+    creatingGroup = true;
+    newGroupName = '';
+  }
+
+  /**
+   * Commit the background "New group" entry. A blank name is dropped. A name
+   * that already exists (case-insensitive, after trimming) is not duplicated:
+   * the persisted list is deduplicated, so the entry simply closes and the
+   * existing group stays as it is.
+   */
+  async function commitNewGroupFromBackground(): Promise<void> {
+    const name = newGroupName.trim();
+    closeBackgroundMenu();
+    if (name === '') return;
+    try {
+      await groups.create(name);
+    } catch {
+      // A transport failure leaves the previous group list in place.
+    }
+  }
+
+  function openGroupMenu(name: string, event: MouseEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    closeMenu();
+    closeBackgroundMenu();
+    groupMenuFor = name;
+    groupMenuX = event.clientX;
+    groupMenuY = event.clientY;
+  }
+
+  function closeGroupMenu(): void {
+    groupMenuFor = null;
+  }
+
+  function startGroupRename(name: string): void {
+    closeGroupMenu();
+    renamingGroup = name;
+    groupRenameValue = name;
+  }
+
+  /** Escape and blur cancel the inline rename; nothing is persisted. */
+  function cancelGroupRename(): void {
+    renamingGroup = null;
+  }
+
+  /**
+   * Commit the inline group rename. Enter saves; Escape and blur cancel. A
+   * blank name is rejected and a name equal to the current one
+   * (case-insensitively) is a no-op. The shell renames the group and re-files
+   * its threads, then the sidebar list is refreshed so the rows follow.
+   */
+  async function commitGroupRename(name: string): Promise<void> {
+    // Enter already committed (the input unmounted): the trailing blur of the
+    // removal must be a no-op.
+    if (renamingGroup !== name) return;
+    renamingGroup = null;
+    const next = groupRenameValue.trim();
+    if (next === '' || next.toLowerCase() === name.toLowerCase()) return;
+    try {
+      await groups.rename(name, next);
+      // The open thread's own group override must follow the rename, or its
+      // next regular snapshot save would restore the old name.
+      chat.applyGroupRename(name, next);
+      await threads.refresh();
+    } catch {
+      // A transport failure keeps the previous name everywhere.
+    }
+  }
+
+  function askGroupDelete(name: string): void {
+    closeGroupMenu();
+    pendingGroupDelete = name;
+  }
+
+  function cancelGroupDelete(): void {
+    pendingGroupDelete = null;
+  }
+
+  /**
+   * Confirm the group delete: the group leaves the persisted list and its
+   * threads lose their group, so they reappear ungrouped. No chat is deleted;
+   * the thread list is refreshed so the sidebar shows the ungrouped rows.
+   */
+  async function removeGroup(): Promise<void> {
+    const name = pendingGroupDelete;
+    pendingGroupDelete = null;
+    if (name === null) return;
+    try {
+      await groups.remove(name);
+      chat.clearGroup(name);
+      await threads.refresh();
+    } catch {
+      // The group and its threads stay as they were.
+    }
   }
 </script>
 
@@ -127,71 +377,141 @@
   onpointerdown={(event) => {
     const target = event.target as Element | null;
     if (menuFor !== null && !target?.closest('[data-thread-menu]')) {
-      menuFor = null;
+      closeMenu();
+    }
+    if (bgMenuOpen && !target?.closest('[data-sidebar-menu]')) {
+      closeBackgroundMenu();
+    }
+    if (groupMenuFor !== null && !target?.closest('[data-group-menu]')) {
+      closeGroupMenu();
     }
   }}
   onkeydown={(event) => {
-    if (event.key !== 'Escape' || editingId !== null) return;
-    menuFor = null;
+    if (event.key === 'Escape' && editingId === null) {
+      closeMenu();
+      closeBackgroundMenu();
+      closeGroupMenu();
+    }
+    handleShortcut(event);
   }}
 />
 
 <aside class="sidebar" aria-label="Threads">
   <div class="sidebar-header">
-    <div class="logo">c</div>
-    <div class="app-title">chibi<small>desktop</small></div>
+    <button type="button" class="new-chat" onclick={() => chat.newThread()} data-testid="new-chat">
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      New chat
+    </button>
+    <button
+      type="button"
+      class="search-btn"
+      title="Search threads"
+      aria-label="Search threads"
+      onclick={openSearch}
+      data-testid="search-threads"
+    >
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="6" cy="6" r="4" stroke="currentColor" stroke-width="1.6"/><path d="M9.2 9.2 12 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
   </div>
 
-  <button type="button" class="new-chat" onclick={() => chat.newThread()} data-testid="new-chat">
-    <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-    New chat
-  </button>
+  <nav class="thread-scroll" data-testid="thread-scroll" oncontextmenu={openBackgroundMenu}>
+    {#snippet threadRow(thread: ThreadMeta)}
+      <div class="thread" class:active={thread.id === chat.threadId}>
+        <button
+          type="button"
+          class="thread-open"
+          onclick={() => open(thread.id)}
+          oncontextmenu={(event) => openMenu(thread, event)}
+          data-testid="thread-item"
+        >
+          {#if editingId === thread.id}
+            <input
+              class="t-edit"
+              data-testid="thread-rename-input"
+              bind:value={editValue}
+              use:autofocus
+              onkeydown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  void commitRename(thread.id);
+                } else if (event.key === 'Escape') {
+                  cancelRename();
+                }
+              }}
+              onblur={() => void commitRename(thread.id)}
+            />
+          {:else}
+            <span class="t-title">{effectiveTitle(thread)}</span>
+          {/if}
+          <span class="t-meta">{meta(thread)}</span>
+        </button>
+        <button
+          type="button"
+          class="thread-delete"
+          title="Delete thread"
+          aria-label="Delete thread {thread.title}"
+          onclick={() => askDelete(thread)}
+          data-testid="thread-delete"
+        >
+          <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    {/snippet}
 
-  <nav class="thread-scroll">
-    {#each groups as group (group.key)}
+    {#each partition.folders as folder (folder.name)}
+      {#if renamingGroup === folder.name}
+        <div class="thread-group folder-header">
+          <input
+            class="g-edit"
+            data-testid="group-rename-input"
+            bind:value={groupRenameValue}
+            use:autofocus
+            onkeydown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                void commitGroupRename(folder.name);
+              } else if (event.key === 'Escape') {
+                cancelGroupRename();
+              }
+            }}
+            onblur={cancelGroupRename}
+          />
+        </div>
+      {:else}
+        <button
+          type="button"
+          class="thread-group folder-header"
+          onclick={() => toggleFolder(folder.name)}
+          oncontextmenu={(event) => openGroupMenu(folder.name, event)}
+          aria-expanded={!collapsedFolders[folder.name]}
+          data-testid="folder-header"
+        >
+          <svg
+            class="chev"
+            class:collapsed={collapsedFolders[folder.name]}
+            width="8"
+            height="8"
+            viewBox="0 0 8 8"
+            fill="none"
+            aria-hidden="true"
+          ><path d="M2 1l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="folder-name">{folder.name}</span>
+          <span class="folder-count">{folder.threads.length}</span>
+        </button>
+      {/if}
+      {#if !collapsedFolders[folder.name]}
+        <div class="thread-group-items" role="group" aria-label="{folder.name} group">
+          {#each folder.threads as thread (thread.id)}
+            {@render threadRow(thread)}
+          {/each}
+        </div>
+      {/if}
+    {/each}
+    {#each ageGroups as group (group.key)}
       <div class="thread-group" id="thread-group-{group.key}">{group.label}</div>
       <div class="thread-group-items" role="group" aria-labelledby="thread-group-{group.key}">
         {#each group.threads as thread (thread.id)}
-          <div class="thread" class:active={thread.id === chat.threadId}>
-            <button
-              type="button"
-              class="thread-open"
-              onclick={() => open(thread.id)}
-              oncontextmenu={(event) => openMenu(thread, event)}
-              data-testid="thread-item"
-            >
-              {#if editingId === thread.id}
-                <input
-                  class="t-edit"
-                  data-testid="thread-rename-input"
-                  bind:value={editValue}
-                  use:autofocus
-                  onkeydown={(event) => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault();
-                      void commitRename(thread.id);
-                    } else if (event.key === 'Escape') {
-                      cancelRename();
-                    }
-                  }}
-                  onblur={() => void commitRename(thread.id)}
-                />
-              {:else}
-                <span class="t-title">{effectiveTitle(thread)}</span>
-              {/if}
-              <span class="t-meta">{meta(thread)}</span>
-            </button>
-            <button
-              type="button"
-              class="thread-delete"
-              title="Delete thread"
-              aria-label="Delete thread {thread.title}"
-              onclick={() => askDelete(thread)}
-              data-testid="thread-delete"
-            >
-              <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-            </button>
-          </div>
+          {@render threadRow(thread)}
         {/each}
       </div>
     {/each}
@@ -211,16 +531,169 @@
     data-testid="thread-context-menu"
     style="left: {menuX}px; top: {menuY}px;"
   >
+    {#if moveFor === null}
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => menuFor !== null && startRename(menuFor)}
+        data-testid="thread-rename-action"
+      >
+        Rename
+      </button>
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => menuFor !== null && startMove(menuFor)}
+        data-testid="thread-move-action"
+      >
+        Move to group
+      </button>
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        disabled={chat.forking}
+        onclick={() => menuFor !== null && fork(menuFor)}
+        data-testid="thread-fork-action"
+      >
+        {chat.forking ? 'Forking…' : 'Fork'}
+      </button>
+    {:else}
+      {#each partition.folders as folder (folder.name)}
+        <button
+          type="button"
+          class="ctx-item"
+          role="menuitem"
+          onclick={() => void commitGroup(folder.name)}
+          data-testid="folder-option"
+        >
+          {folder.name}
+        </button>
+      {/each}
+      {#if enteringNewGroup}
+        <input
+          class="g-edit"
+          placeholder="New group name"
+          data-testid="new-group-input"
+          bind:value={newGroupValue}
+          use:autofocus
+          onkeydown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              commitNewGroup();
+            } else if (event.key === 'Escape') {
+              closeMenu();
+            }
+          }}
+        />
+      {:else}
+        <button
+          type="button"
+          class="ctx-item"
+          role="menuitem"
+          onclick={() => (enteringNewGroup = true)}
+          data-testid="new-group-action"
+        >
+          New group…
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => void commitGroup(null)}
+        data-testid="no-group-action"
+      >
+        No group
+      </button>
+    {/if}
+  </div>
+{/if}
+
+{#if bgMenuOpen}
+  <div
+    class="ctx-menu"
+    role="menu"
+    data-sidebar-menu=""
+    data-testid="sidebar-context-menu"
+    style="left: {bgMenuX}px; top: {bgMenuY}px;"
+  >
+    {#if creatingGroup}
+      <input
+        class="g-edit"
+        placeholder="New group name"
+        data-testid="new-group-input"
+        bind:value={newGroupName}
+        use:autofocus
+        onkeydown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            void commitNewGroupFromBackground();
+          } else if (event.key === 'Escape') {
+            closeBackgroundMenu();
+          }
+        }}
+      />
+    {:else}
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={startNewGroup}
+        data-testid="sidebar-new-group-action"
+      >
+        New group
+      </button>
+    {/if}
+  </div>
+{/if}
+
+{#if groupMenuFor !== null}
+  <div
+    class="ctx-menu"
+    role="menu"
+    data-group-menu=""
+    data-testid="group-context-menu"
+    style="left: {groupMenuX}px; top: {groupMenuY}px;"
+  >
     <button
       type="button"
       class="ctx-item"
       role="menuitem"
-      onclick={() => menuFor !== null && startRename(menuFor)}
-      data-testid="thread-rename-action"
+      onclick={() => groupMenuFor !== null && startGroupRename(groupMenuFor)}
+      data-testid="group-rename-action"
     >
       Rename
     </button>
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      onclick={() => groupMenuFor !== null && askGroupDelete(groupMenuFor)}
+      data-testid="group-delete-action"
+    >
+      Delete
+    </button>
   </div>
+{/if}
+
+{#if pendingGroupDelete !== null}
+  <ConfirmDialog
+    title="Delete group"
+    onconfirm={() => void removeGroup()}
+    oncancel={cancelGroupDelete}
+  >
+    <p class="del-text">
+      Delete group
+      <span class="del-title" title={pendingGroupDelete}>"{pendingGroupDelete}"</span>?
+    </p>
+    <p>
+      The chats in this group are not deleted: they stay in your sidebar and simply become
+      ungrouped.
+    </p>
+  </ConfirmDialog>
 {/if}
 
 {#if pendingDelete !== null}
@@ -231,6 +704,10 @@
     </p>
     <p>This action cannot be undone.</p>
   </ConfirmDialog>
+{/if}
+
+{#if searchOpen}
+  <ThreadSearchModal {chat} onclose={closeSearch} />
 {/if}
 
 <style>
@@ -246,44 +723,19 @@
 
   .sidebar-header {
     display: flex;
-    align-items: center;
+    align-items: stretch;
     gap: var(--sp-2);
-    padding: var(--sp-4);
-    padding-bottom: var(--sp-3);
-  }
-
-  .logo {
-    width: 26px;
-    height: 26px;
-    flex: none;
-    display: grid;
-    place-items: center;
-    border-radius: 8px;
-    background: var(--accent);
-    color: var(--accent-ink);
-    font-weight: 700;
-    font-size: 15px;
-  }
-
-  .app-title {
-    font-size: var(--fs-lg);
-    font-weight: 650;
-    letter-spacing: -0.01em;
-  }
-
-  .app-title small {
-    display: block;
-    font-size: var(--fs-xs);
-    font-weight: 400;
-    color: var(--text-faint);
-    letter-spacing: 0;
+    /* Owner review: the buttons hugged the top edge; the top inset now equals
+       the left inset. */
+    margin: var(--sp-3);
   }
 
   .new-chat {
     display: flex;
+    flex: 1;
     align-items: center;
+    justify-content: center;
     gap: var(--sp-2);
-    margin: 0 var(--sp-3) var(--sp-3);
     padding: 9px 12px;
     border: 1px dashed var(--border-strong);
     border-radius: var(--r-md);
@@ -293,6 +745,23 @@
   }
 
   .new-chat:hover {
+    border-color: var(--accent);
+    color: var(--accent-text);
+    background: var(--accent-dim);
+  }
+
+  .search-btn {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 12px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-md);
+    color: var(--text-secondary);
+  }
+
+  .search-btn:hover {
     border-color: var(--accent);
     color: var(--accent-text);
     background: var(--accent-dim);
@@ -313,6 +782,59 @@
     letter-spacing: 0.09em;
     color: var(--text-faint);
     padding: var(--sp-3) var(--sp-2) var(--sp-1);
+  }
+
+  /* Collapsible folder header (roadmap item 9): same look as the age labels,
+     plus the chevron and thread count. */
+  .folder-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    border: none;
+    background: none;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .folder-header .chev {
+    flex: none;
+    transform: rotate(90deg);
+    transition: transform 120ms ease;
+  }
+
+  .folder-header .chev.collapsed {
+    transform: rotate(0deg);
+  }
+
+  .folder-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .folder-count {
+    flex: none;
+    margin-left: auto;
+    font-weight: 400;
+    letter-spacing: 0;
+    text-transform: none;
+  }
+
+  .g-edit {
+    display: block;
+    width: 100%;
+    margin: 2px 0;
+    padding: 4px 8px;
+    border: 1px solid var(--accent);
+    border-radius: var(--r-sm);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+  }
+
+  .g-edit:focus {
+    outline: none;
   }
 
   .thread {

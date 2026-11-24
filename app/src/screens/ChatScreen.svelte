@@ -11,6 +11,8 @@
   import { ChatState } from './chat/state.svelte';
   import ThreadSidebar from './chat/ThreadSidebar.svelte';
   import MessageBubble from './chat/MessageBubble.svelte';
+  import MessageContextMenu from './chat/MessageContextMenu.svelte';
+  import type { ChatMessage } from './chat/state.svelte';
   import SubagentPanel from './chat/SubagentPanel.svelte';
   import Composer from './chat/Composer.svelte';
 
@@ -82,20 +84,76 @@
 
     if (ownSend || switched || pinned) conversation.scrollTop = conversation.scrollHeight;
   });
+
+  // --- Message copy context menu (roadmap item 6, Copy / Copy as Markdown) ---
+
+  let menuMessage = $state<ChatMessage | null>(null);
+  let menuX = $state(0);
+  let menuY = $state(0);
+
+  // Delegated on the transcript (a JS listener, like the scroll probe): any
+  // right-click inside a bubble opens the menu at the cursor; right-clicks
+  // elsewhere keep the native menu.
+  function handleMessageContextMenu(event: MouseEvent): void {
+    const target = event.target as Element | null;
+    const bubble = target?.closest('[data-msg-id]');
+    if (bubble === null || bubble === undefined) return;
+    const message = chat.messages.find((m) => m.id === bubble.getAttribute('data-msg-id'));
+    if (message === undefined) return;
+    event.preventDefault();
+    menuMessage = message;
+    menuX = event.clientX;
+    menuY = event.clientY;
+  }
+
+  function closeMessageMenu(): void {
+    menuMessage = null;
+  }
+
+  $effect(() => {
+    const el = conversation;
+    if (!el) return;
+    el.addEventListener('contextmenu', handleMessageContextMenu);
+    return () => el.removeEventListener('contextmenu', handleMessageContextMenu);
+  });
+
+  // Scrolling the conversation away closes the menu with it.
+  $effect(() => {
+    if (menuMessage === null) return;
+    const el = conversation;
+    if (!el) return;
+    const onScroll = (): void => closeMessageMenu();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  });
 </script>
+
+<svelte:window
+  onpointerdown={(event) => {
+    const target = event.target as Element | null;
+    if (menuMessage !== null && target?.closest('[data-msg-menu]') === null) {
+      closeMessageMenu();
+    }
+  }}
+  onkeydown={(event) => {
+    if (event.key === 'Escape' && menuMessage !== null) closeMessageMenu();
+  }}
+/>
 
 <div class="chat" data-testid="chat-screen">
   <ThreadSidebar {chat} />
 
   <div class="main">
     <header class="topbar">
-      <h1 data-testid="thread-title">{chat.title}</h1>
-      {#if chat.cwd}
-        <span class="chip" title="Working directory sent with every request">
-          <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M1.5 3.5A1 1 0 012.5 2.5h2.2l1.2 1.4h4.1a1 1 0 011 1v4.6a1 1 0 01-1 1h-7.5a1 1 0 01-1-1v-6z" stroke="currentColor" stroke-width="1.1"/></svg>
-          {chat.cwd}
-        </span>
-      {/if}
+      <div class="topbar-group">
+        <h1 data-testid="thread-title">{chat.title}</h1>
+        {#if chat.cwd}
+          <span class="chip" title="Working directory sent with every request">
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M1.5 3.5A1 1 0 012.5 2.5h2.2l1.2 1.4h4.1a1 1 0 011 1v4.6a1 1 0 01-1 1h-7.5a1 1 0 01-1-1v-6z" stroke="currentColor" stroke-width="1.1"/></svg>
+            {chat.cwd}
+          </span>
+        {/if}
+      </div>
     </header>
 
     <div class="conversation" bind:this={conversation} data-testid="conversation">
@@ -109,7 +167,9 @@
       </div>
     </div>
 
-    <SubagentPanel {chat} />
+    {#if chat.subagentsEnabled}
+      <SubagentPanel {chat} />
+    {/if}
 
     {#if chat.lostPrompt !== null}
       <div class="lost-banner" role="alert" data-testid="lost-banner">
@@ -133,6 +193,15 @@
       <Composer {chat} {advertised} models={chat.models} />
     </div>
   </div>
+
+  {#if menuMessage !== null}
+    <MessageContextMenu
+      x={menuX}
+      y={menuY}
+      text={menuMessage.content}
+      onclose={closeMessageMenu}
+    />
+  {/if}
 </div>
 
 <style>
@@ -154,7 +223,6 @@
   .topbar {
     display: flex;
     align-items: center;
-    gap: var(--sp-3);
     height: var(--topbar-h);
     flex: none;
     padding: 0 var(--sp-5);
@@ -162,7 +230,19 @@
     background: var(--bg-app);
   }
 
+  /* Title and cwd chip sit against the left edge; the row is only centered
+     vertically inside the topbar. A long title ellipsizes instead of
+     overflowing. */
+  .topbar-group {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-width: 0;
+    max-width: 100%;
+  }
+
   .topbar h1 {
+    min-width: 0;
     font-size: var(--fs-md);
     font-weight: 600;
     white-space: nowrap;
@@ -174,6 +254,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
     padding: 3px 10px;
     border-radius: var(--r-full);
     border: 1px solid var(--border);

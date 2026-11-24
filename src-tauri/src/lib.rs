@@ -128,6 +128,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::send_request,
+            commands::fork_thread,
             commands::cancel_request,
             commands::get_cwd,
             commands::list_models,
@@ -150,6 +151,11 @@ pub fn run() {
             commands::thread_load,
             commands::thread_save,
             commands::thread_delete,
+            commands::thread_search,
+            commands::group_list,
+            commands::group_create,
+            commands::group_rename,
+            commands::group_delete,
             commands::app_version,
         ])
         // Section 5.3: closing the window takes the same graceful path as the

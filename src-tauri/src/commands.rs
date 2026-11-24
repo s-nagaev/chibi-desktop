@@ -31,7 +31,7 @@ use crate::bridge::{
     Bridge, ConnectionState, EditorContext, ModelsCatalog, ReadyInfo, SendRequestSpec,
 };
 use crate::install::{InstallManager, InstallPlan, rung_from_id};
-use crate::thread_store::{self, StoreError, StoredThread, ThreadMeta};
+use crate::thread_store::{self, StoreError, StoredThread, ThreadHit, ThreadMeta};
 
 /// Shared Tauri state: the connection bridge, the desktop data root and the
 /// installer manager. Managed once at startup (`lib.rs`) and handed to every
@@ -125,6 +125,7 @@ impl From<StoreError> for CmdError {
         match err {
             StoreError::InvalidId(_) => Self::new(codes::INVALID_THREAD_ID, err.to_string()),
             StoreError::NotFound(_) => Self::new(codes::NOT_FOUND, err.to_string()),
+            StoreError::InvalidGroupName(_) => Self::new(codes::INVALID_VALUE, err.to_string()),
             StoreError::Corrupt { .. } | StoreError::Io(_) => Self::new(codes::IO, err.to_string()),
         }
     }
@@ -266,6 +267,16 @@ pub struct ConflictReport {
 #[serde(rename_all = "camelCase")]
 pub struct SendRequestAck {
     pub request_id: String,
+}
+
+/// Answer of `fork_thread`: the minted request id plus the destination thread
+/// id the UI opened. The fork's outcome arrives as `backend://result` /
+/// `backend://error` on the destination thread's identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkThreadAck {
+    pub request_id: String,
+    pub thread_id: String,
 }
 
 /// Effective backend binary resolution (settings screen status row): the
@@ -511,6 +522,92 @@ impl AppState {
     pub fn thread_delete(&self, thread_id: &str) -> Result<bool, CmdError> {
         Ok(thread_store::delete(&self.data_dir, thread_id)?)
     }
+
+    /// Case-insensitive search over the stored thread titles and message
+    /// bodies (roadmap item 2), newest first and capped by
+    /// [`thread_store::SEARCH_LIMIT`]. Strictly local: nothing reaches the
+    /// backend.
+    pub fn thread_search(&self, query: &str) -> Result<Vec<ThreadHit>, CmdError> {
+        Ok(thread_store::search(&self.data_dir, query)?)
+    }
+
+    /// Persisted folder group names (roadmap item 9 follow-up), canonical
+    /// order. Strictly local: the list lives beside the thread snapshots and
+    /// never reaches the backend.
+    pub fn group_list(&self) -> Result<Vec<String>, CmdError> {
+        Ok(thread_store::list_groups(&self.data_dir)?)
+    }
+
+    /// Create one persisted group; answers the new canonical list. A blank
+    /// name is refused, an existing one (case-insensitive) is not duplicated.
+    pub fn group_create(&self, name: &str) -> Result<Vec<String>, CmdError> {
+        Ok(thread_store::create_group(&self.data_dir, name)?)
+    }
+
+    /// Rename one persisted group and re-file its threads; answers the new
+    /// canonical list. Blank names are refused; a target that already exists
+    /// (case-insensitive) merges the two groups.
+    pub fn group_rename(&self, from: &str, to: &str) -> Result<Vec<String>, CmdError> {
+        Ok(thread_store::rename_group(&self.data_dir, from, to)?)
+    }
+
+    /// Delete one persisted group and ungroup its threads (no chat is
+    /// deleted); answers the new canonical list.
+    pub fn group_delete(&self, name: &str) -> Result<Vec<String>, CmdError> {
+        Ok(thread_store::delete_group(&self.data_dir, name)?)
+    }
+
+    /// Clone a source thread's backend history into a fresh thread: the
+    /// backend's `/new_thread_with_current_context` hidden command, sent as an
+    /// ordinary request on the destination thread's identity. The bridge
+    /// mints the request id and registers the destination mapping, so every
+    /// event the fork produces is already annotated with the new thread.
+    pub async fn fork_thread(
+        &self,
+        source_thread_id: &str,
+        new_thread_id: &str,
+        name: Option<&str>,
+    ) -> Result<ForkThreadAck, CmdError> {
+        let prompt = fork_prompt(source_thread_id, name)?;
+        let request_id = self
+            .bridge
+            .send_request(SendRequestSpec {
+                prompt,
+                thread_id: new_thread_id.to_owned(),
+                workspace_root: None,
+                editor_context: None,
+                model: None,
+            })
+            .await
+            .map_err(|e| CmdError::from_bridge(self, e))?;
+        Ok(ForkThreadAck {
+            request_id,
+            thread_id: new_thread_id.to_owned(),
+        })
+    }
+}
+
+/// Build the backend's hidden fork command line:
+/// `/new_thread_with_current_context <source_wire_id> [name]`. The source
+/// thread id travels on the wire as its masked-hash id (`wire_thread_id`), the
+/// same conversion every request frame uses; the destination's id comes from
+/// the request frame's own `thread_id` field. An empty source id is rejected
+/// here: a fork without a source would only produce a backend-side
+/// `invalid_argument` round trip.
+fn fork_prompt(source_thread_id: &str, name: Option<&str>) -> Result<String, String> {
+    let source = source_thread_id.trim();
+    if source.is_empty() {
+        return Err("source thread id must not be empty".to_owned());
+    }
+    let mut prompt = format!(
+        "/new_thread_with_current_context {}",
+        crate::bridge::wire_thread_id(source)
+    );
+    if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
+        prompt.push(' ');
+        prompt.push_str(name);
+    }
+    Ok(prompt)
 }
 
 /// Project a parsed document onto the wire snapshot.
@@ -582,6 +679,32 @@ pub async fn send_request(
         .await
         .map(|request_id| SendRequestAck { request_id })
         .map_err(|e| CmdError::from_bridge(&state, e))
+}
+
+/// Fork a thread's context into a new thread: the backend's
+/// `/new_thread_with_current_context` hidden command. `invoke("fork_thread",
+/// { sourceThreadId, newThreadId, name? })` sends the command as an ordinary
+/// request on the destination thread's identity (the backend clones the
+/// source's history into the bucket that id hashes to). The answer is
+/// `{ requestId, threadId }`; the outcome arrives as `backend://result` /
+/// `backend://error` correlated to the request id, on the destination
+/// thread's identity.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn fork_thread(
+    state: State<'_, AppState>,
+    source_thread_id: String,
+    new_thread_id: String,
+    name: Option<String>,
+) -> Result<ForkThreadAck, CmdError> {
+    if new_thread_id.trim().is_empty() {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            "new thread id must not be empty",
+        ));
+    }
+    state
+        .fork_thread(&source_thread_id, &new_thread_id, name.as_deref())
+        .await
 }
 
 /// Cancel one in-flight request (unknown ids fail fast, no wire round trip).
@@ -803,6 +926,55 @@ pub fn thread_delete(state: State<'_, AppState>, thread_id: String) -> Result<bo
     state.thread_delete(&thread_id)
 }
 
+/// Case-insensitive search over the stored thread titles and message bodies
+/// (roadmap item 2): `invoke("thread_search", { query })` answers a
+/// newest-first list of hits with a match count and a plain-text snippet. It
+/// never touches the backend connection, so it works while disconnected.
+#[tauri::command(rename_all = "camelCase")]
+pub fn thread_search(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<ThreadHit>, CmdError> {
+    state.thread_search(&query)
+}
+
+/// Persisted folder group names (roadmap item 9 follow-up), in canonical
+/// case-insensitive alphabetical order. `invoke("group_list")` answers the
+/// explicit groups, including the ones that currently hold no thread.
+#[tauri::command]
+pub fn group_list(state: State<'_, AppState>) -> Result<Vec<String>, CmdError> {
+    state.group_list()
+}
+
+/// Create one persisted group: `invoke("group_create", { name })` answers the
+/// new canonical list. A blank name fails with `invalid_value`; an existing
+/// name (case-insensitive) is not duplicated.
+#[tauri::command]
+pub fn group_create(state: State<'_, AppState>, name: String) -> Result<Vec<String>, CmdError> {
+    state.group_create(&name)
+}
+
+/// Rename one persisted group and re-file its threads:
+/// `invoke("group_rename", { from, to })` answers the new canonical list.
+/// Blank names fail with `invalid_value`; a target that already exists
+/// (case-insensitive) merges the two groups.
+#[tauri::command]
+pub fn group_rename(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+) -> Result<Vec<String>, CmdError> {
+    state.group_rename(&from, &to)
+}
+
+/// Delete one persisted group and ungroup its threads:
+/// `invoke("group_delete", { name })` answers the new canonical list. No chat
+/// is deleted, the threads of the group stay and become ungrouped.
+#[tauri::command]
+pub fn group_delete(state: State<'_, AppState>, name: String) -> Result<Vec<String>, CmdError> {
+    state.group_delete(&name)
+}
+
 /// Crate version, for the sidebar's About/footer row.
 #[tauri::command]
 pub fn app_version() -> String {
@@ -873,6 +1045,66 @@ mod tests {
         assert!(!state.thread_delete(&sample_thread().id).unwrap());
         assert!(state.thread_list().unwrap().is_empty());
 
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn thread_search_answers_local_content_hits_through_the_state() {
+        let (state, root) = test_state("thread-search").await;
+        let mut thread = sample_thread();
+        thread.messages[0].content = "look at the redis cache invalidation".to_owned();
+        state.thread_save(&thread).unwrap();
+
+        let hits = state.thread_search("cache").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meta.id, thread.id);
+        assert_eq!(hits[0].match_count, 1);
+        assert!(hits[0].snippet.is_some(), "a body hit carries a snippet");
+        assert_eq!(
+            state.thread_search("Command surface").unwrap()[0].match_count,
+            0,
+            "a title-only hit reports no body match"
+        );
+        assert!(state.thread_search("   ").unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_commands_round_trip_and_regroup_threads_through_the_state() {
+        let (state, root) = test_state("groups").await;
+        assert!(state.group_list().unwrap().is_empty());
+
+        let mut thread = sample_thread();
+        thread.group = Some("Work".to_owned());
+        state.thread_save(&thread).unwrap();
+
+        assert_eq!(state.group_create("Work").unwrap(), ["Work"]);
+        assert_eq!(
+            state.group_create("  ").unwrap_err().code,
+            codes::INVALID_VALUE,
+            "a blank group name is refused"
+        );
+
+        let renamed = state.group_rename("work", "Personal").unwrap();
+        assert_eq!(renamed, ["Personal"]);
+        assert_eq!(
+            state.thread_load(&thread.id).unwrap().group.as_deref(),
+            Some("Personal"),
+            "the thread follows the rename"
+        );
+        assert_eq!(
+            state.thread_list().unwrap()[0].group.as_deref(),
+            Some("Personal")
+        );
+
+        let after_delete = state.group_delete("Personal").unwrap();
+        assert!(after_delete.is_empty());
+        assert!(state.thread_list().unwrap()[0].group.is_none());
+        assert_eq!(
+            state.thread_list().unwrap().len(),
+            1,
+            "deleting a group never deletes a chat"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -954,5 +1186,46 @@ mod tests {
         assert_eq!(err.code, codes::CHANGED_ON_DISK);
         let err = CmdError::from("bridge actor stopped".to_owned());
         assert_eq!(err.code, codes::FAILED);
+    }
+
+    #[test]
+    fn fork_prompt_carries_the_wire_source_id_and_optional_name() {
+        let source = "11111111-2222-4333-8444-555555555555";
+        let prompt = fork_prompt(source, None).unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "/new_thread_with_current_context {}",
+                crate::bridge::wire_thread_id(source)
+            )
+        );
+        let named = fork_prompt(source, Some("Fork of demo")).unwrap();
+        assert_eq!(
+            named,
+            format!(
+                "/new_thread_with_current_context {} Fork of demo",
+                crate::bridge::wire_thread_id(source)
+            )
+        );
+    }
+
+    #[test]
+    fn fork_prompt_rejects_an_empty_source() {
+        assert!(fork_prompt("", None).is_err());
+        assert!(fork_prompt("   ", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn fork_thread_fails_cleanly_without_a_connection() {
+        let (state, root) = test_state("fork").await;
+        // The mock bridge is up from launch, so shut it down first: the fork
+        // then lands on the not_connected classification like every command.
+        state.bridge.shutdown_backend().await.unwrap();
+        let err = state
+            .fork_thread("11111111-2222-4333-8444-555555555555", "new", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::NOT_CONNECTED);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

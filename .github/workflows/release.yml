@@ -75,11 +75,11 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 12
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -113,6 +113,24 @@ jobs:
           tar -C pkg -czf "$ARCHIVE" "$NAME"
           ${{ matrix.checksum_cmd }} "$ARCHIVE" > "$ARCHIVE.sha256"
 
+          # Native installers are attached as separate release assets: stage
+          # them flat under installers/ with a per-file .sha256 next to each.
+          mkdir -p installers
+          shopt -s nullglob
+          for f in "$BUNDLE"/deb/*.deb "$BUNDLE"/appimage/*.AppImage \
+                   "$BUNDLE"/dmg/*.dmg "$BUNDLE"/msi/*.msi "$BUNDLE"/nsis/*.exe; do
+            cp "$f" installers/
+          done
+          (
+            cd installers
+            for f in *; do
+              case "$f" in
+                *.sha256) continue ;;
+              esac
+              ${{ matrix.checksum_cmd }} "$f" > "$f.sha256"
+            done
+          )
+
       - name: Package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -136,11 +154,34 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
           "$hash  $archive" | Set-Content -Path "$archive.sha256"
 
+          # Native installers are attached as separate release assets: stage
+          # them flat under installers/ with a per-file .sha256 next to each.
+          $installers = "installers"
+          New-Item -ItemType Directory -Force -Path $installers | Out-Null
+          foreach ($sub in @("deb", "appimage", "dmg", "msi", "nsis")) {
+            $src = Join-Path $bundle $sub
+            if (Test-Path $src) {
+              Get-ChildItem -Path $src -File | ForEach-Object {
+                if ($_.Extension -in ".deb", ".AppImage", ".dmg", ".msi", ".exe") {
+                  Copy-Item -Path $_.FullName -Destination $installers -Force
+                }
+              }
+            }
+          }
+          $staged = Get-ChildItem -Path $installers -File | Where-Object { $_.Name -notlike "*.sha256" }
+          foreach ($f in $staged) {
+            $h = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower()
+            "$h  $($f.Name)" | Set-Content -Path (Join-Path $installers "$($f.Name).sha256")
+          }
+
       - name: Upload per-leg artifact
         uses: actions/upload-artifact@v7
         with:
           name: bin-${{ matrix.target }}
-          path: chibi-desktop-*
+          path: |
+            chibi-desktop-*
+            installers/*
+            installers/*.sha256
           if-no-files-found: error
 
   finalize:
@@ -154,12 +195,29 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Flatten downloaded artifacts
+        shell: bash
+        run: |
+          cd dist
+          # upload-artifact roots each per-leg artifact at the least common
+          # ancestor of its upload paths. Every per-leg upload mixes the
+          # archives at the workspace root with the staged installers/
+          # directory, so the download keeps an installers/ subdirectory.
+          # Move every file into a single flat directory so the release globs
+          # below match plain filenames.
+          mapfile -d '' nested < <(find . -mindepth 2 -type f -print0)
+          for f in "${nested[@]}"; do
+            mv -f "$f" .
+          done
+          find . -mindepth 1 -type d -empty -delete
+
       - name: Assemble SHA256SUMS.txt
         run: |
           cd dist
-          # Per-leg .sha256 files already contain "<sha256>  <archive-filename>".
-          # sed strips a trailing CR (Windows pwsh writes CRLF) so every line is
-          # strictly "<sha256>  <archive-filename>".
+          # Per-leg .sha256 files already contain "<sha256>  <filename>", for
+          # both the archives and the native installers. sed strips a trailing
+          # CR (Windows pwsh writes CRLF) so every line is strictly
+          # "<sha256>  <filename>".
           sed 's/\r$//' ./*.sha256 > SHA256SUMS.txt
           {
             echo "### SHA256SUMS.txt"
@@ -175,6 +233,11 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.deb
+            dist/*.AppImage
+            dist/*.dmg
+            dist/*.msi
+            dist/*.exe
             dist/SHA256SUMS.txt
 
       - name: Dispatch smoke summary (no attach)

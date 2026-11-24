@@ -42,6 +42,25 @@ class ThreadsStore {
     const entry = this.list.find((t) => t.id === threadId);
     if (entry) entry.title = title;
   }
+
+  /**
+   * Patch one sidebar entry's folder group in place (the open thread's move
+   * is persisted by the regular snapshot, like `applyRename`).
+   */
+  applyGroup(threadId: string, group: string | null): void {
+    const entry = this.list.find((t) => t.id === threadId);
+    if (entry) entry.group = group;
+  }
+
+  /**
+   * Move a background (non-open) thread into a folder group, or clear the
+   * group with `null`, via a load-mutate-save round trip; `save` refreshes
+   * the sidebar list.
+   */
+  async setGroup(threadId: string, group: string | null): Promise<void> {
+    const stored = await this.load(threadId);
+    await this.save({ ...stored, group });
+  }
 }
 
 export const threads = new ThreadsStore();

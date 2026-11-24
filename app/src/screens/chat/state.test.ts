@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
-import type { StoredThread, ThreadMeta } from '../../transport/types';
+import type { AgentEventEvent, StoredThread, ThreadMeta } from '../../transport/types';
+import { errors } from '../../stores/errors.svelte';
 import { threads } from '../../stores/threads.svelte';
 import { groupThreadsByAge } from '../../stores/groupThreads';
 import { ChatState } from './state.svelte';
@@ -18,10 +19,17 @@ const SEED_SETTINGS = {
   window: { width: 1280, height: 800, maximized: false },
 };
 
-function seededState(ready: { models: boolean } = { models: false }): ChatState {
+function seededState(
+  ready: { models?: boolean; subagents?: boolean } = {},
+): ChatState {
   mock()
     .respond('get_connection_state', { state: 'connected', mock: true })
-    .respond('get_ready_info', { protocolVersion: 1, commands: [], models: ready.models })
+    .respond('get_ready_info', {
+      protocolVersion: 1,
+      commands: [],
+      models: ready.models ?? false,
+      subagents: ready.subagents ?? false,
+    })
     .respond('get_app_settings', SEED_SETTINGS)
     .respond('thread_list', []);
   const state = new ChatState();
@@ -175,30 +183,172 @@ describe('ChatState streaming lifecycle', () => {
 });
 
 describe('Subagent panel state (agent_event only)', () => {
-  it('tracks started/finished rows and the queued counter', () => {
-    const state = seededState();
+  /** Wire-faithful `agent_event` frame for the open thread. */
+  function agentEvent(
+    threadId: string,
+    event: 'started' | 'finished',
+    active: number,
+    extra: { total?: number; name?: string } = {},
+  ): AgentEventEvent {
+    return { requestId: 'r-9', threadId, event, active, ...extra };
+  }
+
+  it('tracks started/finished rows and the queued counter', async () => {
+    const state = seededState({ models: false, subagents: true });
     state.attach();
+    // The gate arms when the scripted get_ready_info settles.
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
     const threadId = state.threadId;
 
-    mock().emit('backend://agent_event', {
-      requestId: 'r-9', threadId, event: 'started', active: true, total: 3, name: 'explore',
-    });
-    mock().emit('backend://agent_event', {
-      requestId: 'r-9', threadId, event: 'started', active: true, total: 3, name: 'run-tests',
-    });
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 3, name: 'explore' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 2, { total: 3, name: 'run-tests' }));
     flushSync();
     expect(state.subagentSummary).toEqual({ running: 2, done: 0, queued: 1 });
 
-    mock().emit('backend://agent_event', {
-      requestId: 'r-9', threadId, event: 'finished', active: true, name: 'explore',
-    });
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'explore' }));
     expect(state.subagentSummary).toEqual({ running: 1, done: 1, queued: 1 });
 
     // The zero-active finished is the authoritative retire signal.
-    mock().emit('backend://agent_event', {
-      requestId: 'r-9', threadId, event: 'finished', active: false, name: 'run-tests',
-    });
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0, { name: 'run-tests' }));
     expect(state.subagentSummary).toEqual({ running: 0, done: 2, queued: 1 });
+  });
+
+  it('stays fully inert when the capability is not advertised', () => {
+    const state = seededState();
+    state.attach();
+    expect(state.subagentsEnabled).toBe(false);
+
+    mock().emit('backend://agent_event', agentEvent(state.threadId, 'started', 1, { total: 2, name: 'explore' }));
+    flushSync();
+    expect(state.subagentRows).toHaveLength(0);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, queued: 0 });
+  });
+
+  it('arms on a ready event that advertises subagents', () => {
+    const state = seededState();
+    state.attach();
+    expect(state.subagentsEnabled).toBe(false);
+
+    mock().emit('backend://ready', {
+      protocolVersion: 1,
+      commands: [],
+      models: false,
+      subagents: true,
+    });
+    expect(state.subagentsEnabled).toBe(true);
+    mock().emit('backend://agent_event', agentEvent(state.threadId, 'started', 1, { total: 1, name: 'explore' }));
+    flushSync();
+    expect(state.subagentSummary).toEqual({ running: 1, done: 0, queued: 0 });
+  });
+
+  it('does not push a phantom row for the nameless zero-active retire', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 1, name: 'explore' }));
+    // The backend emits the retire signal with no name (force=True path).
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0));
+    flushSync();
+    expect(state.subagentRows).toHaveLength(1);
+    expect(state.subagentRows[0]).toEqual({ name: 'explore', state: 'done' });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 1, queued: 0 });
+  });
+
+  it('clears drained rows when the result frame completes the turn', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    mock()
+      .respond('send_request', { requestId: 'r-sub' })
+      .respond('thread_save', { id: state.threadId, title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const send = state.sendUserMessage('go');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 1, name: 'explore' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0, { name: 'explore' }));
+    expect(state.subagentRows).toHaveLength(1);
+
+    mock().emit('backend://result', { requestId: 'r-sub', threadId, content: 'done', model: 'glm-5.3-flash' });
+    await send;
+    flushSync();
+    expect(state.subagentRows).toHaveLength(0);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, queued: 0 });
+  });
+
+  it('keeps background rows across the result until the retire signal', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    mock()
+      .respond('send_request', { requestId: 'r-bg' })
+      .respond('thread_save', { id: state.threadId, title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const send = state.sendUserMessage('go');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 2, name: 'a' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 2, { total: 2, name: 'b' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'a' }));
+    expect(state.subagentRows).toHaveLength(2);
+
+    // The result seals the request, but background activity keeps reporting:
+    // the running row must survive the result frame.
+    mock().emit('backend://result', { requestId: 'r-bg', threadId, content: 'done' });
+    await send;
+    flushSync();
+    expect(state.subagentRows).toHaveLength(2);
+    expect(state.subagentRows[1]).toEqual({ name: 'b', state: 'running' });
+
+    // The backend's nameless zero-active finished retires the background row.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0));
+    expect(state.subagentSummary).toEqual({ running: 0, done: 2, queued: 0 });
+  });
+
+  it('evicts the oldest finished rows at the cap and keeps the summary honest', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    for (let i = 0; i < 20; i++) {
+      mock().emit('backend://agent_event', agentEvent(threadId, 'started', i + 1, { total: 20, name: `s${i}` }));
+    }
+    for (let i = 0; i < 6; i++) {
+      mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 19 - i, { name: `s${i}` }));
+    }
+    // One more start pushes the list over the cap: the oldest finished row
+    // (s0) goes first, the running rows and the done counter stay intact.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 20, { total: 21, name: 's20' }));
+    flushSync();
+    expect(state.subagentRows).toHaveLength(20);
+    expect(state.subagentRows[0].name).toBe('s1');
+    expect(state.subagentSummary).toEqual({ running: 15, done: 6, queued: 0 });
+  });
+
+  it('keeps no rows across thread switches and ignores the old thread', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadA = state.threadId;
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 1, { total: 1, name: 'explore' }));
+    expect(state.subagentRows).toHaveLength(1);
+
+    mock()
+      .respond('thread_load', {
+        id: 'thread-b',
+        title: 'Other',
+        createdAt: 1,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread('thread-b');
+    expect(state.subagentRows).toHaveLength(0);
+
+    // A late event for thread A must not land in thread B's panel.
+    mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 0, { name: 'explore' }));
+    expect(state.subagentRows).toHaveLength(0);
   });
 });
 
@@ -780,5 +930,398 @@ describe('Sidebar age regroup on new activity', () => {
     const entry = threads.list.find((t) => t.id === meta.id);
     expect(entry?.updatedAt).toBeGreaterThan(yesterday);
     flushSync();
+  });
+});
+
+describe('Default model preselect (models_result.default)', () => {
+  it('preselects the account default on a fresh new chat', async () => {
+    const state = seededState({ models: true });
+    mock().respond('list_models', CATALOG);
+    state.attach();
+
+    await vi.waitFor(() => expect(state.model).toBe('glm-5.3-flash'));
+    expect(state.defaultModel).toEqual({ provider: 'Melious', model: 'glm-5.3-flash' });
+  });
+
+  it('keeps no selection when the catalog reports default: null', async () => {
+    const state = seededState({ models: true });
+    mock().respond('list_models', { models: CATALOG.models, default: null });
+    state.attach();
+
+    await vi.waitFor(() => expect(state.modelsLoaded).toBe(true));
+    expect(state.model).toBeUndefined();
+    expect(state.defaultModel).toBeNull();
+  });
+
+  it('a manual pick wins over the default and survives a catalog re-push', async () => {
+    const state = seededState({ models: true });
+    mock().respond('list_models', CATALOG);
+    state.attach();
+    await vi.waitFor(() => expect(state.model).toBe('glm-5.3-flash'));
+
+    state.model = 'deepseek-v4.1-flash';
+    mock().emit('backend://models', CATALOG);
+    flushSync();
+    expect(state.model).toBe('deepseek-v4.1-flash');
+  });
+
+  it('an existing thread keeps its stored (absent) model', async () => {
+    const state = seededState({ models: true });
+    mock()
+      .respond('list_models', CATALOG)
+      .respond('get_cwd', undefined)
+      .respond('thread_load', {
+        id: 'thread-old',
+        title: 'Old chat',
+        createdAt: 1_000,
+        messages: [],
+        lastModel: null,
+      });
+    state.attach();
+    await vi.waitFor(() => expect(state.modelsLoaded).toBe(true));
+
+    await state.openThread('thread-old');
+    // The catalog re-pushing after the open must not touch the stored model.
+    mock().emit('backend://models', CATALOG);
+    flushSync();
+    expect(state.model).toBeUndefined();
+  });
+
+  it('preselects again after the user starts another new chat', async () => {
+    const state = seededState({ models: true });
+    mock().respond('list_models', CATALOG);
+    state.attach();
+    await vi.waitFor(() => expect(state.model).toBe('glm-5.3-flash'));
+
+    state.newThread();
+    expect(state.model).toBe('glm-5.3-flash');
+  });
+});
+
+describe('Thread fork (sidebar, /new_thread_with_current_context)', () => {
+  /** In-memory snapshot store keyed by id: fork reads the source, writes the copy. */
+  function snapshotStore(): {
+    snapshots: Map<string, StoredThread>;
+    put: (thread: StoredThread) => void;
+    scriptSave: () => void;
+  } {
+    const snapshots = new Map<string, StoredThread>();
+    return {
+      snapshots,
+      put: (thread) => snapshots.set(thread.id, thread),
+      scriptSave: () =>
+        mock().respondWith('thread_save', (args) => {
+          const thread = (args as { thread: StoredThread }).thread;
+          snapshots.set(thread.id, thread);
+          return {
+            id: thread.id,
+            title: thread.title,
+            createdAt: thread.createdAt ?? 0,
+            updatedAt: thread.updatedAt ?? 0,
+            messageCount: thread.messages.length,
+          };
+        }),
+    };
+  }
+
+  function scriptLoadFrom(snapshots: Map<string, StoredThread>): void {
+    mock().respondWith('thread_load', (args) => {
+      const id = (args as { threadId: string }).threadId;
+      const stored = snapshots.get(id);
+      if (!stored) throw new Error(`no snapshot for ${id}`);
+      return stored;
+    });
+  }
+
+  function forkableState(): { state: ChatState; snapshots: Map<string, StoredThread> } {
+    const store = snapshotStore();
+    const state = seededState();
+    state.attach();
+    state.newThread();
+    state.messages.push({
+      id: 'm1',
+      role: 'user',
+      content: 'hello from the source thread',
+      createdAt: 1,
+      streaming: false,
+      lost: false,
+    });
+    store.put({
+      id: state.threadId,
+      title: 'Demo',
+      createdAt: 1,
+      messages: [{ id: 'm1', role: 'user', content: 'hello from the source thread', createdAt: 1 }],
+      lastModel: null,
+    });
+    scriptLoadFrom(store.snapshots);
+    store.scriptSave();
+    mock().respond('get_cwd', undefined);
+    return { state, snapshots: store.snapshots };
+  }
+
+  it('forks, saves the copy and opens it', async () => {
+    const { state } = forkableState();
+    const sourceId = state.threadId;
+    mock().respond('fork_thread', { requestId: 'f-1', threadId: 'unused' });
+
+    const done = state.fork();
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'fork_thread')).toBe(true),
+    );
+    // The terminal listeners attach before the invoke, so the ack is just
+    // a sequencing await here.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const forkArgs = (
+      mock().invocations.filter((i) => i.cmd === 'fork_thread').pop()?.args ?? {}
+    ) as { sourceThreadId: string; newThreadId: string };
+    expect(forkArgs.sourceThreadId).toBe(sourceId);
+
+    // The backend's terminal frame travels on the destination thread's id;
+    // the regular handlers must ignore it, the fork wait must resolve on it.
+    mock().emit('backend://result', {
+      requestId: 'f-1',
+      threadId: forkArgs.newThreadId,
+      content: '✅ Thread cloned: Demo (ID: 42). 1 messages copied.',
+    });
+    await done;
+
+    const saved = mock()
+      .invocations.filter((i) => i.cmd === 'thread_save')
+      .map((i) => (i.args as { thread: StoredThread }).thread);
+    const copy = saved.find((t) => t.id === forkArgs.newThreadId);
+    expect(copy?.title).toBe('Fork of Demo');
+    expect(copy?.messages.map((m) => m.content)).toEqual(['hello from the source thread']);
+    // Forking the open thread opens the copy.
+    expect(state.threadId).toBe(forkArgs.newThreadId);
+    expect(state.title).toBe('Fork of Demo');
+    expect(state.forking).toBe(false);
+    expect(errors.current).toBeNull();
+  });
+
+  it('forks a background row without leaving the open thread', async () => {
+    const { state, snapshots } = forkableState();
+    snapshots.set('t-other', {
+      id: 't-other',
+      title: 'Other chat',
+      createdAt: 2,
+      messages: [{ id: 'm2', role: 'user', content: 'other', createdAt: 2 }],
+    });
+    mock().respond('fork_thread', { requestId: 'f-2', threadId: 'unused' });
+
+    const done = state.fork('t-other');
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'fork_thread')).toBe(true),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const forkArgs = (
+      mock().invocations.filter((i) => i.cmd === 'fork_thread').pop()?.args ?? {}
+    ) as { sourceThreadId: string; newThreadId: string };
+    expect(forkArgs.sourceThreadId).toBe('t-other');
+
+    mock().emit('backend://result', {
+      requestId: 'f-2',
+      threadId: forkArgs.newThreadId,
+      content: '✅ Thread cloned.',
+    });
+    await done;
+
+    const saved = mock()
+      .invocations.filter((i) => i.cmd === 'thread_save')
+      .map((i) => (i.args as { thread: StoredThread }).thread);
+    expect(saved.find((t) => t.id === forkArgs.newThreadId)?.title).toBe('Fork of Other chat');
+    // The open thread stays open.
+    expect(state.threadId).not.toBe(forkArgs.newThreadId);
+  });
+
+  it('surfaces a backend-side fork failure without a ghost entry', async () => {
+    const { state } = forkableState();
+    const sourceId = state.threadId;
+    // The invocation log is a file-wide singleton: assert on deltas.
+    const savesBefore = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    const forksBefore = mock().invocations.filter((i) => i.cmd === 'fork_thread').length;
+    mock().respond('fork_thread', { requestId: 'f-3', threadId: 'unused' });
+
+    const done = state.fork();
+    await vi.waitFor(() =>
+      expect(
+        mock().invocations.filter((i) => i.cmd === 'fork_thread').length,
+      ).toBe(forksBefore + 1),
+    );
+    const forkArgs = mock().invocations.filter((i) => i.cmd === 'fork_thread')[
+      forksBefore
+    ]?.args as { sourceThreadId: string; newThreadId: string };
+    mock().emit('backend://error', {
+      requestId: 'f-3',
+      threadId: forkArgs.newThreadId,
+      code: 'invalid_argument',
+      message: 'Source thread 7 is busy. Wait for it to finish before cloning.',
+    });
+    await done;
+
+    expect(errors.current?.code).toBe('fork_failed');
+    expect(errors.current?.origin).toBe('fork_thread');
+    expect(errors.current?.message).toContain('busy');
+    // No snapshot was saved: the sidebar never sees a ghost fork.
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_save').length).toBe(savesBefore);
+    expect(state.threadId).toBe(sourceId);
+    expect(state.forking).toBe(false);
+  });
+
+  it('funnels a command failure into the standard error banner', async () => {
+    const { state } = forkableState();
+    const savesBefore = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    mock().respond(
+      'fork_thread',
+      Object.assign(new Error('not connected'), {
+        code: 'not_connected',
+        message: 'The backend is not connected.',
+      }),
+    );
+
+    await state.fork();
+
+    expect(errors.current?.code).toBe('not_connected');
+    expect(errors.current?.origin).toBe('fork_thread');
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_save').length).toBe(savesBefore);
+    expect(state.forking).toBe(false);
+  });
+
+  it('aborts the fork wait when the connection drops mid-fork', async () => {
+    const { state } = forkableState();
+    const savesBefore = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    mock().respond('fork_thread', { requestId: 'f-4', threadId: 'unused' });
+
+    const done = state.fork();
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'fork_thread')).toBe(true),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    mock().emit('backend://connection', { state: 'disconnected', detail: 'pipe broken' });
+    await done;
+
+    expect(errors.current?.code).toBe('fork_failed');
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_save').length).toBe(savesBefore);
+    expect(state.forking).toBe(false);
+  });
+
+  it('ignores a fork request on the blank new chat', async () => {
+    const state = seededState();
+    state.attach();
+    state.newThread();
+    // A brand-new chat has no snapshot to fork from: the source thread has
+    // no local snapshot, so the load fails and the banner explains why.
+    mock().respond(
+      'thread_load',
+      Object.assign(new Error('snapshot missing'), {
+        code: 'not_found',
+        message: 'snapshot missing',
+      }),
+    );
+    const forksBefore = mock().invocations.filter((i) => i.cmd === 'fork_thread').length;
+    await state.fork();
+    expect(errors.current?.code).toBe('not_found');
+    expect(mock().invocations.filter((i) => i.cmd === 'fork_thread').length).toBe(forksBefore);
+  });
+
+  it('releases forking and surfaces an error when the terminal frame never arrives', async () => {
+    const { state } = forkableState();
+    const sourceId = state.threadId;
+    const savesBefore = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    // The backend accepts the request but never answers it.
+    mock().respond('fork_thread', { requestId: 'f-timeout', threadId: 'unused' });
+
+    vi.useFakeTimers();
+    try {
+      const done = state.fork();
+      await vi.advanceTimersByTimeAsync(0); // flush the load + invoke round trip
+      expect(mock().invocations.some((i) => i.cmd === 'fork_thread')).toBe(true);
+      expect(state.forking).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(30_000); // hit the outcome bound
+      await done;
+
+      expect(errors.current?.code).toBe('fork_failed');
+      expect(errors.current?.origin).toBe('fork_thread');
+      expect(errors.current?.message).toContain('in time');
+      // No snapshot was saved: the backend never confirmed the fork.
+      expect(mock().invocations.filter((i) => i.cmd === 'thread_save').length).toBe(savesBefore);
+      expect(state.threadId).toBe(sourceId);
+      // Fork is usable again: the wait must not wedge the flag.
+      expect(state.forking).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports a failure when the copy snapshot cannot be saved', async () => {
+    const { state } = forkableState();
+    const sourceId = state.threadId;
+    mock()
+      .respond('fork_thread', { requestId: 'f-save', threadId: 'unused' })
+      .respond(
+        'thread_save',
+        Object.assign(new Error('disk full'), { code: 'io', message: 'disk full' }),
+      );
+
+    const forksBefore = mock().invocations.filter((i) => i.cmd === 'fork_thread').length;
+    const done = state.fork();
+    await vi.waitFor(() =>
+      expect(
+        mock().invocations.filter((i) => i.cmd === 'fork_thread').length,
+      ).toBe(forksBefore + 1),
+    );
+    const forkArgs = mock().invocations.filter((i) => i.cmd === 'fork_thread')[
+      forksBefore
+    ]?.args as { sourceThreadId: string; newThreadId: string };
+    mock().emit('backend://result', {
+      requestId: 'f-save',
+      threadId: forkArgs.newThreadId,
+      content: '✅ Thread cloned.',
+    });
+    await done;
+
+    // The rejection is caught and routed to the standard banner, not left
+    // for the `void chat.fork(...)` call site in the sidebar.
+    expect(errors.current?.code).toBe('io');
+    expect(errors.current?.origin).toBe('fork_thread');
+    expect(state.threadId).toBe(sourceId);
+    expect(state.forking).toBe(false);
+  });
+
+  it('reports a failure when opening the copy fails after the save', async () => {
+    const { state, snapshots } = forkableState();
+    const sourceId = state.threadId;
+    mock().respond('fork_thread', { requestId: 'f-open', threadId: 'unused' });
+
+    const forksBefore = mock().invocations.filter((i) => i.cmd === 'fork_thread').length;
+    const done = state.fork();
+    await vi.waitFor(() =>
+      expect(
+        mock().invocations.filter((i) => i.cmd === 'fork_thread').length,
+      ).toBe(forksBefore + 1),
+    );
+    const forkArgs = mock().invocations.filter((i) => i.cmd === 'fork_thread')[
+      forksBefore
+    ]?.args as { sourceThreadId: string; newThreadId: string };
+    // The save succeeds but the copy's snapshot vanishes before the open.
+    const forkedId = forkArgs.newThreadId;
+    mock().respondWith('thread_load', (args) => {
+      const id = (args as { threadId: string }).threadId;
+      if (id === forkedId) throw new Error('snapshot vanished');
+      const stored = snapshots.get(id);
+      if (!stored) throw new Error(`no snapshot for ${id}`);
+      return stored;
+    });
+    mock().emit('backend://result', {
+      requestId: 'f-open',
+      threadId: forkedId,
+      content: '✅ Thread cloned.',
+    });
+    await done;
+
+    expect(errors.current?.code).toBe('fork_failed');
+    expect(errors.current?.message).toContain('vanished');
+    expect(state.threadId).toBe(sourceId);
+    expect(state.forking).toBe(false);
   });
 });

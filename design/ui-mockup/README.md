@@ -19,6 +19,11 @@ Or open any of the three screens directly — they cross-link to each other:
 | `settings.html` | Settings |
 | `onboarding.html` | First-run wizard |
 
+> **Note (Nov 2026):** updated to match the app. The sidebar no longer has a
+> brand block (logo + "chibi desktop" title); the sidebar header's top inset
+> equals its left inset; the topbar title and cwd chip are left-aligned again;
+> the topbar is a quarter shorter than the original 52px.
+
 ## Theme system
 
 ### Architecture
@@ -312,7 +317,7 @@ com `#8b949e`, type `#ffa657`; dracula and monokai use their canonical sets).
   `--font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, …`
 - Type scale: `--fs-xs: 11px`, `--fs-sm: 12px`, `--fs-md: 14px`, `--fs-lg: 16px`,
   `--fs-xl: 20px`, `--fs-2xl: 26px`.
-- Layout: `--sidebar-w: 268px`, `--topbar-h: 52px`, conversation column 780px.
+- Layout: `--sidebar-w: 268px`, `--topbar-h: 39px`, conversation column 780px.
 - Shadow: `--shadow-pop` (per theme) for popups only — the flat design relies on
   borders, not shadows.
 

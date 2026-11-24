@@ -68,6 +68,15 @@ export interface ReadyInfo {
    * when it is false.
    */
   models: boolean;
+  /**
+   * Subagent event stream. The ready frame itself carries no server-side
+   * `subagents` flag; the opt-in runs the other way (the bridge declares
+   * `subagents: true` in its initialize frame and the backend then delivers
+   * `agent_event` frames). Optional on the wire for an older bridge that
+   * does not know the field; absent means off, keeping the subagent panel
+   * fully inert.
+   */
+  subagents?: boolean;
 }
 
 export type StatusEvent = { requestId: string; threadId: string; state: 'queued' | 'running' };
@@ -112,11 +121,19 @@ export interface BackgroundMessageEvent {
   thoughts?: string;
 }
 
+/**
+ * Mid-turn subagent lifecycle frame (`backend://agent_event`), gated on the
+ * bridge's `subagents` opt-in. `event` is `started`/`finished`; `active` is
+ * the backend's snapshot of running subagents for the request (a count, not
+ * a flag) and `total` the spawned count. `name` is the subagent label; the
+ * backend's force-emitted zero-active `finished` (its authoritative retire
+ * signal for a turn's background activity) omits it.
+ */
 export interface AgentEventEvent {
   requestId: string;
   threadId: string;
-  event: string;
-  active: boolean;
+  event: 'started' | 'finished';
+  active: number;
   total?: number;
   name?: string;
 }
@@ -195,7 +212,7 @@ export type InstallProgressEvent = {
 };
 
 // ---------------------------------------------------------------------------
-// Commands (the 23 commands registered in `src-tauri/src/lib.rs`)
+// Commands (the 30 commands registered in `src-tauri/src/lib.rs`)
 // ---------------------------------------------------------------------------
 
 /** App-level settings (`AppSettings`, app_settings.rs). */
@@ -236,6 +253,19 @@ export interface ThreadMeta {
   updatedAt: number;
   messageCount: number;
   lastModel?: string | null;
+  /** Optional folder-group name; absent (or null) means ungrouped. */
+  group?: string | null;
+}
+
+/**
+ * One hit of `thread_search` (`thread_store::ThreadHit`): a `ThreadMeta` plus
+ * how many message bodies matched and a one-line excerpt around the first
+ * body match. A thread that matched through its title alone reports
+ * `matchCount: 0` and no snippet.
+ */
+export interface ThreadHit extends ThreadMeta {
+  matchCount: number;
+  snippet?: string | null;
 }
 
 export interface StoredUsage {
@@ -265,6 +295,8 @@ export interface StoredThread {
   messages: StoredMessage[];
   lastModel?: string | null;
   lastUsage?: StoredUsage | null;
+  /** Optional folder-group name; absent (or null) means ungrouped. */
+  group?: string | null;
 }
 
 /** One key of the backend dotenv file (`KeyValueWire`). */
@@ -347,6 +379,16 @@ export interface SendRequestAck {
 }
 
 /**
+ * Answer of `fork_thread`: the minted request id plus the destination thread
+ * id. The fork's outcome arrives as `backend://result` / `backend://error`
+ * correlated to the request id, on the destination thread's identity.
+ */
+export interface ForkThreadAck {
+  requestId: string;
+  threadId: string;
+}
+
+/**
  * Machine-readable command failure (`CmdError`). The frontend branches on
  * `code`; `message` is for the user. Codes: not_connected, changed_on_disk,
  * invalid_value, not_found, invalid_thread_id, io, failed.
@@ -359,6 +401,16 @@ export interface CmdError {
 /** Command surface: name → args type → resolve type (camelCase invoke args). */
 export interface CommandMap {
   send_request: [SendRequestArgs, SendRequestAck];
+  /**
+   * Clone a source thread's backend history into a fresh thread (the
+   * backend's `/new_thread_with_current_context` hidden command). The caller
+   * mints the destination thread id; the outcome arrives as a terminal frame
+   * on that id, correlated to the returned request id.
+   */
+  fork_thread: [
+    { sourceThreadId: string; newThreadId: string; name?: string | null },
+    ForkThreadAck,
+  ];
   cancel_request: [{ requestId: string }, void];
   get_cwd: [{ threadId: string }, void];
   /**
@@ -386,6 +438,32 @@ export interface CommandMap {
   thread_load: [{ threadId: string }, StoredThread];
   thread_save: [{ thread: StoredThread }, ThreadMeta];
   thread_delete: [{ threadId: string }, boolean];
+  /**
+   * Case-insensitive search over the stored titles and message bodies. The
+   * shell answers locally (no backend traffic); the query travels trimmed.
+   */
+  thread_search: [{ query: string }, ThreadHit[]];
+  /**
+   * Persisted folder group names (roadmap item 9 follow-up), canonical
+   * case-insensitive alphabetical order. The list lives beside the thread
+   * snapshots, so a group that holds no thread survives a restart.
+   */
+  group_list: [undefined, string[]];
+  /**
+   * Create one persisted group. A blank name fails with `invalid_value`; an
+   * existing name (case-insensitive, after trimming) is not duplicated.
+   */
+  group_create: [{ name: string }, string[]];
+  /**
+   * Rename one persisted group and re-file its threads. A blank name fails
+   * with `invalid_value`; a target that already exists (case-insensitive)
+   * merges the two groups.
+   */
+  group_rename: [{ from: string; to: string }, string[]];
+  /**
+   * Delete one persisted group and ungroup its threads; no chat is deleted.
+   */
+  group_delete: [{ name: string }, string[]];
   app_version: [undefined, string];
 }
 

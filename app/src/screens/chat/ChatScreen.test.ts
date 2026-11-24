@@ -46,7 +46,7 @@ const CATALOG = {
 };
 
 function seed(
-  overrides: { threadList?: ThreadMeta[]; models?: boolean } = {},
+  overrides: { threadList?: ThreadMeta[]; models?: boolean; subagents?: boolean } = {},
 ): void {
   mock()
     .respond('get_connection_state', { state: 'connected', mock: true })
@@ -54,6 +54,7 @@ function seed(
       protocolVersion: 1,
       commands: [],
       models: overrides.models ?? false,
+      subagents: overrides.subagents ?? false,
     })
     .respond('get_app_settings', SEED_SETTINGS)
     .respond('thread_list', overrides.threadList ?? []);
@@ -606,11 +607,15 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
   });
 
   it('renders subagent rows from agent_event traffic', async () => {
-    seed();
+    seed({ subagents: true });
     mock()
       .respond('send_request', { requestId: 'r-a' })
       .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
     const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    // The gate arms asynchronously (get_ready_info resolves after mount);
+    // one macrotask flush is enough for the scripted invoke to settle.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     flushSync();
 
     type('spawn subagents');
@@ -624,7 +629,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       requestId: 'r-a',
       threadId,
       event: 'started',
-      active: true,
+      active: 1,
       total: 2,
       name: 'explore',
     });
@@ -632,7 +637,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       requestId: 'r-a',
       threadId,
       event: 'started',
-      active: true,
+      active: 2,
       total: 2,
       name: 'run-tests',
     });
@@ -1258,6 +1263,108 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+
+  it('forks a thread from the context menu and opens the copy', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-src',
+          title: 'Fork me',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 1,
+        },
+      ],
+    });
+    // The thread store behind thread_load/thread_save, so the fork's copy
+    // round-trips exactly like the real snapshot store would.
+    const snapshots = new Map<string, StoredThread>();
+    snapshots.set('t-src', {
+      id: 't-src',
+      title: 'Fork me',
+      createdAt: 0,
+      messages: [{ id: 'm1', role: 'user', content: 'question' }],
+    });
+    mock()
+      .respondWith('thread_load', (args) => {
+        const stored = snapshots.get((args as { threadId: string }).threadId);
+        if (!stored) throw new Error('no snapshot');
+        return stored;
+      })
+      .respond('get_cwd', undefined)
+      .respondWith('thread_save', (args) => {
+        const thread = (args as { thread: StoredThread }).thread;
+        snapshots.set(thread.id, thread);
+        return {
+          id: thread.id,
+          title: thread.title,
+          createdAt: thread.createdAt ?? 0,
+          updatedAt: thread.updatedAt ?? 0,
+          messageCount: thread.messages.length,
+        };
+      })
+      .respond('fork_thread', { requestId: 'f-ui', threadId: 'unused' });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Fork me',
+      );
+    });
+
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    (
+      document.body.querySelector('[data-testid="thread-fork-action"]') as HTMLButtonElement
+    ).click();
+    flushSync();
+
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'fork_thread')).toBe(true),
+    );
+    // The terminal listeners attach before the invoke, so the ack is just
+    // a sequencing await here.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const forkArgs = (
+      mock().invocations.filter((i) => i.cmd === 'fork_thread').pop()?.args ?? {}
+    ) as { sourceThreadId: string; newThreadId: string };
+    expect(forkArgs.sourceThreadId).toBe('t-src');
+
+    // The refresh after the copy's save must list both threads.
+    mock().respond('thread_list', [
+      {
+        id: 't-src',
+        title: 'Fork me',
+        createdAt: 0,
+        updatedAt: Date.now(),
+        messageCount: 1,
+      },
+      {
+        id: forkArgs.newThreadId,
+        title: 'Fork of Fork me',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        messageCount: 1,
+      },
+    ]);
+    mock().emit('backend://result', {
+      requestId: 'f-ui',
+      threadId: forkArgs.newThreadId,
+      content: '\u2705 Thread cloned.',
+    });
+
+    await vi.waitFor(() => {
+      // The copy is persisted, listed and opened.
+      const rows = [...document.body.querySelectorAll('[data-testid="thread-item"]')];
+      expect(rows.some((n) => n.textContent?.includes('Fork of Fork me'))).toBe(true);
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Fork of Fork me',
+      );
+    });
+
+    unmount(instance);
+  });
+
   it('renames a non-current thread through a load-mutate-save round-trip', async () => {
     seed({
       threadList: [
@@ -1555,6 +1662,659 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
       'Agent name',
     );
+
+    unmount(instance);
+  });
+});
+
+
+describe('ChatScreen folder groups (roadmap item 9)', () => {
+  const mock = () => transport as MockTransport;
+
+  function target(): HTMLElement {
+    document.body.innerHTML = '';
+    const div = document.createElement('div');
+    document.body.appendChild(div);
+    return div;
+  }
+
+  function seedList(group: string | null): ThreadMeta[] {
+    return [
+      {
+        id: 't-grouped',
+        title: 'Grouped chat',
+        createdAt: 0,
+        updatedAt: Date.now(),
+        messageCount: 1,
+        group,
+      },
+      {
+        id: 't-loose',
+        title: 'Loose chat',
+        createdAt: 0,
+        updatedAt: Date.now(),
+        messageCount: 1,
+      },
+    ];
+  }
+
+  function seedTransport(): void {
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        return id === 't-grouped'
+          ? {
+              id: 't-grouped',
+              title: 'Grouped chat',
+              messages: [{ id: 'm1', role: 'user', content: 'grouped question' }],
+              group: 'Work',
+            }
+          : {
+              id: 't-loose',
+              title: 'Loose chat',
+              messages: [{ id: 'm1', role: 'user', content: 'loose question' }],
+              group: null,
+            };
+      })
+      .respond('get_cwd', undefined);
+  }
+
+  /** Right-click on a sidebar row: the shared context-menu entry point. */
+  function openContextMenu(row: Element): void {
+    row.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 12, clientY: 30 }),
+    );
+    flushSync();
+  }
+
+  /** Drive the "Move to group" flow to a new group with the given name. */
+  function moveViaNewGroup(name: string): HTMLInputElement {
+    (document.body.querySelector('[data-testid="thread-move-action"]') as HTMLButtonElement).click();
+    flushSync();
+    (document.body.querySelector('[data-testid="new-group-action"]') as HTMLButtonElement).click();
+    flushSync();
+    const input = document.body.querySelector(
+      '[data-testid="new-group-input"]',
+    ) as HTMLInputElement;
+    expect(input).not.toBeNull();
+    input.value = name;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    return input;
+  }
+
+  function lastSave(): StoredThread {
+    const saves = mock().invocations.filter((i) => i.cmd === 'thread_save');
+    return (saves[saves.length - 1].args as { thread: StoredThread }).thread;
+  }
+
+  it('moves a background thread into a new group from the context menu', async () => {
+    seed({ threadList: seedList(null) });
+    seedTransport();
+    mock().respond('thread_save', {
+      id: 't-loose',
+      title: 'Loose chat',
+      createdAt: 0,
+      updatedAt: 0,
+      messageCount: 1,
+      group: 'Work',
+    });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+
+    // Move the row that is NOT open (row[0] is the startup auto-open thread).
+    openContextMenu(document.body.querySelectorAll('[data-testid="thread-item"]')[1]);
+    const input = moveViaNewGroup('Work');
+    mock().respond('thread_list', seedList('Work'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+    await vi.waitFor(() => {
+      // The save round trip carried the untouched snapshot plus the group.
+      const saved = lastSave();
+      expect(saved.id).toBe('t-loose');
+      expect(saved.group).toBe('Work');
+      expect(saved.messages.map((m) => m.content)).toEqual(['loose question']);
+    });
+    await vi.waitFor(() => {
+      // Folder header first in the sidebar, above the age-group labels.
+      const nav = document.body.querySelector('.thread-scroll') as HTMLElement;
+      const header = nav.querySelector('[data-testid="folder-header"]') as HTMLElement;
+      expect(header.textContent).toContain('Work');
+      expect(header.textContent).toContain('1');
+      expect(header.getAttribute('aria-expanded')).toBe('true');
+      expect(nav.firstElementChild).toBe(header);
+      // Every thread still appears exactly once.
+      expect(nav.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+
+    unmount(instance);
+  });
+
+  it('collapses and re-expands a folder header (session-only state)', async () => {
+    seed({ threadList: seedList('Work') });
+    seedTransport();
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+    const header = document.body.querySelector(
+      '[data-testid="folder-header"]',
+    ) as HTMLButtonElement;
+    expect(header).not.toBeNull();
+    expect(header.getAttribute('aria-expanded')).toBe('true');
+
+    header.click();
+    flushSync();
+    expect(header.getAttribute('aria-expanded')).toBe('false');
+    // Only the ungrouped row remains visible; the folder is hidden, not deleted.
+    expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(1);
+
+    header.click();
+    flushSync();
+    expect(header.getAttribute('aria-expanded')).toBe('true');
+    expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+
+    unmount(instance);
+  });
+
+  it('clears the group with "No group" and returns the thread to the age sections', async () => {
+    seed({ threadList: seedList('Work') });
+    seedTransport();
+    mock().respond('thread_save', {
+      id: 't-grouped',
+      title: 'Grouped chat',
+      createdAt: 0,
+      updatedAt: 0,
+      messageCount: 1,
+      group: null,
+    });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="folder-header"]')).not.toBeNull();
+    });
+
+    // The grouped row is the startup auto-open thread: the move goes through
+    // the chat-state snapshot (the open thread's authoritative save path).
+    openContextMenu(document.body.querySelectorAll('[data-testid="thread-item"]')[0]);
+    (
+      document.body.querySelector('[data-testid="thread-move-action"]') as HTMLButtonElement
+    ).click();
+    flushSync();
+    mock().respond('thread_list', seedList(null));
+    (document.body.querySelector('[data-testid="no-group-action"]') as HTMLButtonElement).click();
+
+    await vi.waitFor(() => {
+      expect(lastSave().group).toBeNull();
+    });
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="folder-header"]')).toBeNull();
+      // Back in the ungrouped "Today" age section, still exactly once.
+      const items = [...document.body.querySelectorAll('[data-testid="thread-item"]')];
+      expect(items.length).toBe(2);
+      expect(items[0].textContent).toContain('Grouped chat');
+    });
+
+    unmount(instance);
+  });
+
+  it('keeps the group of the open thread across its regular snapshot saves', async () => {
+    seed({ threadList: seedList('Work') });
+    seedTransport();
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Grouped chat',
+      );
+      expect(document.body.querySelector('[data-testid="folder-header"]')).not.toBeNull();
+    });
+
+    // The auto-opened thread was loaded with group "Work"; a chat-state save
+    // (driven here by an explicit chat-state move to the same group) must
+    // carry the loaded group forward instead of dropping it.
+    mock()
+      .respond('send_request', { requestId: 'r-grp' })
+      .respond('thread_save', {
+        id: 't-grouped',
+        title: 'Grouped chat',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 1,
+        group: 'Work',
+      });
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="composer-input"]')).not.toBeNull();
+    });
+    const input = document.body.querySelector(
+      '[data-testid="composer-input"]',
+    ) as HTMLTextAreaElement;
+    input.value = 'hello again';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    mock().respond('thread_list', seedList('Work'));
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    mock().emit('backend://result', {
+      requestId: 'r-grp',
+      threadId: 't-grouped',
+      content: 'answer',
+    });
+
+    await vi.waitFor(() => {
+      expect(lastSave().group).toBe('Work');
+    });
+    // The sidebar keeps rendering the folder after the refresh.
+    expect(document.body.querySelector('[data-testid="folder-header"]')).not.toBeNull();
+
+    unmount(instance);
+  });
+});
+
+describe('ChatScreen group management (roadmap item 9 follow-up)', () => {
+  const mock = () => transport as MockTransport;
+
+  function target(): HTMLElement {
+    document.body.innerHTML = '';
+    const div = document.createElement('div');
+    document.body.appendChild(div);
+    return div;
+  }
+
+  /** Right-click on a sidebar element: the shared context-menu entry point. */
+  function contextMenu(node: Element, x = 40, y = 90): void {
+    node.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: x, clientY: y }),
+    );
+    flushSync();
+  }
+
+  function row(id: string, title: string, group?: string | null): ThreadMeta {
+    return { id, title, createdAt: 0, updatedAt: Date.now(), messageCount: 1, group };
+  }
+
+  /** Serve `thread_load` from a fixed list, so the startup open can load one. */
+  function seedThreadLoads(list: ThreadMeta[]): void {
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        const found = list.find((t) => t.id === id);
+        if (!found) throw new Error(`no snapshot for ${id}`);
+        return {
+          id: found.id,
+          title: found.title,
+          messages: [{ id: 'm1', role: 'user', content: 'question' }],
+          lastModel: null,
+          group: found.group ?? null,
+        };
+      })
+      .respond('get_cwd', undefined);
+  }
+
+  /** The header of the group with this exact name. */
+  function headerFor(name: string): Element {
+    const headers = [...document.body.querySelectorAll('[data-testid="folder-header"]')];
+    const found = headers.find(
+      (h) => h.querySelector('.folder-name')?.textContent?.trim() === name,
+    );
+    if (!found) throw new Error(`no group header named ${name}`);
+    return found;
+  }
+
+  function headerNames(): (string | undefined)[] {
+    return [...document.body.querySelectorAll('[data-testid="folder-header"] .folder-name')].map(
+      (n) => n.textContent?.trim(),
+    );
+  }
+
+  function invocationCount(cmd: 'group_create' | 'group_rename' | 'group_delete'): number {
+    return mock().invocations.filter((i) => i.cmd === cmd).length;
+  }
+
+  it('creates a group from the sidebar background menu and keeps it across a restart', async () => {
+    seed({ threadList: [] });
+    mock().respond('group_list', []).respond('group_create', ['Work']);
+
+    const first = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="new-chat"]')).not.toBeNull();
+    });
+
+    // Right-click the thread-list background: the menu holds a single item.
+    contextMenu(document.body.querySelector('[data-testid="thread-scroll"]') as Element);
+    expect(document.body.querySelector('[data-testid="sidebar-context-menu"]')).not.toBeNull();
+    const item = document.body.querySelector(
+      '[data-testid="sidebar-new-group-action"]',
+    ) as HTMLButtonElement;
+    expect(item.textContent?.trim()).toBe('New group');
+    item.click();
+    flushSync();
+
+    const input = document.body.querySelector('[data-testid="new-group-input"]') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    input.value = 'Work';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(invocationCount('group_create')).toBe(1);
+      expect(mock().invocations.filter((i) => i.cmd === 'group_create').pop()?.args).toEqual({
+        name: 'Work',
+      });
+    });
+    await vi.waitFor(() => {
+      const header = document.body.querySelector('[data-testid="folder-header"]');
+      expect(header?.textContent).toContain('Work');
+      expect(header?.textContent).toContain('0');
+    });
+    expect(document.body.querySelector('[data-testid="sidebar-context-menu"]')).toBeNull();
+
+    unmount(first);
+
+    // A restart reads the persisted list: the empty group is still there.
+    mock().respond('group_list', ['Work']);
+    const second = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      const header = document.body.querySelector('[data-testid="folder-header"]');
+      expect(header?.textContent).toContain('Work');
+      expect(header?.textContent).toContain('0');
+    });
+
+    unmount(second);
+  });
+
+  it('offers Rename and Delete on a group header and keeps the three menus apart', async () => {
+    const list = [row('t-work', 'Work chat', 'Work'), row('t-loose', 'Loose chat')];
+    seed({ threadList: list });
+    seedThreadLoads(list);
+    mock().respond('group_list', ['Work']);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+      expect(document.body.querySelector('[data-testid="folder-header"]')).not.toBeNull();
+    });
+
+    contextMenu(headerFor('Work'));
+    const groupMenu = document.body.querySelector('[data-testid="group-context-menu"]') as HTMLElement;
+    expect(groupMenu).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="group-rename-action"]')?.textContent?.trim()).toBe(
+      'Rename',
+    );
+    expect(document.body.querySelector('[data-testid="group-delete-action"]')?.textContent?.trim()).toBe(
+      'Delete',
+    );
+    expect(groupMenu.querySelectorAll('.ctx-item').length).toBe(2);
+    // Neither the thread menu nor the background menu opened.
+    expect(document.body.querySelector('[data-testid="sidebar-context-menu"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="thread-context-menu"]')).toBeNull();
+
+    // A thread row still opens the thread menu, not the group one.
+    contextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    expect(document.body.querySelector('[data-testid="thread-context-menu"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="group-context-menu"]')).toBeNull();
+
+    // The background opens the New group menu only.
+    contextMenu(document.body.querySelector('[data-testid="thread-scroll"]') as Element);
+    expect(document.body.querySelector('[data-testid="sidebar-context-menu"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="thread-context-menu"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="group-context-menu"]')).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('renames a group inline and keeps its threads together under the new name', async () => {
+    const list = [row('t-work', 'Work chat', 'Work'), row('t-loose', 'Loose chat')];
+    seed({ threadList: list });
+    seedThreadLoads(list);
+    mock().respond('group_list', ['Work']).respond('group_rename', ['Personal']);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(headerNames()).toEqual(['Work']);
+    });
+
+    contextMenu(headerFor('Work'));
+    (document.body.querySelector('[data-testid="group-rename-action"]') as HTMLButtonElement).click();
+    flushSync();
+    const input = document.body.querySelector('[data-testid="group-rename-input"]') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    expect(input.value).toBe('Work');
+    input.value = '  Personal  ';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    // The refresh after the rename must return the re-filed thread.
+    mock().respond('thread_list', [
+      row('t-work', 'Work chat', 'Personal'),
+      row('t-loose', 'Loose chat'),
+    ]);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+    await vi.waitFor(() => {
+      const renames = mock().invocations.filter((i) => i.cmd === 'group_rename');
+      expect(renames.length).toBe(1);
+      // The name is normalized (trimmed) before it is sent.
+      expect(renames[0].args).toEqual({ from: 'Work', to: 'Personal' });
+    });
+    await vi.waitFor(() => {
+      expect(headerNames()).toEqual(['Personal']);
+      expect(headerFor('Personal').querySelector('.folder-count')?.textContent?.trim()).toBe('1');
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+
+    unmount(instance);
+  });
+
+  it('cancels the inline group rename on Escape and blur', async () => {
+    const list = [row('t-work', 'Work chat', 'Work')];
+    seed({ threadList: list });
+    seedThreadLoads(list);
+    mock().respond('group_list', ['Work']);
+
+    const baseline = invocationCount('group_rename');
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(headerNames()).toEqual(['Work']);
+    });
+
+    const openRename = (): HTMLInputElement => {
+      contextMenu(headerFor('Work'));
+      (document.body.querySelector('[data-testid="group-rename-action"]') as HTMLButtonElement).click();
+      flushSync();
+      return document.body.querySelector('[data-testid="group-rename-input"]') as HTMLInputElement;
+    };
+
+    // Escape cancels.
+    let input = openRename();
+    input.value = 'Personal';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    flushSync();
+    expect(document.body.querySelector('[data-testid="group-rename-input"]')).toBeNull();
+    expect(headerNames()).toEqual(['Work']);
+
+    // Blur cancels too.
+    input = openRename();
+    input.value = 'Personal';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    input.dispatchEvent(new Event('blur'));
+    flushSync();
+    expect(document.body.querySelector('[data-testid="group-rename-input"]')).toBeNull();
+    expect(headerNames()).toEqual(['Work']);
+
+    expect(invocationCount('group_rename')).toBe(baseline);
+
+    unmount(instance);
+  });
+
+  it('rejects a blank group rename without changing anything', async () => {
+    const list = [row('t-work', 'Work chat', 'Work')];
+    seed({ threadList: list });
+    seedThreadLoads(list);
+    mock().respond('group_list', ['Work']);
+
+    const baseline = invocationCount('group_rename');
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(headerNames()).toEqual(['Work']);
+    });
+
+    contextMenu(headerFor('Work'));
+    (document.body.querySelector('[data-testid="group-rename-action"]') as HTMLButtonElement).click();
+    flushSync();
+    const input = document.body.querySelector('[data-testid="group-rename-input"]') as HTMLInputElement;
+    input.value = '   ';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+
+    expect(document.body.querySelector('[data-testid="group-rename-input"]')).toBeNull();
+    expect(headerNames()).toEqual(['Work']);
+    expect(invocationCount('group_rename')).toBe(baseline);
+
+    unmount(instance);
+  });
+
+  it('merges into an existing group when the rename target already exists', async () => {
+    const list = [row('t-work', 'Work chat', 'Work'), row('t-home', 'Home chat', 'Home')];
+    seed({ threadList: list });
+    seedThreadLoads(list);
+    mock().respond('group_list', ['Home', 'Work']).respond('group_rename', ['Home']);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(headerNames()).toEqual(['Home', 'Work']);
+    });
+
+    contextMenu(headerFor('Work'));
+    (document.body.querySelector('[data-testid="group-rename-action"]') as HTMLButtonElement).click();
+    flushSync();
+    const input = document.body.querySelector('[data-testid="group-rename-input"]') as HTMLInputElement;
+    input.value = 'home';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    mock().respond('thread_list', [
+      row('t-work', 'Work chat', 'Home'),
+      row('t-home', 'Home chat', 'Home'),
+    ]);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(mock().invocations.filter((i) => i.cmd === 'group_rename').pop()?.args).toEqual({
+        from: 'Work',
+        to: 'home',
+      });
+    });
+    await vi.waitFor(() => {
+      expect(headerNames()).toEqual(['Home']);
+      expect(headerFor('Home').querySelector('.folder-count')?.textContent?.trim()).toBe('2');
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+
+    unmount(instance);
+  });
+
+  it('confirms a group delete, ungroups its chats and keeps every chat', async () => {
+    const list = [row('t-work', 'Work chat', 'Work'), row('t-loose', 'Loose chat')];
+    seed({ threadList: list });
+    seedThreadLoads(list);
+    mock().respond('group_list', ['Work']).respond('group_delete', []);
+
+    const baseline = invocationCount('group_delete');
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(headerNames()).toEqual(['Work']);
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+    });
+
+    contextMenu(headerFor('Work'));
+    (document.body.querySelector('[data-testid="group-delete-action"]') as HTMLButtonElement).click();
+    flushSync();
+
+    const dialog = document.body.querySelector('[data-testid="confirm-dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain('Work');
+    // The modal states the chats are kept and become ungrouped.
+    expect(dialog.textContent).toContain('not deleted');
+    expect(dialog.textContent).toContain('ungrouped');
+    // Nothing happens before the confirm click.
+    expect(invocationCount('group_delete')).toBe(baseline);
+
+    mock().respond('thread_list', [row('t-work', 'Work chat'), row('t-loose', 'Loose chat')]);
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
+
+    await vi.waitFor(() => {
+      const deletes = mock().invocations.filter((i) => i.cmd === 'group_delete');
+      expect(deletes.length).toBe(baseline + 1);
+      expect(deletes[deletes.length - 1].args).toEqual({ name: 'Work' });
+    });
+    await vi.waitFor(() => {
+      // The group is gone, both chats stay, now ungrouped.
+      expect(document.body.querySelector('[data-testid="folder-header"]')).toBeNull();
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+      const nav = document.body.querySelector('[data-testid="thread-scroll"]');
+      expect(nav?.textContent).toContain('Work chat');
+      expect(nav?.textContent).toContain('Loose chat');
+    });
+
+    unmount(instance);
+  });
+
+  it('cancels the group delete and leaves the group and its chats unchanged', async () => {
+    const list = [row('t-work', 'Work chat', 'Work')];
+    seed({ threadList: list });
+    seedThreadLoads(list);
+    mock().respond('group_list', ['Work']);
+
+    const baseline = invocationCount('group_delete');
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(headerNames()).toEqual(['Work']);
+    });
+
+    const openDelete = (): void => {
+      contextMenu(headerFor('Work'));
+      (document.body.querySelector('[data-testid="group-delete-action"]') as HTMLButtonElement).click();
+      flushSync();
+    };
+
+    // Cancel button.
+    openDelete();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
+    (document.body.querySelector('[data-testid="confirm-cancel"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
+    expect(invocationCount('group_delete')).toBe(baseline);
+    expect(headerNames()).toEqual(['Work']);
+
+    // Escape.
+    openDelete();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
+    expect(invocationCount('group_delete')).toBe(baseline);
+    expect(headerNames()).toEqual(['Work']);
+    expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(1);
 
     unmount(instance);
   });

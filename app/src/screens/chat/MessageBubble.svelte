@@ -50,7 +50,7 @@
   });
 </script>
 
-<article class="msg {message.role}" data-testid="msg-{message.role}">
+<article class="msg {message.role}" data-msg-id={message.id} data-testid="msg-{message.role}">
   <div class="msg-meta">
     <span class="who">{message.role === 'user' ? 'you' : 'chibi'}</span>
     {#if message.role === 'assistant' && message.model}

@@ -14,10 +14,15 @@ import type { ThreadMeta } from '../transport/types';
 
 export type ThreadGroupKey = 'today' | 'yesterday' | 'week' | 'older';
 
-export interface ThreadGroup {
+/**
+ * One age bucket. Generic over the row type so a caller that carries extra
+ * fields (the search modal's merged rows) keeps them through the grouping;
+ * the default is the plain sidebar projection.
+ */
+export interface ThreadGroup<T extends ThreadMeta = ThreadMeta> {
   key: ThreadGroupKey;
   label: string;
-  threads: ThreadMeta[];
+  threads: T[];
 }
 
 export const GROUP_LABELS: Record<ThreadGroupKey, string> = {
@@ -49,11 +54,14 @@ function startOfDayDaysBack(ts: number, daysBack: number): number {
 }
 
 /** Group a newest-first thread list by how long ago each was updated. */
-export function groupThreadsByAge(list: ThreadMeta[], now: number = Date.now()): ThreadGroup[] {
+export function groupThreadsByAge<T extends ThreadMeta>(
+  list: T[],
+  now: number = Date.now(),
+): ThreadGroup<T>[] {
   const todayStart = startOfDay(now);
   const yesterdayStart = startOfDayDaysBack(now, 1);
   const weekStart = startOfDayDaysBack(now, 8);
-  const buckets: Record<ThreadGroupKey, ThreadMeta[]> = {
+  const buckets: Record<ThreadGroupKey, T[]> = {
     today: [],
     yesterday: [],
     week: [],
