@@ -479,7 +479,157 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
-it('filters the provider keys live and shows the no-match note', async () => {
+  it('jumps the focus to the offending compat field when a card blocks the save', async () => {
+    seedSnapshot([['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')]]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    // A second card with an invalid name blocks the save on the name field.
+    (q(el, '[data-testid="compat-add"]') as HTMLButtonElement).click();
+    flushSync();
+    const name = q(el, '[data-testid="compat-name-1"]') as HTMLInputElement;
+    name.value = 'BAD NAME';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    const savesBefore = mock().invocations.filter((c) => c.cmd === 'backend_settings_save').length;
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(mock().invocations.filter((c) => c.cmd === 'backend_settings_save').length).toBe(savesBefore);
+    expect(q(el, '[data-testid="compat-err-1-name"]')?.textContent).toContain('Only letters, digits');
+    await tick();
+    expect(document.activeElement).toBe(q(el, '[data-testid="compat-name-1"]'));
+
+    // Fixing the name moves the block to the empty API-key field of the same
+    // card: the jump follows the first bad field in card order.
+    name.value = 'PROXY';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    flushSync();
+    await tick();
+    expect(document.activeElement).toBe(q(el, '[data-testid="compat-apikey-1"]'));
+    expect(q(el, '[data-testid="compat-err-1-key"]')?.textContent).toContain('API key is required');
+
+    unmount(instance);
+  });
+
+  it('removes an instance card as one dirty unit and comments its keys out on save', async () => {
+    seedSnapshot([
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+      ['OPENAICOMPATIBLE_LMSTUDIO_URL', kv('active', 'http://localhost:1234/v1')],
+    ]);
+    mock().respond('backend_settings_save', snapshot([]));
+    const { instance, el } = mountScreen();
+    await settle();
+
+    expect(q(el, '[data-testid="compat-card-0"]')).not.toBeNull();
+    (q(el, '[data-testid="compat-delete-0"]') as HTMLButtonElement).click();
+    flushSync();
+
+    expect(q(el, '[data-testid="compat-card-0"]')).toBeNull();
+    expect(q(el, '[data-testid="save-bar"]')?.classList.contains('visible')).toBe(true);
+    expect(q(el, '[data-testid="dirty-count"]')?.textContent).toContain('1 changed');
+    // Zero instances: the header chip shows the mockup's empty state.
+    expect(q(el, '[data-testid="count-compat"]')?.textContent).toContain('0 instances · 0 configured');
+
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="restart-modal"]')).not.toBeNull();
+    });
+    const saves = mock().invocations.filter((c) => c.cmd === 'backend_settings_save');
+    expect((saves[saves.length - 1].args as { request: { edits: { key: string; value: string | null }[] } }).request.edits).toEqual([
+      { key: 'OPENAICOMPATIBLE_LMSTUDIO_API_KEY', value: null },
+      { key: 'OPENAICOMPATIBLE_LMSTUDIO_URL', value: null },
+    ]);
+
+    unmount(instance);
+  });
+
+  it('refreshes the routing combo options on rename/type-switch/delete and saves a picked instance', async () => {
+    seedSnapshot([
+      ['DEFAULT_PROVIDER', kv('active', 'melious')],
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+    ]);
+    mock().respond(
+      'backend_settings_save',
+      snapshot([
+        ['DEFAULT_PROVIDER', kv('active', 'GATEWAY')],
+        ['ANTHROPICCOMPATIBLE_GATEWAY_API_KEY', kv('active', 'sk-local')],
+      ]),
+    );
+    const { instance, el } = mountScreen();
+    await settle();
+
+    const def = q(el, '[data-testid="control-DEFAULT_PROVIDER"]') as HTMLSelectElement;
+    expect(Array.from(def.options).map((o) => o.value)).toContain('LMSTUDIO');
+    expect(q(el, '[data-testid="save-bar"]')?.classList.contains('visible')).toBe(false);
+
+    // Renaming the draft card moves the combo option live: the old name is
+    // gone, the new one appears without a reload.
+    const name = q(el, '[data-testid="compat-name-0"]') as HTMLInputElement;
+    name.value = 'GATEWAY';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    let options = Array.from(def.options).map((o) => o.value);
+    expect(options).toContain('GATEWAY');
+    expect(options).not.toContain('LMSTUDIO');
+
+    // A type-switch keeps the option (the name is unchanged) and re-derives
+    // the env-key chip.
+    const type = q(el, '[data-testid="compat-type-0"]') as HTMLSelectElement;
+    type.value = 'anthropic';
+    type.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(Array.from(def.options).map((o) => o.value)).toContain('GATEWAY');
+    expect(q(el, '[data-testid="compat-chip-0-apikey"]')?.textContent).toBe('ANTHROPICCOMPATIBLE_GATEWAY_API_KEY');
+
+    // The cards are the only dirty unit so far; picking the instance option
+    // adds the key as a second dirty source.
+    expect(q(el, '[data-testid="dirty-count"]')?.textContent).toContain('1 changed');
+    def.value = 'GATEWAY';
+    def.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(def.value).toBe('GATEWAY');
+    expect(q(el, '[data-testid="dirty-count"]')?.textContent).toContain('2 changed');
+
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="restart-modal"]')).not.toBeNull();
+    });
+    const saves = mock().invocations.filter((c) => c.cmd === 'backend_settings_save');
+    const edits = (saves[saves.length - 1].args as { request: { edits: { key: string; value: string | null }[] } }).request.edits;
+    expect(edits).toContainEqual({ key: 'DEFAULT_PROVIDER', value: 'GATEWAY' });
+    expect(edits).toContainEqual({ key: 'ANTHROPICCOMPATIBLE_GATEWAY_API_KEY', value: 'sk-local' });
+    expect(edits).toContainEqual({ key: 'OPENAICOMPATIBLE_LMSTUDIO_API_KEY', value: null });
+
+    unmount(instance);
+  });
+
+  it('falls back to the custom reveal when the selected instance option is deleted', async () => {
+    seedSnapshot([
+      ['DEFAULT_PROVIDER', kv('active', 'LMSTUDIO')],
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+    ]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    const def = q(el, '[data-testid="control-DEFAULT_PROVIDER"]') as HTMLSelectElement;
+    expect(def.value).toBe('LMSTUDIO');
+    expect(q(el, '[data-testid="custom-DEFAULT_PROVIDER"]')).toBeNull();
+
+    (q(el, '[data-testid="compat-delete-0"]') as HTMLButtonElement).click();
+    flushSync();
+
+    // The bare name survives: the combo drops into the custom reveal with the
+    // deleted instance prefilled instead of losing the value.
+    expect(def.value).toBe('__custom__');
+    expect((q(el, '[data-testid="custom-DEFAULT_PROVIDER"]') as HTMLInputElement).value).toBe('LMSTUDIO');
+
+    unmount(instance);
+  });
+
+  it('filters the provider keys live and shows the no-match note', async () => {
     seedSnapshot([
       ['OPENAI_API_KEY', kv('active', 'sk-test')],
       ['GEMINI_API_KEY', kv('active', 'AIza-test')],

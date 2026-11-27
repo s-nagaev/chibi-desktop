@@ -66,8 +66,7 @@ export interface SectionDef {
  * section in SECTIONS below stays empty (`keys: []`) so the provenance counts
  * (TOTAL_ROWS/APP_ROWS/BACKEND_ROWS, mirroring the mockup's 102/2/100) exclude
  * it; SettingsScreen.svelte references this export directly for the section's
- * search haystack. Its draft value always equals the shipped default, so it
- * never enters the changed-keys diff and is never written to the file.
+ * search haystack.
  */
 export const compatInstancesDef: KeyDef = {
   k: 'COMPATIBLE_INSTANCES',
