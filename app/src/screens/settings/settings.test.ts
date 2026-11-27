@@ -8,6 +8,7 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import SettingsScreen from '../SettingsScreen.svelte';
+import { APP_ROWS, BACKEND_ROWS, TOTAL_ROWS } from './registry';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { KeyValueWire, SettingsSnapshot } from '../../transport/types';
@@ -123,6 +124,12 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     );
     // Sidebar nav carries the 11 backend sections.
     expect(el.querySelectorAll('.settings-nav .nav-link').length).toBe(14);
+    // Provenance parity with the mockup (design/ui-mockup/settings.html):
+    // the compat group placeholder stays out of the row counts, so the
+    // constants pin at 100 backend keys + 2 app-level controls = 102 rows.
+    expect(BACKEND_ROWS).toBe(100);
+    expect(APP_ROWS).toBe(2);
+    expect(TOTAL_ROWS).toBe(102);
     // The compat nav chip counts instances, not registry rows.
     const navLinks = [...el.querySelectorAll('.settings-nav .nav-link')];
     const compatNav = navLinks.find((b) => b.textContent?.includes('Compatible providers'));

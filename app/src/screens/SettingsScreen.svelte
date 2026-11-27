@@ -27,6 +27,7 @@
     KIND_LABEL,
     SECTIONS,
     TOTAL_ROWS,
+    compatInstancesDef,
     isFullWidth,
     sectionById,
     type KeyDef,
@@ -78,7 +79,6 @@
   }
 
   const providers = sectionById('providers') as SectionDef;
-  const compatSection = sectionById('compat') as SectionDef;
 
   const appDirty = $derived.by(() => {
     const s = appSettings.settings;
@@ -220,7 +220,9 @@
 
   function visibleRowCount(section: SectionDef): number {
     // The compat section matches like its cards do (mockup dataset.search:
-    // name + URL + type), not like a key list.
+    // name + URL + type), not like a key list. The placeholder row itself is
+    // referenced directly (the SectionDef carries no keys, so the provenance
+    // row counts stay at the mockup's 102/2/100).
     if (section.id === 'compat') return compatMatches() > 0 ? 1 : 0;
     return section.keys.filter((d) => !rowHidden(section, d)).length;
   }
@@ -232,7 +234,7 @@
   function compatMatches(): number {
     const q = globalQuery.trim().toLowerCase();
     if (q === '') return compatInstanceCount;
-    const d = compatSection.keys[0];
+    const d = compatInstancesDef;
     if (d && `${d.k} ${d.desc}`.toLowerCase().includes(q)) return compatInstanceCount;
     return filterInstances(model.compatDraft, globalQuery).length;
   }

@@ -61,10 +61,12 @@ export interface SectionDef {
  * The "Compatible providers" repeatable-group row (compatible-providers/plan.md,
  * task 2): the instances are derived from OPENAICOMPATIBLE_/ANTHROPICCOMPATIBLE_
  * env keys (see compat.ts) and rendered as cards by CompatProviders.svelte, so
- * this row is a group placeholder, not a scalar dotenv key. It carries the
- * `compat` section in SECTIONS below (plan task 3); its draft value always
- * equals the shipped default, so it never enters the changed-keys diff and is
- * never written to the file.
+ * this row is a group placeholder, not a scalar dotenv key. The `compat`
+ * section in SECTIONS below stays empty (`keys: []`) so the provenance counts
+ * (TOTAL_ROWS/APP_ROWS/BACKEND_ROWS, mirroring the mockup's 102/2/100) exclude
+ * it; SettingsScreen.svelte references this export directly for the section's
+ * search haystack. Its draft value always equals the shipped default, so it
+ * never enters the changed-keys diff and is never written to the file.
  */
 export const compatInstancesDef: KeyDef = {
   k: 'COMPATIBLE_INSTANCES',
@@ -119,7 +121,7 @@ export const SECTIONS: SectionDef[] = [
     id: 'compat',
     title: 'Compatible providers',
     desc: 'Self-hosted or gateway instances registered from environment variables: OPENAICOMPATIBLE_<NAME>_API_KEY / _URL (chat, speech-to-text and text-to-speech) and ANTHROPICCOMPATIBLE_<NAME>_API_KEY / _URL (chat only). An instance is registered only while its API key is set. A name colliding with a built-in provider is silently skipped by the backend on startup.',
-    keys: [compatInstancesDef],
+    keys: [],
   },
   {
     id: 'routing',
