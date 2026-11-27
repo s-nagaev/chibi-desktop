@@ -33,8 +33,11 @@
     type SectionDef,
   } from './settings/registry';
   import { SettingsModel } from './settings/model.svelte';
+  import CompatProviders from './settings/CompatProviders.svelte';
+  import { validateCompatInstances } from './settings/compat-ui';
 
   const model = new SettingsModel();
+  let compatRef: ReturnType<typeof CompatProviders> | null = $state(null);
 
   // -- app-level prefs (draft of the `AppSettings` document fields) ----------
   let appBin = $state('');
@@ -375,6 +378,11 @@
     const firstInvalid = model.validateAll();
     if (firstInvalid) {
       scrollToKey(firstInvalid);
+      return;
+    }
+    const compat = validateCompatInstances(model.compatDraft);
+    if (!compat.ok && compat.firstBad) {
+      compatRef?.focusBad(compat.firstBad);
       return;
     }
     saving = true;
@@ -909,6 +917,11 @@
             <div class="no-match" data-testid={`no-match-${s.id}`}>No keys match the filter.</div>
           {/if}
         </section>
+        {/if}
+        {#if s.id === 'providers'}
+          <!-- Standalone mount (compatible-providers/plan.md task 2); plan task 3
+               moves the widget behind the "compat" SectionDef. -->
+          <CompatProviders bind:this={compatRef} model={model} />
         {/if}
       {/each}
 

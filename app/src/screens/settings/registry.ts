@@ -25,7 +25,8 @@ export type KeyKind =
   | 'path'
   | 'csv'
   | 'text'
-  | 'app-enum';
+  | 'app-enum'
+  | 'compat-instances';
 
 export type AppEnumKey = 'chromaLocation' | 'storageMode';
 
@@ -248,6 +249,21 @@ export const SECTIONS: SectionDef[] = [
     ],
   },
 ];
+
+/**
+ * The "Compatible providers" repeatable-group row (compatible-providers/plan.md,
+ * task 2). The instances are derived from OPENAICOMPATIBLE_/ANTHROPICCOMPATIBLE_
+ * env keys (see compat.ts) and rendered as cards by CompatProviders.svelte, so
+ * this row is a group placeholder, not a scalar key. It is deliberately NOT in
+ * SECTIONS yet: plan task 3 inserts the "compat" SectionDef at the mockup
+ * position (right after "providers") carrying this definition.
+ */
+export const compatInstancesDef: KeyDef = {
+  k: 'COMPATIBLE_INSTANCES',
+  kind: 'compat-instances',
+  def: '',
+  desc: 'Dynamic provider instances derived from OPENAICOMPATIBLE_/ANTHROPICCOMPATIBLE_ env keys; edited as instance cards, not as this placeholder row.',
+};
 
 export const TOTAL_ROWS = SECTIONS.reduce((n, s) => n + s.keys.length, 0);
 export const APP_ROWS = SECTIONS.reduce((n, s) => n + s.keys.filter((d) => d.app).length, 0);

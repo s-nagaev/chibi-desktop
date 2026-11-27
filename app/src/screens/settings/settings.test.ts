@@ -361,6 +361,80 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('renders compatible-provider cards and blocks an invalid save (compat UI smoke)', async () => {
+    seedSnapshot([
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+      ['OPENAICOMPATIBLE_LMSTUDIO_URL', kv('active', 'http://localhost:1234/v1')],
+    ]);
+    mock().respond(
+      'backend_settings_save',
+      snapshot([
+        ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+        ['OPENAICOMPATIBLE_LMSTUDIO_URL', kv('active', 'http://localhost:1234/v1')],
+        ['ANTHROPICCOMPATIBLE_PROXY_API_KEY', kv('active', 'sk-ant')],
+      ]),
+    );
+    const { instance, el } = mountScreen();
+    await settle();
+
+    // The standalone section renders the derived card with its env-key chips.
+    expect(q(el, '[data-testid="section-compat"]')).not.toBeNull();
+    expect(q(el, '[data-testid="compat-count"]')?.textContent).toContain('1 instances · 1 configured');
+    expect((q(el, '[data-testid="compat-name-0"]') as HTMLInputElement).value).toBe('LMSTUDIO');
+    expect(q(el, '[data-testid="compat-chip-0-apikey"]')?.textContent).toBe('OPENAICOMPATIBLE_LMSTUDIO_API_KEY');
+    expect(q(el, '[data-testid="compat-chip-0-url"]')?.textContent).toBe('OPENAICOMPATIBLE_LMSTUDIO_URL');
+
+    // The card filter works over name + URL + type.
+    const filter = q(el, '[data-testid="compat-filter"]') as HTMLInputElement;
+    filter.value = 'no-such-instance';
+    filter.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(q(el, '[data-testid="compat-card-0"]')).toBeNull();
+    expect(q(el, '[data-testid="compat-no-match"]')).not.toBeNull();
+    filter.value = '';
+    filter.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    // "+ Add provider" appends a focused empty card; the bar counts the
+    // instance list as one dirty unit.
+    (q(el, '[data-testid="compat-add"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(q(el, '[data-testid="compat-card-1"]')).not.toBeNull();
+    expect(q(el, '[data-testid="save-bar"]')?.classList.contains('visible')).toBe(true);
+    expect(q(el, '[data-testid="dirty-count"]')?.textContent).toContain('1 changed');
+
+    // Name the new card (a named card with no key is no longer ignored).
+    (q(el, '[data-testid="compat-name-1"]') as HTMLInputElement).value = 'PROXY';
+    (q(el, '[data-testid="compat-name-1"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    // The empty key blocks the save: no transport call, visible error.
+    const savesBefore = mock().invocations.filter((c) => c.cmd === 'backend_settings_save').length;
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(mock().invocations.filter((c) => c.cmd === 'backend_settings_save').length).toBe(savesBefore);
+    expect(q(el, '[data-testid="compat-err-1-key"]')?.textContent).toContain('API key is required');
+
+    // Finish the card as an anthropic instance; the save projects its keys.
+    const type = q(el, '[data-testid="compat-type-1"]') as HTMLSelectElement;
+    type.value = 'anthropic';
+    type.dispatchEvent(new Event('change', { bubbles: true }));
+    (q(el, '[data-testid="compat-apikey-1"]') as HTMLInputElement).value = 'sk-ant';
+    (q(el, '[data-testid="compat-apikey-1"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="restart-modal"]')).not.toBeNull();
+    });
+    const saves = mock().invocations.filter((c) => c.cmd === 'backend_settings_save');
+    expect((saves[saves.length - 1].args as { request: { edits: { key: string; value: string }[] } }).request.edits).toEqual([
+      { key: 'ANTHROPICCOMPATIBLE_PROXY_API_KEY', value: 'sk-ant' },
+    ]);
+
+    unmount(instance);
+  });
+
   it('filters the provider keys live and shows the no-match note', async () => {
     seedSnapshot([
       ['OPENAI_API_KEY', kv('active', 'sk-test')],

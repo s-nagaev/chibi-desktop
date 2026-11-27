@@ -49,6 +49,11 @@ export function isCompatKey(key: string): boolean {
   return COMPAT_RE.test(key);
 }
 
+/** Env prefix (OPENAI / ANTHROPIC) of one instance type's compat keys. */
+export function compatPrefixFor(type: CompatType): string {
+  return PREFIXES[type];
+}
+
 /** Env key for one instance field; the name is persisted uppercased. */
 export function compatKeyFor(
   instance: Pick<CompatInstance, 'name' | 'type'>,
