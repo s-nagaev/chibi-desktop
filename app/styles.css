@@ -387,6 +387,11 @@ pre code.hljs { color: var(--text-secondary); }
 
 .md p { margin: var(--sp-2) 0; color: var(--text-primary); }
 
+/* User text hugs its bubble. markdown-it wraps every message in a paragraph,
+   and the paragraph's vertical rhythm is assistant-prose spacing, not chat
+   input: a one-line message must not carry a blank line above or below. */
+.msg.user .bubble p { margin: 0; }
+
 .md ul, .md ol { margin: var(--sp-2) 0; padding-left: var(--sp-5); }
 .md li { margin: var(--sp-1) 0; color: var(--text-secondary); }
 .md li::marker { color: var(--text-faint); }

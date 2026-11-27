@@ -4,16 +4,21 @@
    * highlighted code, sanitised HTML), streaming caret, generating pill and
    * inline terminal-error strip (`code: "cancelled"` renders as a clean
    * "Cancelled", per design-doc §3.2). User input is untrusted just like model
-   * output, so it goes through the same sanitising pipeline.
+   * output, so it goes through the same sanitising pipeline. User text keeps
+   * its own line breaks through `renderUserMarkdown` (a single newline becomes a
+   * `<br>`): the user bubble hugs its text instead of re-spacing it with
+   * `white-space: pre-wrap`.
    */
   import type { ChatMessage } from './state.svelte';
-  import { handleCodeCopyClick, renderMarkdown } from './markdown';
+  import { handleCodeCopyClick, renderMarkdown, renderUserMarkdown } from './markdown';
   import { renderMermaidPlaceholders } from './mermaid-render';
   import { formatToolArgs } from './toolArgs';
 
   let { message }: { message: ChatMessage } = $props();
 
-  const html = $derived(renderMarkdown(message.content));
+  const html = $derived(
+    message.role === 'user' ? renderUserMarkdown(message.content) : renderMarkdown(message.content),
+  );
 
   let bubble: HTMLDivElement | null = $state(null);
 
@@ -186,7 +191,6 @@
     border-radius: var(--r-lg);
     padding: var(--sp-3) var(--sp-4);
     color: var(--text-primary);
-    white-space: pre-wrap;
   }
 
   .caret {

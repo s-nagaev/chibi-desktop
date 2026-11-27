@@ -13,7 +13,7 @@
 import DOMPurify from 'dompurify';
 import katex from 'katex';
 import hljs from 'highlight.js/lib/common';
-import MarkdownIt, { type RendererRule } from 'markdown-it';
+import MarkdownIt, { type MarkdownIt as MarkdownItInstance } from 'markdown-it';
 import footnote from 'markdown-it-footnote';
 import githubAlerts from 'markdown-it-github-alerts';
 import texmath from 'markdown-it-texmath';
@@ -37,53 +37,82 @@ function escapeHtml(src: string): string {
   return src.replace(/[&<>"']/g, (ch) => ESCAPES[ch]);
 }
 
-const md = new MarkdownIt({
-  // Raw HTML in a message becomes real markup; the sanitizer below is the
-  // security boundary, markdown-it only turns it on.
-  html: true,
-  // Bare URLs become links, as in every chat client.
-  linkify: true,
-  // A single newline is a soft break; model prose is not a poem.
-  breaks: false,
-});
+/**
+ * One configured markdown-it instance. Both chat roles share every rule and
+ * plugin; the only knob is `breaks`, so a single factory keeps the assistant
+ * and user pipelines from drifting apart.
+ *
+ * `breaks: false` for assistant prose: model output is not a poem, a stray
+ * newline inside a paragraph is a soft wrap. `breaks: true` for user input,
+ * where a single newline is a deliberate line break the bubble has to show
+ * (the user bubble does not rely on `white-space: pre-wrap`).
+ */
+function createRenderer(breaks: boolean): MarkdownItInstance {
+  const instance = new MarkdownIt({
+    // Raw HTML in a message becomes real markup; the sanitizer below is the
+    // security boundary, markdown-it only turns it on.
+    html: true,
+    // Bare URLs become links, as in every chat client.
+    linkify: true,
+    breaks,
+  });
 
-// Images would pull remote resources into the webview, which a chat message has
-// no business doing: the image rule is off, so `![alt](url)` keeps its text
-// (the URL surviving as an ordinary link) instead of becoming an `<img>`.
-md.disable('image');
+  // Images would pull remote resources into the webview, which a chat message has
+  // no business doing: the image rule is off, so `![alt](url)` keeps its text
+  // (the URL surviving as an ordinary link) instead of becoming an `<img>`.
+  instance.disable('image');
 
-// Wide tables scroll on their own instead of stretching the bubble.
-md.renderer.rules.table_open = () => '<div class="table-wrap"><table>\n';
-md.renderer.rules.table_close = () => '</table></div>\n';
+  // Wide tables scroll on their own instead of stretching the bubble.
+  instance.renderer.rules.table_open = () => '<div class="table-wrap"><table>\n';
+  instance.renderer.rules.table_close = () => '</table></div>\n';
 
-// External links leave through the OS browser, never inside the app webview.
-const renderToken: RendererRule = (tokens, idx, options, _env, renderer) =>
-  renderer.renderToken(tokens, idx, options);
+  // External links leave through the OS browser, never inside the app webview.
+  instance.renderer.rules.link_open = (tokens, idx, options) => {
+    tokens[idx].attrSet('target', '_blank');
+    tokens[idx].attrSet('rel', 'noopener noreferrer');
+    return instance.renderer.renderToken(tokens, idx, options);
+  };
 
-md.renderer.rules.link_open = (tokens, idx, options, env) => {
-  tokens[idx].attrSet('target', '_blank');
-  tokens[idx].attrSet('rel', 'noopener noreferrer');
-  return renderToken(tokens, idx, options, env, md.renderer);
-};
+  // GitHub-style alerts (`> [!NOTE]`) and footnotes. Alert icons are disabled:
+  // the plugin's inline SVGs would be stripped by the sanitizer below anyway, so
+  // the title is rendered as plain text (`[!NOTE]` → "Note" with the type class).
+  instance.use(footnote);
+  instance.use(githubAlerts, {
+    icons: { note: '', tip: '', important: '', warning: '', caution: '' },
+  });
 
-// GitHub-style alerts (`> [!NOTE]`) and footnotes. Alert icons are disabled:
-// the plugin's inline SVGs would be stripped by the sanitizer below anyway, so
-// the title is rendered as plain text (`[!NOTE]` → "Note" with the type class).
-md.use(footnote);
-md.use(githubAlerts, {
-  icons: { note: '', tip: '', important: '', warning: '', caution: '' },
-});
+  // TeX math in all four conventional delimiter forms ($...$, $$...$$,
+  // \(...\), \[...\]). `output: 'html'` only: the sanitizer below strips
+  // `<math>` markup, so MathML would be dead weight; `throwOnError: false`
+  // renders malformed formulas as red source text instead of raising, which
+  // keeps a bad model output from breaking the whole bubble render.
+  instance.use(texmath, {
+    engine: katex,
+    delimiters: ['dollars', 'brackets'],
+    katexOptions: { output: 'html', throwOnError: false, trust: false },
+  });
 
-// TeX math in all four conventional delimiter forms ($...$, $$...$$,
-// \(...\), \[...\]). `output: 'html'` only: the sanitizer below strips
-// `<math>` markup, so MathML would be dead weight; `throwOnError: false`
-// renders malformed formulas as red source text instead of raising, which
-// keeps a bad model output from breaking the whole bubble render.
-md.use(texmath, {
-  engine: katex,
-  delimiters: ['dollars', 'brackets'],
-  katexOptions: { output: 'html', throwOnError: false, trust: false },
-});
+  // Mermaid diagrams bypass the code-block path entirely: the fence rule leaves
+  // a placeholder div carrying the percent-encoded source, and the async
+  // post-render step in mermaid-render.ts swaps it for a sanitised SVG once the
+  // bubble is idle. The value is encoded explicitly, so the attribute can never
+  // break out of its quotes, however exotic the diagram source is.
+  instance.renderer.rules.fence = (tokens, idx) => {
+    const token = tokens[idx];
+    if (languageOf(token.info) === 'mermaid') {
+      return `<div class="mermaid" data-src="${encodeURIComponent(token.content)}"></div>\n`;
+    }
+    return renderCodeBlock(token.content, languageOf(token.info));
+  };
+
+  return instance;
+}
+
+/** Assistant pipeline: model prose, `breaks: false`. */
+const md = createRenderer(false);
+
+/** User pipeline: chat input, `breaks: true` so a lone newline stays visible. */
+const mdUser = createRenderer(true);
 
 /** First token of a fence info string, lowercased (`rust`, `js`, `bash`). */
 function languageOf(info: string): string {
@@ -117,19 +146,6 @@ function renderCodeBlock(code: string, lang: string): string {
     `<pre><code class="hljs language-${escapeHtml(label)}">${highlight(code, lang)}</code></pre>\n`
   );
 }
-
-// Mermaid diagrams bypass the code-block path entirely: the fence rule leaves
-// a placeholder div carrying the percent-encoded source, and the async
-// post-render step in mermaid-render.ts swaps it for a sanitised SVG once the
-// bubble is idle. The value is encoded explicitly, so the attribute can never
-// break out of its quotes, however exotic the diagram source is.
-md.renderer.rules.fence = (tokens, idx) => {
-  const token = tokens[idx];
-  if (languageOf(token.info) === 'mermaid') {
-    return `<div class="mermaid" data-src="${encodeURIComponent(token.content)}"></div>\n`;
-  }
-  return renderCodeBlock(token.content, languageOf(token.info));
-};
 
 function decodeCode(payload: string): string {
   try {
@@ -192,6 +208,16 @@ export function sanitizeHtml(html: string): string {
 /** Render one assistant message body to sanitised HTML for `{@html}`. */
 export function renderMarkdown(src: string): string {
   return sanitizeHtml(md.render(src));
+}
+
+/**
+ * Render one user message body to sanitised HTML for `{@html}`. Same pipeline
+ * as `renderMarkdown`, but a lone newline is a hard line break (`breaks: true`),
+ * so the user bubble keeps the textarea's line breaks without `white-space:
+ * pre-wrap`.
+ */
+export function renderUserMarkdown(src: string): string {
+  return sanitizeHtml(mdUser.render(src));
 }
 
 /**
