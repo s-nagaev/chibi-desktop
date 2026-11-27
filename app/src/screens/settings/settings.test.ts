@@ -337,6 +337,9 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
       ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local', false)],
       ['OPENAICOMPATIBLE_LMSTUDIO_URL', kv('active', 'http://localhost:1234/v1', false)],
       ['ANTHROPICCOMPATIBLE_PROXY_API_KEY', kv('active', 'sk-ant', false)],
+      // URL-only orphan: no card claims it, so it must surface as an
+      // "Other keys" row instead of vanishing from the UI.
+      ['OPENAICOMPATIBLE_ORPHAN_URL', kv('active', 'http://localhost:9999/v1', false)],
       ['SOME_LEGACY_KEY', kv('active', 'legacy', false)],
       ['OPENAI_API_KEY', kv('active', 'sk-test')],
     ]);
@@ -348,7 +351,11 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     const other = q(el, '[data-testid="other-keys"]');
     expect(other).not.toBeNull();
     expect(other?.textContent).toContain('SOME_LEGACY_KEY');
+    // Orphan compat keys stay visible: no derived instance consumes them.
+    expect(other?.textContent).toContain('OPENAICOMPATIBLE_ORPHAN_URL');
+    // Consumed keys (name with a live API key) stay out of the card.
     expect(other?.textContent).not.toContain('OPENAICOMPATIBLE_LMSTUDIO_API_KEY');
+    expect(other?.textContent).not.toContain('OPENAICOMPATIBLE_LMSTUDIO_URL');
     expect(other?.textContent).not.toContain('ANTHROPICCOMPATIBLE_PROXY_API_KEY');
 
     unmount(instance);

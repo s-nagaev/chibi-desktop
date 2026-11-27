@@ -84,8 +84,11 @@ function parseCompat(live: CompatLiveKeys): ParsedCompat {
   return { byName };
 }
 
-/** Names with a live, non-empty API key under any prefix (managed names). */
-function managedNames(live: CompatLiveKeys): Set<string> {
+/**
+ * Names with a live, non-empty API key under any prefix. A name on this list
+ * is "managed": a derived instance consumes its compat keys.
+ */
+export function managedCompatNames(live: CompatLiveKeys): Set<string> {
   const names = new Set<string>();
   for (const [key, value] of Object.entries(live)) {
     if (value === '') continue;
@@ -93,6 +96,17 @@ function managedNames(live: CompatLiveKeys): Set<string> {
     if (match && match[3] === 'API_KEY') names.add(match[2].toUpperCase());
   }
   return names;
+}
+
+/**
+ * True when a compat key is consumed by a derived instance: its (uppercased)
+ * name carries a live, non-empty API key under any prefix. Only consumed keys
+ * are hidden from the "Other keys" card; URL-only orphan keys and commented-out
+ * compat keys stay visible there (no card claims them).
+ */
+export function isConsumedCompatKey(key: string, managed: ReadonlySet<string>): boolean {
+  const match = COMPAT_RE.exec(key);
+  return match !== null && managed.has(match[2].toUpperCase());
 }
 
 /**
@@ -152,7 +166,7 @@ export function projectCompatEdits(live: CompatLiveKeys, draft: readonly CompatI
       edits.push({ key, value });
     }
   }
-  const managed = managedNames(live);
+  const managed = managedCompatNames(live);
   for (const key of Object.keys(live)) {
     if (desired.has(key)) continue;
     const match = COMPAT_RE.exec(key);

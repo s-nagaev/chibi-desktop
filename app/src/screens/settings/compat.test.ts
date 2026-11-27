@@ -262,6 +262,50 @@ describe('SettingsModel compatible-instance integration', () => {
     expect(model.unknownValues).toEqual([['SOME_LEGACY_KEY', 'legacy']]);
   });
 
+  it('surfaces orphan and commented compat keys in other-keys while consumed keys stay hidden', async () => {
+    mock().respond(
+      'backend_settings_read',
+      snapshot([
+        ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+        ['OPENAICOMPATIBLE_LMSTUDIO_URL', kv('active', 'http://localhost:1234/v1')],
+        // URL-only orphan: no live API key for ORPHAN, so no card claims it.
+        ['OPENAICOMPATIBLE_ORPHAN_URL', kv('active', 'http://localhost:9999/v1')],
+        // Commented-out compat key of an unmanaged name: unclaimed too.
+        ['ANTHROPICCOMPATIBLE_OLD_API_KEY', kv('commented', 'sk-old')],
+        // Commented compat key of a managed name: the name is consumed, the
+        // key stays hidden along with the rest of the instance's keys.
+        ['ANTHROPICCOMPATIBLE_LMSTUDIO_API_KEY', kv('commented', 'sk-x')],
+        ['SOME_LEGACY_KEY', kv('active', 'legacy')],
+      ]),
+    );
+    const model = new SettingsModel();
+    await model.load();
+
+    expect(model.compatSaved).toEqual([instance('LMSTUDIO', 'openai', 'sk-local', 'http://localhost:1234/v1')]);
+    expect(model.unknownValues).toEqual([
+      ['OPENAICOMPATIBLE_ORPHAN_URL', 'http://localhost:9999/v1'],
+      ['ANTHROPICCOMPATIBLE_OLD_API_KEY', 'sk-old'],
+      ['SOME_LEGACY_KEY', 'legacy'],
+    ]);
+  });
+
+  it('treats a pure card reorder as unchanged (order-insensitive diff)', async () => {
+    mock().respond(
+      'backend_settings_read',
+      snapshot([
+        ['OPENAICOMPATIBLE_ALPHA_API_KEY', kv('active', 'k2')],
+        ['ANTHROPICCOMPATIBLE_ZETA_API_KEY', kv('active', 'k1')],
+      ]),
+    );
+    const model = new SettingsModel();
+    await model.load();
+
+    expect(model.compatSaved.map((i) => i.name)).toEqual(['ALPHA', 'ZETA']);
+    model.setCompatInstances([model.compatSaved[1], model.compatSaved[0]]);
+    expect(model.isCompatChanged()).toBe(false);
+    expect(model.changedCount).toBe(0);
+  });
+
   it('counts the instance list as one dirty unit and restores it on discard', async () => {
     mock().respond('backend_settings_read', snapshot(LM_KEYS));
     const model = new SettingsModel();

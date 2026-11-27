@@ -15,6 +15,8 @@ import type { KeyValueWire, SettingsSnapshot } from '../../transport/types';
 import {
   deriveCompatInstances,
   isCompatKey,
+  isConsumedCompatKey,
+  managedCompatNames,
   projectCompatEdits,
   type CompatInstance,
   type CompatLiveKeys,
@@ -133,9 +135,7 @@ export class SettingsModel {
     this.saved = { ...next };
     this.errors = {};
     this.adoptCompat(snap.values);
-    this.unknownValues = snap.values
-      .filter(([key]) => !defOf(key) && !isRetiredKey(key) && !isCompatKey(key))
-      .map(([key, kv]) => [key, kv.value ?? null]);
+    this.unknownValues = unknownOtherValues(snap.values, this.compatLive);
     this.conflictVisible = false;
     this.forceNextSave = false;
     this.loaded = true;
@@ -147,12 +147,8 @@ export class SettingsModel {
    * keys and reset both sides of the one-unit diff (fresh draft == saved).
    */
   private adoptCompat(values: [string, KeyValueWire][]): void {
-    const live: CompatLiveKeys = {};
-    for (const [key, kv] of values) {
-      if (kv.state === 'active' && isCompatKey(key)) live[key] = kv.value ?? '';
-    }
-    this.compatLive = live;
-    this.compatSaved = deriveCompatInstances(live);
+    this.compatLive = liveCompatKeys(values);
+    this.compatSaved = deriveCompatInstances(this.compatLive);
     this.compatDraft = this.compatSaved.map((instance) => ({ ...instance }));
   }
 
@@ -346,9 +342,7 @@ export class SettingsModel {
         // Re-derive from the saved snapshot: names round-trip uppercased, so
         // the fresh draft must adopt the persisted (uppercase) forms.
         this.adoptCompat(snap.values);
-        this.unknownValues = snap.values
-          .filter(([key]) => !defOf(key) && !isRetiredKey(key) && !isCompatKey(key))
-          .map(([key, kv]) => [key, kv.value ?? null]);
+        this.unknownValues = unknownOtherValues(snap.values, this.compatLive);
         this.refreshProviderOrder();
       } catch (err) {
         const cmd = asCmdError(err);
@@ -376,18 +370,39 @@ function sectionList() {
   return SECTIONS;
 }
 
-/** Order-sensitive equality of two instance lists (the one-unit diff). */
+/** Active compatible keys on disk, key → value (the projection base). */
+function liveCompatKeys(values: [string, KeyValueWire][]): CompatLiveKeys {
+  const live: CompatLiveKeys = {};
+  for (const [key, kv] of values) {
+    if (kv.state === 'active' && isCompatKey(key)) live[key] = kv.value ?? '';
+  }
+  return live;
+}
+
+/**
+ * "Other keys" rows: file keys the registry does not define, minus compat keys
+ * consumed by a derived instance (the key's name carries a live API key under
+ * any prefix). URL-only orphan keys and commented-out compat keys stay visible:
+ * no card claims them.
+ */
+function unknownOtherValues(
+  values: [string, KeyValueWire][],
+  live: CompatLiveKeys,
+): [string, string | null][] {
+  const managed = managedCompatNames(live);
+  return values
+    .filter(([key]) => !defOf(key) && !isRetiredKey(key) && !isConsumedCompatKey(key, managed))
+    .map(([key, kv]) => [key, kv.value ?? null]);
+}
+
+/** Order-insensitive equality of two instance lists (the one-unit diff). */
 function sameInstances(a: readonly CompatInstance[], b: readonly CompatInstance[]): boolean {
-  return (
-    a.length === b.length &&
-    a.every(
-      (instance, i) =>
-        instance.name === b[i].name &&
-        instance.type === b[i].type &&
-        instance.apiKey === b[i].apiKey &&
-        instance.url === b[i].url,
-    )
-  );
+  if (a.length !== b.length) return false;
+  const signature = (instance: CompatInstance) =>
+    `${instance.name}\u0000${instance.type}\u0000${instance.apiKey}\u0000${instance.url}`;
+  const left = a.map(signature).sort();
+  const right = b.map(signature).sort();
+  return left.every((value, i) => value === right[i]);
 }
 
 /** Map one wire KeyValueWire onto the draft value for its registry definition. */
