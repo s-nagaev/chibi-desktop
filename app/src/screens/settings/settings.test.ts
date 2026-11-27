@@ -4,7 +4,7 @@
  * dirty bar, validation block, conflict banner, save, restart modal, provider
  * filter, conditional reveal. No backend installed, no Tauri shell.
  */
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import SettingsScreen from '../SettingsScreen.svelte';
@@ -400,6 +400,10 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     (q(el, '[data-testid="compat-add"]') as HTMLButtonElement).click();
     flushSync();
     expect(q(el, '[data-testid="compat-card-1"]')).not.toBeNull();
+    // Regression (review issue 1): the new card is the last of a non-empty
+    // list, so focus must land on compat-name-1, not stay on the add button.
+    await tick();
+    expect(document.activeElement).toBe(q(el, '[data-testid="compat-name-1"]'));
     expect(q(el, '[data-testid="save-bar"]')?.classList.contains('visible')).toBe(true);
     expect(q(el, '[data-testid="dirty-count"]')?.textContent).toContain('1 changed');
 
@@ -435,7 +439,27 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
-  it('filters the provider keys live and shows the no-match note', async () => {
+  it('focuses the name field of the first card added to an empty compat list', async () => {
+    seedSnapshot([]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    expect(q(el, '[data-testid="compat-card-0"]')).toBeNull();
+
+    // Regression (review issue 1): with the list empty, the appended card sits
+    // at index 0 and its name field must receive the focus (the old code read
+    // the list length after the model update and targeted a missing index 1).
+    (q(el, '[data-testid="compat-add"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(q(el, '[data-testid="compat-card-0"]')).not.toBeNull();
+    await tick();
+    expect(document.activeElement).toBe(q(el, '[data-testid="compat-name-0"]'));
+    expect(document.activeElement).not.toBe(q(el, '[data-testid="compat-add"]'));
+
+    unmount(instance);
+  });
+
+it('filters the provider keys live and shows the no-match note', async () => {
     seedSnapshot([
       ['OPENAI_API_KEY', kv('active', 'sk-test')],
       ['GEMINI_API_KEY', kv('active', 'AIza-test')],

@@ -53,8 +53,9 @@
   }
 
   function addCard(): void {
+    const index = instances.length;
     model.setCompatInstances([...instances, { name: '', type: 'openai', apiKey: '', url: '' }]);
-    pendingFocus = instances.length;
+    pendingFocus = index;
   }
 
   function removeCard(index: number): void {
