@@ -332,6 +332,28 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('keeps compatible-provider keys out of the other-keys card', async () => {
+    seedSnapshot([
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local', false)],
+      ['OPENAICOMPATIBLE_LMSTUDIO_URL', kv('active', 'http://localhost:1234/v1', false)],
+      ['ANTHROPICCOMPATIBLE_PROXY_API_KEY', kv('active', 'sk-ant', false)],
+      ['SOME_LEGACY_KEY', kv('active', 'legacy', false)],
+      ['OPENAI_API_KEY', kv('active', 'sk-test')],
+    ]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    // Every instance would otherwise appear twice (editable card + stale
+    // read-only row); the compat keys belong to the compat section instead.
+    const other = q(el, '[data-testid="other-keys"]');
+    expect(other).not.toBeNull();
+    expect(other?.textContent).toContain('SOME_LEGACY_KEY');
+    expect(other?.textContent).not.toContain('OPENAICOMPATIBLE_LMSTUDIO_API_KEY');
+    expect(other?.textContent).not.toContain('ANTHROPICCOMPATIBLE_PROXY_API_KEY');
+
+    unmount(instance);
+  });
+
   it('filters the provider keys live and shows the no-match note', async () => {
     seedSnapshot([
       ['OPENAI_API_KEY', kv('active', 'sk-test')],
