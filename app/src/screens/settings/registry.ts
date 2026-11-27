@@ -26,6 +26,7 @@ export type KeyKind =
   | 'csv'
   | 'text'
   | 'app-enum'
+  | 'provider-combo'
   | 'compat-instances';
 
 export type AppEnumKey = 'chromaLocation' | 'storageMode';
@@ -129,13 +130,13 @@ export const SECTIONS: SectionDef[] = [
     searchable: true,
     desc: 'Which provider and model serve each capability, and how requests fail over when a provider is unavailable.',
     keys: [
-      { k: 'DEFAULT_PROVIDER', kind: 'str', def: '', ex: 'Melious', desc: 'Provider used when a request doesn\'t specify one.' },
+      { k: 'DEFAULT_PROVIDER', kind: 'provider-combo', def: '', ex: 'Melious', desc: 'Provider used when a request doesn\'t specify one.' },
       { k: 'DEFAULT_MODEL', kind: 'str', def: '', ex: 'glm-5.3', desc: 'Model used when a request doesn\'t specify one.' },
       { k: 'FAILOVER_CHAIN_MASTER', kind: 'enum-failover', def: 'auto', desc: 'Fallback chain for the master agent.', opts: ['auto', 'disabled'], ex: 'melious/glm-5.3, deepseek/deepseek-chat' },
       { k: 'FAILOVER_CHAIN_SUBAGENT', kind: 'enum-failover', def: 'auto', desc: 'Fallback chain for sub-agents.', opts: ['auto', 'disabled'], ex: 'deepseek/deepseek-chat' },
-      { k: 'STT_PROVIDER', kind: 'str', def: '', ex: 'OpenAI', desc: 'Provider for speech-to-text.' },
+      { k: 'STT_PROVIDER', kind: 'provider-combo', def: '', ex: 'OpenAI', desc: 'Provider for speech-to-text.' },
       { k: 'STT_MODEL', kind: 'str', def: '', ex: 'whisper-1', desc: 'Model for speech-to-text.' },
-      { k: 'TTS_PROVIDER', kind: 'str', def: '', ex: 'elevenlabs', desc: 'Provider for text-to-speech.' },
+      { k: 'TTS_PROVIDER', kind: 'provider-combo', def: '', ex: 'elevenlabs', desc: 'Provider for text-to-speech.' },
       { k: 'TTS_MODEL', kind: 'str', def: '', ex: 'eleven_multilingual_v2', desc: 'Model for text-to-speech.' },
       { k: 'TTS_VOICE', kind: 'str', def: '', ex: 'Rachel', desc: 'Voice used for text-to-speech.' },
       { k: 'VISION_PROVIDER', kind: 'str', def: '', ex: 'OpenAI', desc: 'Provider for image understanding.' },
@@ -282,6 +283,7 @@ export const BACKEND_ROWS = TOTAL_ROWS - APP_ROWS;
 export const KIND_LABEL: Partial<Record<KeyKind, string>> = {
   secret: 'secret',
   str: 'string',
+  'provider-combo': 'string',
   enum: 'enum',
   'enum-failover': 'enum',
   int: 'int',

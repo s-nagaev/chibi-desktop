@@ -628,4 +628,63 @@ it('filters the provider keys live and shows the no-match note', async () => {
 
     unmount(instance);
   });
+
+  it('renders routing provider combos with live instance options and a custom reveal', async () => {
+    seedSnapshot([
+      ['DEFAULT_PROVIDER', kv('active', 'melious')],
+      ['STT_PROVIDER', kv('active', 'my-gateway')],
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+    ]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    // The free-text routing inputs became combo selects.
+    const def = q(el, '[data-testid="control-DEFAULT_PROVIDER"]') as HTMLSelectElement;
+    expect(def.tagName).toBe('SELECT');
+    const defOptions = Array.from(def.options).map((o) => o.value);
+    expect(defOptions).toContain('melious');
+    expect(defOptions[defOptions.length - 1]).toBe('__custom__');
+    expect(def.value).toBe('melious');
+    expect(q(el, '[data-testid="custom-DEFAULT_PROVIDER"]')).toBeNull();
+
+    // A saved value that is neither built-in nor instance keeps its value in
+    // the custom reveal instead of being dropped.
+    const stt = q(el, '[data-testid="control-STT_PROVIDER"]') as HTMLSelectElement;
+    expect(stt.value).toBe('__custom__');
+    expect((q(el, '[data-testid="custom-STT_PROVIDER"]') as HTMLInputElement).value).toBe('my-gateway');
+
+    // Draft instances appear as "(custom)" options on every routing combo.
+    const tts = q(el, '[data-testid="control-TTS_PROVIDER"]') as HTMLSelectElement;
+    const ttsOptions = Array.from(tts.options);
+    expect(ttsOptions.map((o) => o.value)).toContain('LMSTUDIO');
+    expect(ttsOptions.find((o) => o.value === 'LMSTUDIO')?.textContent).toContain('(custom)');
+
+    // Selecting "custom…" clears a previously picked named option, reveals
+    // and focuses the input (mockup combo change handler).
+    def.value = '__custom__';
+    def.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect((q(el, '[data-testid="custom-DEFAULT_PROVIDER"]') as HTMLInputElement).value).toBe('');
+    expect(document.activeElement).toBe(q(el, '[data-testid="custom-DEFAULT_PROVIDER"]'));
+
+    // Picking a named option writes it and hides the reveal again.
+    def.value = 'openai';
+    def.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(def.value).toBe('openai');
+    expect(q(el, '[data-testid="custom-DEFAULT_PROVIDER"]')).toBeNull();
+
+    // The option list live-updates from the draft cards: a completed instance
+    // card shows up on the routing combos without a reload.
+    (q(el, '[data-testid="compat-add"]') as HTMLButtonElement).click();
+    flushSync();
+    (q(el, '[data-testid="compat-name-1"]') as HTMLInputElement).value = 'MYGATEWAY';
+    (q(el, '[data-testid="compat-name-1"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
+    (q(el, '[data-testid="compat-apikey-1"]') as HTMLInputElement).value = 'sk-x';
+    (q(el, '[data-testid="compat-apikey-1"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(Array.from(tts.options).map((o) => o.value)).toContain('MYGATEWAY');
+
+    unmount(instance);
+  });
 });

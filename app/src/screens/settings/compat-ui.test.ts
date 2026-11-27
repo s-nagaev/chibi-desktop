@@ -10,10 +10,14 @@ import { SettingsModel } from './model.svelte';
 import {
   BUILTIN_PROVIDER_NAMES,
   COMPAT_DEFAULT_URL,
+  CUSTOM_OPTION,
   compatChipText,
   compatFocusSelector,
+  comboOptionValues,
   filterInstances,
   instanceSearchText,
+  providerComboState,
+  validInstanceNames,
   validateCompatInstances,
 } from './compat-ui';
 import type { CompatInstance } from './compat';
@@ -121,6 +125,65 @@ describe('instance search + chips', () => {
   it('targets the focus jump at the blocked card field', () => {
     expect(compatFocusSelector(2, 'name')).toBe('[data-testid="compat-name-2"]');
     expect(compatFocusSelector(0, 'apiKey')).toBe('[data-testid="compat-apikey-0"]');
+  });
+});
+
+describe('routing provider combos (plan task 4, mockup fillComboOptions)', () => {
+  const cards = [
+    instance('LMSTUDIO', 'openai', 'sk-local'),
+    instance('PROXY', 'anthropic', 'sk-ant'),
+  ];
+
+  it('offers the built-ins plus registered draft instances, both types included', () => {
+    // STT/TTS combos intentionally include anthropic instances too (plan m8).
+    expect(comboOptionValues(cards)).toEqual([...BUILTIN_PROVIDER_NAMES, 'LMSTUDIO', 'PROXY']);
+    expect(comboOptionValues([])).toEqual([...BUILTIN_PROVIDER_NAMES]);
+  });
+
+  it('skips ignored, unnamed and keyless cards from the instance options', () => {
+    expect(
+      validInstanceNames([
+        instance('', 'openai', ''),
+        instance('NOKEY', 'openai', ''),
+        instance('OK', 'openai', 'k'),
+      ]),
+    ).toEqual(['OK']);
+  });
+
+  it('selects a named option for built-in and instance values, reveal hidden', () => {
+    expect(providerComboState('melious', cards)).toEqual({
+      selected: 'melious',
+      customValue: '',
+      showCustom: false,
+    });
+    expect(providerComboState('LMSTUDIO', cards)).toEqual({
+      selected: 'LMSTUDIO',
+      customValue: '',
+      showCustom: false,
+    });
+  });
+
+  it('falls back to the custom reveal (prefilled) for values outside the options', () => {
+    expect(providerComboState('my-gateway', cards)).toEqual({
+      selected: CUSTOM_OPTION,
+      customValue: 'my-gateway',
+      showCustom: true,
+    });
+    // Unset keys render as a custom reveal with an empty input (no named
+    // option picked), exactly like the mockup's combo over an empty value.
+    expect(providerComboState('', cards)).toEqual({
+      selected: CUSTOM_OPTION,
+      customValue: '',
+      showCustom: true,
+    });
+  });
+
+  it('drops a deleted instance back into the custom reveal with its bare name', () => {
+    expect(providerComboState('LMSTUDIO', [])).toEqual({
+      selected: CUSTOM_OPTION,
+      customValue: 'LMSTUDIO',
+      showCustom: true,
+    });
   });
 });
 

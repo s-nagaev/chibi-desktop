@@ -8,7 +8,7 @@
    * disk-conflict flow); app-level prefs go through the `appSettings` store
    * (`get_app_settings` / `set_app_settings`) and never touch the dotenv file.
    */
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
 
   import { router } from '../lib/router.svelte';
   import { connection } from '../stores/connection.svelte';
@@ -35,7 +35,16 @@
   } from './settings/registry';
   import { SettingsModel } from './settings/model.svelte';
   import CompatProviders from './settings/CompatProviders.svelte';
-  import { filterInstances, instanceIgnored, validateCompatInstances } from './settings/compat-ui';
+  import {
+    BUILTIN_PROVIDER_NAMES,
+    CUSTOM_OPTION,
+    comboOptionValues,
+    filterInstances,
+    instanceIgnored,
+    providerComboState,
+    validInstanceNames,
+    validateCompatInstances,
+  } from './settings/compat-ui';
 
   const model = new SettingsModel();
   let compatRef: ReturnType<typeof CompatProviders> | null = $state(null);
@@ -319,6 +328,24 @@
     } else {
       model.setKey(d.k, mode);
     }
+  }
+
+  /**
+   * Routing provider combo (mockup combo change handler): picking a named
+   * option writes it; picking "custom…" keeps the value in the free-text
+   * reveal (clearing it first when it was a named option) and focuses the
+   * input, so unset, hand-typed and deleted-instance names all survive.
+   */
+  function onProviderComboChange(d: KeyDef, value: string): void {
+    if (value !== CUSTOM_OPTION) {
+      model.setKey(d.k, value);
+      return;
+    }
+    const prev = String(model.draft[d.k] ?? '');
+    if (comboOptionValues(model.compatDraft).includes(prev)) model.setKey(d.k, '');
+    void tick().then(() => {
+      document.querySelector<HTMLElement>(`[data-testid="custom-${d.k}"]`)?.focus();
+    });
   }
 
   function toggleReveal(key: string): void {
@@ -920,6 +947,38 @@
                         value={String(model.draft[d.k] ?? '')}
                         oninput={(e) => setKey(d.k, e.currentTarget.value)}
                       ></textarea>
+                    {:else if d.kind === 'provider-combo'}
+                      {@const combo = providerComboState(String(model.draft[d.k] ?? ''), model.compatDraft)}
+                      <div class="inline-control">
+                        <select
+                          class="select"
+                          style="min-width:180px"
+                          aria-label={d.k}
+                          data-testid={`control-${d.k}`}
+                          value={combo.selected}
+                          onchange={(e) => onProviderComboChange(d, e.currentTarget.value)}
+                        >
+                          {#each BUILTIN_PROVIDER_NAMES as name (name)}
+                            <option value={name}>{name}</option>
+                          {/each}
+                          {#each validInstanceNames(model.compatDraft) as name}
+                            <option value={name}>{name} (custom)</option>
+                          {/each}
+                          <option value={CUSTOM_OPTION}>custom…</option>
+                        </select>
+                      </div>
+                      {#if combo.showCustom}
+                        <input
+                          class="text-input w-wide"
+                          type="text"
+                          spellcheck="false"
+                          placeholder={d.ex ? `provider name (e.g. ${d.ex})` : 'provider name'}
+                          aria-label={`${d.k} custom provider`}
+                          data-testid={`custom-${d.k}`}
+                          value={combo.customValue}
+                          oninput={(e) => setKey(d.k, e.currentTarget.value)}
+                        />
+                      {/if}
                     {:else}
                       <div class="inline-control">
                         <input

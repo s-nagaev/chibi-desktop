@@ -155,3 +155,52 @@ export function filterInstances(instances: readonly CompatInstance[], query: str
   });
   return out;
 }
+
+// -- routing provider combos (mockup fillComboOptions, plan task 4) ----------
+
+/** Sentinel option value of the "custom…" combo entry (mockup CUSTOM_OPTION). */
+export const CUSTOM_OPTION = '__custom__';
+
+/**
+ * Names the routing combos offer from the draft cards: non-ignored cards with
+ * both a name and an API key set (the mockup's validInstanceNames: an
+ * instance is only registered while its key is set). The backend registers
+ * the lowercased name, but routing lookup is case-insensitive, so the typed
+ * form is offered as-is (mockup keeps the typed casing for readability).
+ */
+export function validInstanceNames(instances: readonly CompatInstance[]): string[] {
+  return instances
+    .filter((inst) => !instanceIgnored(inst) && inst.name.trim() !== '' && inst.apiKey.trim() !== '')
+    .map((inst) => inst.name.trim());
+}
+
+/** All combo option values: the 31 built-ins plus the draft instance names. */
+export function comboOptionValues(instances: readonly CompatInstance[]): string[] {
+  return [...BUILTIN_PROVIDER_NAMES, ...validInstanceNames(instances)];
+}
+
+export interface ProviderComboState {
+  /** Value the select shows: a named option or the custom sentinel. */
+  selected: string;
+  /** Free-text value for the custom reveal (empty when hidden). */
+  customValue: string;
+  /** Whether the custom reveal is shown. */
+  showCustom: boolean;
+}
+
+/**
+ * Mockup fillComboOptions semantics for one routing key: a saved value that
+ * matches a built-in or draft instance selects that option; anything else
+ * (an unset key, a hand-typed name, the bare name of a deleted instance)
+ * selects "custom…" and keeps the value in the free-text reveal instead of
+ * dropping it.
+ */
+export function providerComboState(
+  current: string,
+  instances: readonly CompatInstance[],
+): ProviderComboState {
+  if (comboOptionValues(instances).includes(current)) {
+    return { selected: current, customValue: '', showCustom: false };
+  }
+  return { selected: CUSTOM_OPTION, customValue: current, showCustom: true };
+}
