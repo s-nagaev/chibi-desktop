@@ -34,7 +34,7 @@
   } from './settings/registry';
   import { SettingsModel } from './settings/model.svelte';
   import CompatProviders from './settings/CompatProviders.svelte';
-  import { validateCompatInstances } from './settings/compat-ui';
+  import { filterInstances, instanceIgnored, validateCompatInstances } from './settings/compat-ui';
 
   const model = new SettingsModel();
   let compatRef: ReturnType<typeof CompatProviders> | null = $state(null);
@@ -78,6 +78,7 @@
   }
 
   const providers = sectionById('providers') as SectionDef;
+  const compatSection = sectionById('compat') as SectionDef;
 
   const appDirty = $derived.by(() => {
     const s = appSettings.settings;
@@ -88,6 +89,10 @@
   const isDirty = $derived(dirtyCount > 0);
   const providerSetCount = $derived(providers.keys.filter((d) => model.isSet(d)).length);
   const providerDefCount = $derived(providers.keys.length - providerSetCount);
+  // Compatible-provider counts for the nav chip (mockup: "N instances · M
+  // configured" in the section header, N in the sidebar); fully-empty cards
+  // count nowhere.
+  const compatInstanceCount = $derived(model.compatDraft.filter((inst) => !instanceIgnored(inst)).length);
   const theme = $derived(appSettings.settings?.theme ?? DEFAULT_THEME);
   const backendState = $derived(connection.connection.state);
   const hasQuery = $derived(globalQuery.trim() !== '');
@@ -214,7 +219,28 @@
   }
 
   function visibleRowCount(section: SectionDef): number {
+    // The compat section matches like its cards do (mockup dataset.search:
+    // name + URL + type), not like a key list.
+    if (section.id === 'compat') return compatMatches() > 0 ? 1 : 0;
     return section.keys.filter((d) => !rowHidden(section, d)).length;
+  }
+
+  /**
+   * Compat-card matches under the active global query; everything matches
+   * while the query only hits the section's own key text or description.
+   */
+  function compatMatches(): number {
+    const q = globalQuery.trim().toLowerCase();
+    if (q === '') return compatInstanceCount;
+    const d = compatSection.keys[0];
+    if (d && `${d.k} ${d.desc}`.toLowerCase().includes(q)) return compatInstanceCount;
+    return filterInstances(model.compatDraft, globalQuery).length;
+  }
+
+  /** Sidebar count per section (mockup: the compat chip shows the instance count). */
+  function navCount(section: SectionDef): number {
+    if (section.id === 'compat') return hasQuery ? compatMatches() : compatInstanceCount;
+    return hasQuery ? visibleRowCount(section) : section.keys.length;
   }
 
   function providerVisibleCount(group: 'set' | 'default'): number {
@@ -495,7 +521,7 @@
           {#if globalQuery.trim() === '' || visibleRowCount(s) > 0}
             <button type="button" class="nav-link" class:active={activeNav === `sec-${s.id}`} onclick={() => scrollToSection(`sec-${s.id}`)}>
               <span>{s.title}</span>
-              <span class="nav-count">{hasQuery ? visibleRowCount(s) : s.keys.length}</span>
+              <span class="nav-count">{navCount(s)}</span>
             </button>
           {/if}
         {/each}
@@ -679,7 +705,15 @@
 
       <!-- ============ backend dotenv sections ============ -->
       {#each SECTIONS as s (s.id)}
-        {#if globalQuery.trim() === '' || visibleRowCount(s) > 0}
+        {#if s.id === 'compat'}
+          {#if globalQuery.trim() === '' || visibleRowCount(s) > 0}
+            <!-- SectionDef-driven mount (compatible-providers/plan.md task 3):
+                 the registry places the section right after Providers; the
+                 widget renders the whole section incl. its instance-count chip
+                 and the card filter (mockup renderCompat). -->
+            <CompatProviders bind:this={compatRef} model={model} />
+          {/if}
+        {:else if globalQuery.trim() === '' || visibleRowCount(s) > 0}
         <section class="section" id={`sec-${s.id}`} data-testid={`section-${s.id}`}>
           <div class="section-head">
             <div class="section-title-row">
@@ -917,11 +951,6 @@
             <div class="no-match" data-testid={`no-match-${s.id}`}>No keys match the filter.</div>
           {/if}
         </section>
-        {/if}
-        {#if s.id === 'providers'}
-          <!-- Standalone mount (compatible-providers/plan.md task 2); plan task 3
-               moves the widget behind the "compat" SectionDef. -->
-          <CompatProviders bind:this={compatRef} model={model} />
         {/if}
       {/each}
 

@@ -20,12 +20,17 @@
     validateCompatInstances,
   } from './compat-ui';
   import type { SettingsModel } from './model.svelte';
+  import { sectionById } from './registry';
 
   interface Props {
     model: SettingsModel;
   }
 
   let { model }: Props = $props();
+
+  // Title and description come from the registry SectionDef (plan task 3):
+  // the section shell is data-driven, the widget renders the section body.
+  const section = sectionById('compat');
 
   let query = $state('');
   let revealed = $state<Record<number, boolean>>({});
@@ -92,19 +97,13 @@
   }
 </script>
 
-<section class="section" data-testid="section-compat">
+<section class="section" id="sec-compat" data-testid="section-compat">
   <div class="section-head">
     <div class="section-title-row">
-      <span class="section-title">Compatible providers</span>
-      <span class="section-count" data-testid="compat-count">{instanceCount} instances · {configuredCount} configured</span>
+      <span class="section-title">{section?.title}</span>
+      <span class="section-count" data-testid="count-compat">{instanceCount} instances · {configuredCount} configured</span>
     </div>
-    <p class="section-desc">
-      Self-hosted or gateway instances registered from environment variables:
-      OPENAICOMPATIBLE_&lt;NAME&gt;_API_KEY / _URL (chat, speech-to-text and text-to-speech) and
-      ANTHROPICCOMPATIBLE_&lt;NAME&gt;_API_KEY / _URL (chat only). An instance is registered only while
-      its API key is set. A name colliding with a built-in provider is silently skipped by the
-      backend on startup.
-    </p>
+    <p class="section-desc">{section?.desc}</p>
     <div class="search-wrap">
       <svg width="12" height="12" viewBox="0 0 14 14" fill="none" aria-hidden="true"><circle cx="6" cy="6" r="4.2" stroke="currentColor" stroke-width="1.3"/><path d="M9.2 9.2l3 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
       <input

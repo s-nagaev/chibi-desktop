@@ -57,6 +57,22 @@ export interface SectionDef {
   keys: KeyDef[];
 }
 
+/**
+ * The "Compatible providers" repeatable-group row (compatible-providers/plan.md,
+ * task 2): the instances are derived from OPENAICOMPATIBLE_/ANTHROPICCOMPATIBLE_
+ * env keys (see compat.ts) and rendered as cards by CompatProviders.svelte, so
+ * this row is a group placeholder, not a scalar dotenv key. It carries the
+ * `compat` section in SECTIONS below (plan task 3); its draft value always
+ * equals the shipped default, so it never enters the changed-keys diff and is
+ * never written to the file.
+ */
+export const compatInstancesDef: KeyDef = {
+  k: 'COMPATIBLE_INSTANCES',
+  kind: 'compat-instances',
+  def: '',
+  desc: 'Dynamic provider instances derived from OPENAICOMPATIBLE_/ANTHROPICCOMPATIBLE_ env keys; edited as instance cards, not as this placeholder row.',
+};
+
 export const SECTIONS: SectionDef[] = [
   {
     id: 'providers',
@@ -98,6 +114,12 @@ export const SECTIONS: SectionDef[] = [
       { k: 'SUNO_API_ORG_API_KEY', kind: 'secret', def: '', desc: 'Suno music generation via sunoapi.org (unofficial API).' },
       { k: 'ELEVEN_LABS_API_KEY', kind: 'secret', def: '', desc: 'ElevenLabs text-to-speech.' },
     ],
+  },
+  {
+    id: 'compat',
+    title: 'Compatible providers',
+    desc: 'Self-hosted or gateway instances registered from environment variables: OPENAICOMPATIBLE_<NAME>_API_KEY / _URL (chat, speech-to-text and text-to-speech) and ANTHROPICCOMPATIBLE_<NAME>_API_KEY / _URL (chat only). An instance is registered only while its API key is set. A name colliding with a built-in provider is silently skipped by the backend on startup.',
+    keys: [compatInstancesDef],
   },
   {
     id: 'routing',
@@ -249,21 +271,6 @@ export const SECTIONS: SectionDef[] = [
     ],
   },
 ];
-
-/**
- * The "Compatible providers" repeatable-group row (compatible-providers/plan.md,
- * task 2). The instances are derived from OPENAICOMPATIBLE_/ANTHROPICCOMPATIBLE_
- * env keys (see compat.ts) and rendered as cards by CompatProviders.svelte, so
- * this row is a group placeholder, not a scalar key. It is deliberately NOT in
- * SECTIONS yet: plan task 3 inserts the "compat" SectionDef at the mockup
- * position (right after "providers") carrying this definition.
- */
-export const compatInstancesDef: KeyDef = {
-  k: 'COMPATIBLE_INSTANCES',
-  kind: 'compat-instances',
-  def: '',
-  desc: 'Dynamic provider instances derived from OPENAICOMPATIBLE_/ANTHROPICCOMPATIBLE_ env keys; edited as instance cards, not as this placeholder row.',
-};
 
 export const TOTAL_ROWS = SECTIONS.reduce((n, s) => n + s.keys.length, 0);
 export const APP_ROWS = SECTIONS.reduce((n, s) => n + s.keys.filter((d) => d.app).length, 0);

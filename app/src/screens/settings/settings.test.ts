@@ -91,7 +91,7 @@ beforeEach(() => {
 });
 
 describe('SettingsScreen (UI-level, over MockTransport)', () => {
-  it('loads the snapshot and renders the 10 backend sections with counts and app cards', async () => {
+  it('loads the snapshot and renders the 11 backend sections with counts and app cards', async () => {
     seedSnapshot([
       ['OPENAI_API_KEY', kv('active', 'sk-test')],
       ['TEMPERATURE', kv('active', '1.0')],
@@ -101,6 +101,7 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
 
     for (const id of [
       'providers',
+      'compat',
       'routing',
       'behavior',
       'capabilities',
@@ -112,10 +113,22 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
       'advanced',
     ]) {
       expect(q(el, `[data-testid="section-${id}"]`)).not.toBeNull();
-      expect(q(el, `[data-testid="count-${id}"]`)?.textContent).toContain('keys ·');
+      // The compat chip follows the mockup's instance format, not "keys ·".
+      if (id !== 'compat') expect(q(el, `[data-testid="count-${id}"]`)?.textContent).toContain('keys ·');
     }
-    // Sidebar nav carries the 10 backend sections.
-    expect(el.querySelectorAll('.settings-nav .nav-link').length).toBe(13);
+    // The compat section sits at the mockup position: right after Providers,
+    // not appended last.
+    expect(q(el, '[data-testid="section-compat"]')?.previousElementSibling).toBe(
+      q(el, '[data-testid="section-providers"]'),
+    );
+    // Sidebar nav carries the 11 backend sections.
+    expect(el.querySelectorAll('.settings-nav .nav-link').length).toBe(14);
+    // The compat nav chip counts instances, not registry rows.
+    const navLinks = [...el.querySelectorAll('.settings-nav .nav-link')];
+    const compatNav = navLinks.find((b) => b.textContent?.includes('Compatible providers'));
+    expect(compatNav?.querySelector('.nav-count')?.textContent).toBe('0');
+    // Empty draft: the section header chip shows the mockup's zero state.
+    expect(q(el, '[data-testid="count-compat"]')?.textContent).toContain('0 instances · 0 configured');
 
     // The seeded key is marked "set"; TEMPERATURE at its default is not.
     const openaiRow = q(el, '[data-testid="row-OPENAI_API_KEY"]');
@@ -379,7 +392,7 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
 
     // The standalone section renders the derived card with its env-key chips.
     expect(q(el, '[data-testid="section-compat"]')).not.toBeNull();
-    expect(q(el, '[data-testid="compat-count"]')?.textContent).toContain('1 instances · 1 configured');
+    expect(q(el, '[data-testid="count-compat"]')?.textContent).toContain('1 instances · 1 configured');
     expect((q(el, '[data-testid="compat-name-0"]') as HTMLInputElement).value).toBe('LMSTUDIO');
     expect(q(el, '[data-testid="compat-chip-0-apikey"]')?.textContent).toBe('OPENAICOMPATIBLE_LMSTUDIO_API_KEY');
     expect(q(el, '[data-testid="compat-chip-0-url"]')?.textContent).toBe('OPENAICOMPATIBLE_LMSTUDIO_URL');
