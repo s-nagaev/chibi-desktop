@@ -155,11 +155,112 @@ a:hover { text-decoration: underline; }
 .dot-ok   { background: var(--success); box-shadow: 0 0 6px var(--ok-glow); }
 .dot-warn { background: var(--warning); }
 .dot-err  { background: var(--danger); }
+.dot-run  { background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
 .dot-pulse { animation: pulse 2s ease-in-out infinite; }
 
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50%      { opacity: 0.35; }
+}
+
+/* ---------- Tool-call and thoughts blocks ---------- */
+/* Rendered outside the sanitised markdown island (and outside `.md`), so the
+   `.md details` framing rule never touches them. Tokens are the shared theme
+   set: panels on --bg-panel, body on --bg-code, accent for the call name. */
+.tool-call {
+  margin: var(--sp-3) 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+.tool-call summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 8px 12px;
+  cursor: pointer;
+  list-style: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  user-select: none;
+}
+.tool-call summary::-webkit-details-marker { display: none; }
+.tool-call summary:hover { background: var(--bg-elevated); }
+.tool-call summary .chev {
+  transition: transform 0.15s ease;
+  color: var(--text-faint);
+  line-height: 0;
+}
+.tool-call[open] summary .chev { transform: rotate(90deg); }
+.tool-call .tool-name { color: var(--accent-text); font-weight: 600; }
+.tool-call .tool-args {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-call .tool-out {
+  padding: var(--sp-3) var(--sp-4);
+  border-top: 1px solid var(--border);
+  background: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+  color: var(--text-muted);
+  max-height: 200px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Model thoughts: visually quieter than a tool call (transparent panel, no
+   accent) so reasoning reads as secondary to the answer and the tool calls. */
+.thoughts {
+  margin: var(--sp-3) 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: transparent;
+  overflow: hidden;
+}
+.thoughts summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 6px 12px;
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  user-select: none;
+}
+.thoughts summary::-webkit-details-marker { display: none; }
+.thoughts summary:hover { background: var(--bg-panel); }
+.thoughts summary .chev {
+  transition: transform 0.15s ease;
+  color: var(--text-faint);
+  line-height: 0;
+}
+.thoughts[open] summary .chev { transform: rotate(90deg); }
+.thoughts .thoughts-label { font-weight: 600; color: var(--text-muted); }
+.thoughts .thoughts-hint {
+  font-style: italic;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.thoughts .thoughts-body {
+  padding: var(--sp-2) var(--sp-4) var(--sp-3);
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  font-style: italic;
+  color: var(--text-faint);
+  max-height: 160px;
+  overflow-y: auto;
+  white-space: pre-wrap;
 }
 
 /* ---------- Code & syntax highlighting (hand-rolled) ---------- */

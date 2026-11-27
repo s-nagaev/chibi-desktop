@@ -20,6 +20,7 @@ import {
   EVENT_RESULT,
   EVENT_STATUS,
   EVENT_THREAD_RENAMED,
+  EVENT_TOOL_EVENT,
   asCmdError,
 } from '../../transport/types';
 import type {
@@ -31,6 +32,7 @@ import type {
   StoredMessage,
   StoredThread,
   ThreadRenamedEvent,
+  ToolEventEvent,
   UsageWire,
 } from '../../transport/types';
 
@@ -47,9 +49,40 @@ export interface ChatMessage {
   /** In flight when the connection dropped (§9.2); never reached terminal. */
   lost: boolean;
   requestId?: string;
+  /**
+   * Model reasoning from the terminal `result`/`message` frame (there is no
+   * incremental thoughts frame): terminal-only, so it stays empty while the
+   * answer streams and lands in one piece.
+   */
+  thoughts?: string;
+  /**
+   * Foreground tool calls of this turn (`tool_event` start/end), in arrival
+   * order. Turn-scoped live state: never persisted (gated on the bridge's
+   * `toolEvents` opt-in).
+   */
+  toolCalls?: ToolCall[];
+}
+
+/** One foreground tool call of a turn (`tool_event` lifecycle). */
+export interface ToolCall {
+  /** Stable list key: a request id may repeat across turns, the sequence not. */
+  id: string;
+  name: string;
+  args?: unknown;
+  /** `end` phase outcome; absent while the call is still running. */
+  ok?: boolean;
+  resultPreview?: string;
+  /** No `end` phase seen yet: the summary dot pulses. */
+  running: boolean;
 }
 
 export interface SubagentRow {
+  /**
+   * Per-instance subagent id (task-2 `agent_event.id`), the grouping key that
+   * keeps two same-named concurrent subagents distinct. Absent on an older
+   * backend that omits the field, in which case the name is the only key.
+   */
+  id?: string;
   name: string;
   state: 'running' | 'done';
 }
@@ -142,6 +175,13 @@ export class ChatState {
   /** Finished subagents of the current turn; survives row eviction. */
   private subagentDone = 0;
 
+  // Tool-call visibility (§8.2): gated on `capabilities.toolEvents` exactly
+  // like the subagent panel, so a backend that never emits `tool_event` keeps
+  // the feature inert (no listener, no rows).
+  toolEventsEnabled = $state(false);
+  /** Monotonic key source for tool-call list entries. */
+  private toolCallSeq = 0;
+
   // Lost requests (§9.2): marked on `disconnected`, re-submit as offer only.
   lostCount = $state(0);
   lostPrompt = $state<string | null>(null);
@@ -149,9 +189,13 @@ export class ChatState {
   private pending = new Map<string, PendingEntry>();
   /** Deltas that raced ahead of the `send_request` ack. */
   private orphanDeltas = new Map<string, string[]>();
+  /** Tool events that raced ahead of the `send_request` ack. */
+  private orphanToolEvents = new Map<string, ToolEventEvent[]>();
   private unlisten: (() => void)[] = [];
   /** The live `agent_event` subscription, present only while gated on. */
   private agentEventUnlisten: (() => void) | null = null;
+  /** The live `tool_event` subscription, present only while gated on. */
+  private toolEventUnlisten: (() => void) | null = null;
   private modelsFetching = false;
   /**
    * The default preselect is a one-shot per new chat: consumed by the first
@@ -189,6 +233,7 @@ export class ChatState {
     for (const off of this.unlisten) off();
     this.unlisten = [];
     this.agentEventUnlisten = null;
+    this.toolEventUnlisten = null;
   }
 
   // ------------------------------------------------------------------
@@ -220,10 +265,35 @@ export class ChatState {
   }
 
   /**
-   * Subagent gate (§8.1): the ready info is the single capability source.
-   * Turning the gate off detaches the `agent_event` listener, so an
-   * unsupported backend leaves the feature with no listeners and no DOM.
+   * The tool call currently running in the newest in-flight turn, for the
+   * activity line: the latest still-open entry of the last streaming
+   * assistant message, or null when no tool is open (the line then falls back
+   * to the honest status/subagent text). Honest by construction — it only
+   * reports `tool_event` data, never an invented name.
    */
+  get activeTool(): { name: string; args?: unknown } | null {
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const message = this.messages[i];
+      if (!message.streaming) continue;
+      const calls = message.toolCalls ?? [];
+      for (let j = calls.length - 1; j >= 0; j--) {
+        if (calls[j].running) return { name: calls[j].name, args: calls[j].args };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * Gate the optional event families on the ready handshake. The ready info
+   * is the single capability source; turning a gate off detaches its listener,
+   * so an unsupported backend leaves the feature with no listeners and no DOM.
+   */
+  private applyCapabilities(ready: ReadyInfo | null | undefined): void {
+    this.applySubagentCapability(ready);
+    this.applyToolEventCapability(ready);
+  }
+
   private applySubagentCapability(ready: ReadyInfo | null | undefined): void {
     const enabled = ready?.subagents === true;
     this.subagentsEnabled = enabled;
@@ -234,6 +304,19 @@ export class ChatState {
       this.agentEventUnlisten();
       this.unlisten = this.unlisten.filter((off) => off !== this.agentEventUnlisten);
       this.agentEventUnlisten = null;
+    }
+  }
+
+  private applyToolEventCapability(ready: ReadyInfo | null | undefined): void {
+    const enabled = ready?.toolEvents === true;
+    this.toolEventsEnabled = enabled;
+    if (enabled && this.toolEventUnlisten === null) {
+      this.unlisten.push(this.client.on(EVENT_TOOL_EVENT, (e) => this.onToolEvent(e)));
+      this.toolEventUnlisten = this.unlisten[this.unlisten.length - 1];
+    } else if (!enabled && this.toolEventUnlisten !== null) {
+      this.toolEventUnlisten();
+      this.unlisten = this.unlisten.filter((off) => off !== this.toolEventUnlisten);
+      this.toolEventUnlisten = null;
     }
   }
 
@@ -269,6 +352,7 @@ export class ChatState {
       model: m.model ?? undefined,
       streaming: false,
       lost: false,
+      thoughts: m.thoughts ?? undefined,
     }));
     this.model = stored.lastModel ?? undefined;
     this.cwd = null;
@@ -336,7 +420,7 @@ export class ChatState {
     this.modelsFetching = true;
     try {
       const ready: ReadyInfo | null = await this.client.invoke('get_ready_info');
-      this.applySubagentCapability(ready);
+      this.applyCapabilities(ready);
       if (ready?.models !== true) {
         this.models = [];
         this.modelsLoaded = true;
@@ -431,6 +515,12 @@ export class ChatState {
     if (early) {
       assistantRef.content += early.join('');
       this.orphanDeltas.delete(ack.requestId);
+    }
+    // Tool events that raced the ack replay in arrival order.
+    const earlyTools = this.orphanToolEvents.get(ack.requestId);
+    if (earlyTools) {
+      for (const event of earlyTools) this.applyToolEvent(assistantRef, event);
+      this.orphanToolEvents.delete(ack.requestId);
     }
   }
 
@@ -668,12 +758,15 @@ export class ChatState {
     content: string;
     model?: string;
     usage?: UsageWire;
+    thoughts?: string;
   }): void {
     if (event.threadId !== this.threadId) return;
     const found = this.entry(event.requestId);
     if (!found) return;
     found.message.content = event.content;
     found.message.model = event.model;
+    // Terminal-only: thoughts never stream, they arrive whole with the result.
+    found.message.thoughts = event.thoughts;
     // The result frame names the model the backend actually ran, which is the
     // id the selector shows: keep the single id space (and `lastModel`) in it.
     if (event.model !== undefined) this.model = event.model;
@@ -716,6 +809,7 @@ export class ChatState {
     threadId?: string;
     content: string;
     model?: string;
+    thoughts?: string;
   }): void {
     if (event.threadId !== undefined && event.threadId !== this.threadId) return;
     this.messages.push({
@@ -726,6 +820,7 @@ export class ChatState {
       model: event.model,
       streaming: false,
       lost: false,
+      thoughts: event.thoughts,
     });
     void this.save();
   }
@@ -737,46 +832,139 @@ export class ChatState {
     // subagent activity after the result frame sealed the request (the
     // Python stdio runner emits it with name=None, force=True).
     if (event.name === undefined && event.active === 0) {
-      for (const row of this.subagentRows) {
-        if (row.state === 'running') {
-          row.state = 'done';
-          this.subagentDone++;
-        }
-      }
+      this.retireAllRunningRows();
       return;
     }
     const name = event.name ?? 'subagent';
     if (event.event === 'started') {
       this.subagentStarted++;
       this.subagentTotal = event.total ?? this.subagentTotal;
-      const row = this.subagentRows.find((r) => r.name === name);
-      if (row) row.state = 'running';
-      else {
-        this.subagentRows.push({ name, state: 'running' });
+      this.startSubagentRow(event.id, name);
+      return;
+    }
+    if (event.event === 'finished') {
+      this.finishSubagentRow(event.id, name);
+      // A zero-active finished retires every row still running.
+      if (event.active === 0) this.retireAllRunningRows();
+    }
+  }
+
+  /**
+   * One row per `started`. With the per-instance `id` (task-2 backends) the
+   * row is keyed by it, so two same-named concurrent subagents stay distinct;
+   * without one (older backends) the name is the only key available and a
+   * repeat start re-opens that row instead of duplicating it.
+   */
+  private startSubagentRow(id: string | undefined, name: string): void {
+    if (id !== undefined) {
+      const existing = this.subagentRows.find((r) => r.id === id);
+      if (existing) {
+        existing.state = 'running';
+      } else {
+        this.subagentRows.push({ id, name, state: 'running' });
         this.trimSubagentRows();
       }
       return;
     }
-    if (event.event === 'finished') {
-      const row = this.subagentRows.find((r) => r.name === name);
-      if (row) {
-        if (row.state === 'running') this.subagentDone++;
+    const row = this.subagentRows.find((r) => r.name === name);
+    if (row) {
+      row.state = 'running';
+    } else {
+      this.subagentRows.push({ name, state: 'running' });
+      this.trimSubagentRows();
+    }
+  }
+
+  /**
+   * Retire a finished row: id-matched first, otherwise the OLDEST still-running
+   * row with that name (the name fallback for an older backend whose `finished`
+   * frame omits the id). An unmatched finish is still recorded as a done row
+   * rather than dropped.
+   */
+  private finishSubagentRow(id: string | undefined, name: string): void {
+    let index = -1;
+    if (id !== undefined) {
+      index = this.subagentRows.findIndex((r) => r.id === id);
+    } else {
+      index = this.subagentRows.findIndex((r) => r.name === name && r.state === 'running');
+      if (index === -1) index = this.subagentRows.findIndex((r) => r.name === name);
+    }
+    if (index !== -1) {
+      const row = this.subagentRows[index];
+      if (row.state === 'running') this.subagentDone++;
+      row.state = 'done';
+      return;
+    }
+    this.subagentRows.push(id !== undefined ? { id, name, state: 'done' } : { name, state: 'done' });
+    this.subagentDone++;
+    this.trimSubagentRows();
+  }
+
+  /** The authoritative zero-active retire: every running row becomes done. */
+  private retireAllRunningRows(): void {
+    for (const row of this.subagentRows) {
+      if (row.state === 'running') {
         row.state = 'done';
-      } else {
-        this.subagentRows.push({ name, state: 'done' });
         this.subagentDone++;
-        this.trimSubagentRows();
-      }
-      // A zero-active finished retires every row still running.
-      if (event.active === 0) {
-        for (const r of this.subagentRows) {
-          if (r.state === 'running') {
-            r.state = 'done';
-            this.subagentDone++;
-          }
-        }
       }
     }
+  }
+
+  /**
+   * Foreground tool-call lifecycle (`backend://tool_event`): `start` opens a
+   * running entry on the request's assistant message, `end` closes the newest
+   * still-running entry with the same name (the main agent loop runs one
+   * foreground tool at a time), or records the outcome alone when its start was
+   * lost. A tool event can race ahead of the `send_request` ack exactly like a
+   * delta, so it is parked until the request entry appears.
+   */
+  private onToolEvent(event: ToolEventEvent): void {
+    if (event.threadId !== this.threadId) return;
+    const found = this.entry(event.requestId);
+    if (!found) {
+      const stash = this.orphanToolEvents.get(event.requestId) ?? [];
+      stash.push(event);
+      this.orphanToolEvents.set(event.requestId, stash);
+      return;
+    }
+    this.applyToolEvent(found.message, event);
+  }
+
+  private applyToolEvent(message: ChatMessage, event: ToolEventEvent): void {
+    // Reassign the whole list rather than mutating through a `??=` value: an
+    // assignment expression on a `$state` property yields the raw array, and
+    // pushing into it bypasses the proxy (Svelte's `assignment_value_stale`).
+    const calls = message.toolCalls ? [...message.toolCalls] : [];
+    if (event.phase === 'start') {
+      calls.push({
+        id: `${event.requestId}:${this.toolCallSeq++}`,
+        name: event.name,
+        args: event.args,
+        running: true,
+      });
+      message.toolCalls = calls;
+      return;
+    }
+    for (let i = calls.length - 1; i >= 0; i--) {
+      if (calls[i].running && calls[i].name === event.name) {
+        calls[i] = {
+          ...calls[i],
+          ok: event.ok ?? true,
+          resultPreview: event.resultPreview,
+          running: false,
+        };
+        message.toolCalls = calls;
+        return;
+      }
+    }
+    calls.push({
+      id: `${event.requestId}:${this.toolCallSeq++}`,
+      name: event.name,
+      ok: event.ok ?? true,
+      resultPreview: event.resultPreview,
+      running: false,
+    });
+    message.toolCalls = calls;
   }
 
   /** Enforce the bounded list: oldest finished rows go first. */
@@ -802,6 +990,7 @@ export class ChatState {
     this.lostPrompt = entries[entries.length - 1].prompt;
     this.pending.clear();
     this.orphanDeltas.clear();
+    this.orphanToolEvents.clear();
     this.syncInFlight();
   }
 
@@ -826,9 +1015,9 @@ export class ChatState {
 
   /** The catalog became available after the first attempt missed it. */
   private onReady(event: ReadyInfo): void {
-    // A fresh handshake re-advertises everything: re-apply the subagent gate
+    // A fresh handshake re-advertises everything: re-apply the optional gates
     // even when the catalog was already loaded.
-    this.applySubagentCapability(event);
+    this.applyCapabilities(event);
     if (event.models && this.models.length === 0) void this.refreshModels();
   }
 
@@ -839,6 +1028,7 @@ export class ChatState {
   private resetRequestState(): void {
     this.pending.clear();
     this.orphanDeltas.clear();
+    this.orphanToolEvents.clear();
     this.inFlight = false;
     this.subagentRows = [];
     this.subagentTotal = 0;
@@ -867,7 +1057,7 @@ export class ChatState {
       createdAt: message.createdAt,
       model: message.model ?? null,
       provider: null,
-      thoughts: null,
+      thoughts: message.thoughts ?? null,
       usage: null,
     };
   }

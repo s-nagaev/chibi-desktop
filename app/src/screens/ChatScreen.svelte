@@ -15,6 +15,7 @@
   import type { ChatMessage } from './chat/state.svelte';
   import SubagentPanel from './chat/SubagentPanel.svelte';
   import Composer from './chat/Composer.svelte';
+  import { formatToolArgs } from './chat/toolArgs';
 
   const chat = new ChatState();
 
@@ -29,11 +30,23 @@
   // Backend-advertised slash commands (detection, not assumption, §3.3).
   const advertised = $derived(connection.ready?.commands ?? []);
 
-  // Master-activity v1 slot (§8.3): honest signals only — no fake tool names.
-  const activity = $derived.by(() => {
+  /**
+   * Master-activity v1 slot (§8.3): the primary source is the latest open
+   * `tool_event` start (name + formatted args); the honest status/subagent
+   * text is the fallback when no tool is running. No fake names — the line
+   * only ever reports what the stream actually delivered.
+   */
+  type Activity = { kind: 'tool'; name: string; args: string } | { kind: 'status'; text: string };
+
+  const activity = $derived.by<Activity | null>(() => {
     if (!chat.inFlight) return null;
+    const tool = chat.activeTool;
+    if (tool) return { kind: 'tool', name: tool.name, args: formatToolArgs(tool.args) };
     const running = chat.subagentSummary.running;
-    return running > 0 ? `Generating \u00b7 ${running} subagents running` : 'Generating\u2026';
+    return {
+      kind: 'status',
+      text: running > 0 ? `Generating \u00b7 ${running} subagents running` : 'Generating\u2026',
+    };
   });
 
   let conversation: HTMLElement | undefined = $state();
@@ -187,7 +200,15 @@
       {#if activity}
         <div class="activity-line" aria-live="polite" data-testid="activity-line">
           <span class="activity-dot" aria-hidden="true"></span>
-          <span>{activity}</span>
+          {#if activity.kind === 'tool'}
+            <span>Running tool:</span>
+            <b data-testid="activity-tool">{activity.name}</b>
+            {#if activity.args}
+              <span class="activity-arg">{activity.args}</span>
+            {/if}
+          {:else}
+            <span>{activity.text}</span>
+          {/if}
         </div>
       {/if}
       <Composer {chat} {advertised} models={chat.models} />
@@ -329,6 +350,17 @@
     background: var(--accent);
     flex: none;
     animation: activity-pulse 1.6s ease-in-out infinite;
+  }
+
+  .activity-line b {
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+
+  .activity-line .activity-arg {
+    color: var(--text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   @keyframes activity-pulse {
