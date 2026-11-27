@@ -143,7 +143,7 @@ pub struct AgentEventUpdate {
 /// Foreground tool-call lifecycle delivered out-of-band from a `tool_event`
 /// frame (opt-in via `capabilities.tool_events` at handshake). Request-
 /// scoped like [`AgentEventUpdate`]: it correlates to the request whose turn
-/// is running, yet is NON-terminal — it must never resolve or consume a
+/// is running, yet is NON-terminal, so it must never resolve or consume a
 /// request's final-outcome receiver. `args` (start only), `ok` (end only) and
 /// `result_preview` (end only) are carried verbatim; the backend already
 /// capped `args`/`result_preview` at 2000 chars (`args` may be the explicit
@@ -1410,7 +1410,7 @@ async fn dispatch_frame(
         }
         // Foreground tool-call lifecycle: fan out to the tool-event channel
         // and leave the request's pending entry (and its final-outcome
-        // receiver) strictly untouched — the frame is NON-terminal and must
+        // receiver) strictly untouched: the frame is NON-terminal and must
         // never end the request. `args`/`ok`/`result_preview` travel verbatim
         // (already capped by the backend).
         ServerMessage::ToolEvent {
@@ -2045,7 +2045,7 @@ mod tests {
     /// Non-terminal lifecycle: a `tool_event` frame fans out to the
     /// tool-event channel (args on start, ok + result_preview on end, each
     /// carried verbatim) but must NEVER resolve the request's pending
-    /// final-outcome receiver — the pending entry survives the dispatch.
+    /// final-outcome receiver: the pending entry survives the dispatch.
     #[tokio::test]
     async fn tool_event_dispatch_never_resolves_pending() {
         let (status_tx, _status_rx) = broadcast::channel(4);

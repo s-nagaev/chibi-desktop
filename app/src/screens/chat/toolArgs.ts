@@ -2,7 +2,7 @@
  * Display formatter for tool-call arguments (`tool_event` `args`). Display
  * only: the value is never parsed for behavior or executed. It renders the
  * one-line summary in the tool-call header, so the output is deliberately
- * bounded — short scalar values stay whole, long strings are truncated with an
+ * bounded: short scalar values stay whole, long strings are truncated with an
  * ellipsis, an object with more than three keys shows its first two plus a
  * "+N more" tail, and the backend's oversize marker (`{ "_truncated": true }`)
  * renders as "(truncated)".

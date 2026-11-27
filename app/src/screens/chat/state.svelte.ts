@@ -268,7 +268,7 @@ export class ChatState {
    * The tool call currently running in the newest in-flight turn, for the
    * activity line: the latest still-open entry of the last streaming
    * assistant message, or null when no tool is open (the line then falls back
-   * to the honest status/subagent text). Honest by construction — it only
+   * to the honest status/subagent text). Honest by construction: it only
    * reports `tool_event` data, never an invented name.
    */
   get activeTool(): { name: string; args?: unknown } | null {

@@ -33,7 +33,7 @@
   /**
    * Master-activity v1 slot (§8.3): the primary source is the latest open
    * `tool_event` start (name + formatted args); the honest status/subagent
-   * text is the fallback when no tool is running. No fake names — the line
+   * text is the fallback when no tool is running. No fake names: the line
    * only ever reports what the stream actually delivered.
    */
   type Activity = { kind: 'tool'; name: string; args: string } | { kind: 'status'; text: string };
