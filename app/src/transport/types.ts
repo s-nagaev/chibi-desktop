@@ -20,6 +20,7 @@ export const EVENT_ERROR = 'backend://error';
 export const EVENT_BACKEND_ERROR = 'backend://backend_error';
 export const EVENT_MESSAGE = 'backend://message';
 export const EVENT_AGENT_EVENT = 'backend://agent_event';
+export const EVENT_TOOL_EVENT = 'backend://tool_event';
 export const EVENT_CWD_UPDATE = 'backend://cwd_update';
 export const EVENT_THREAD_RENAMED = 'backend://thread_renamed';
 export const EVENT_MODELS = 'backend://models';
@@ -35,6 +36,7 @@ export type BackendEventName =
   | typeof EVENT_BACKEND_ERROR
   | typeof EVENT_MESSAGE
   | typeof EVENT_AGENT_EVENT
+  | typeof EVENT_TOOL_EVENT
   | typeof EVENT_CWD_UPDATE
   | typeof EVENT_THREAD_RENAMED
   | typeof EVENT_MODELS
@@ -77,6 +79,14 @@ export interface ReadyInfo {
    * fully inert.
    */
   subagents?: boolean;
+  /**
+   * Foreground tool-call stream (`backend://tool_event`). Mirror of
+   * `subagents` for the `tool_events` opt-in: the bridge declares
+   * `tool_events: true` in its initialize frame and the backend then
+   * delivers `tool_event` start/end frames. Optional on the wire for an
+   * older bridge; absent means off, keeping the tool-call UI fully inert.
+   */
+  toolEvents?: boolean;
 }
 
 export type StatusEvent = { requestId: string; threadId: string; state: 'queued' | 'running' };
@@ -136,6 +146,34 @@ export interface AgentEventEvent {
   active: number;
   total?: number;
   name?: string;
+  /**
+   * Unique per-instance subagent id. Optional: an older backend omits it.
+   * When present it is the only way to tell two same-named concurrent
+   * subagents apart.
+   */
+  id?: string;
+}
+
+/**
+ * Foreground tool-call lifecycle frame (`backend://tool_event`), gated on the
+ * bridge's `toolEvents` opt-in. `phase` is `start` (with `name` and the
+ * model-supplied `args`) or `end` (with `name`, a boolean `ok`, and an
+ * optional `resultPreview`). The backend bounds `args`/`resultPreview` at
+ * 2000 characters (`args` may arrive as the explicit `{"_truncated": true}`
+ * marker); the bridge forwards them verbatim and strips absent optionals.
+ * Non-terminal: it never ends the request lifecycle.
+ */
+export interface ToolEventEvent {
+  requestId: string;
+  threadId: string;
+  phase: 'start' | 'end';
+  name: string;
+  /** Present on `start` only. */
+  args?: unknown;
+  /** Present on `end` only. */
+  ok?: boolean;
+  /** Present on `end` only, and only when there is a preview to show. */
+  resultPreview?: string;
 }
 
 export interface CwdUpdateEvent {
@@ -496,6 +534,7 @@ export type EventPayloadMap = {
   [EVENT_BACKEND_ERROR]: BackendErrorEvent;
   [EVENT_MESSAGE]: BackgroundMessageEvent;
   [EVENT_AGENT_EVENT]: AgentEventEvent;
+  [EVENT_TOOL_EVENT]: ToolEventEvent;
   [EVENT_CWD_UPDATE]: CwdUpdateEvent;
   [EVENT_THREAD_RENAMED]: ThreadRenamedEvent;
   [EVENT_MODELS]: ModelsCatalog;

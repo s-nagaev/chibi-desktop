@@ -15,5 +15,5 @@ mod protocol;
 pub use protocol::{
     AgentEventKind, Capabilities, ClientCapabilities, ClientInfo, ClientMessage, CursorPosition,
     DefaultModel, ErrorCode, ModelEntry, ProtocolVersion, Selection, ServerInfo, ServerMessage,
-    StatusState, Usage,
+    StatusState, ToolEventPhase, Usage,
 };
