@@ -64,7 +64,7 @@ export interface SectionDef {
  * env keys (see compat.ts) and rendered as cards by CompatProviders.svelte, so
  * this row is a group placeholder, not a scalar dotenv key. The `compat`
  * section in SECTIONS below stays empty (`keys: []`) so the provenance counts
- * (TOTAL_ROWS/APP_ROWS/BACKEND_ROWS, mirroring the mockup's 102/2/100) exclude
+ * (TOTAL_ROWS/APP_ROWS/BACKEND_ROWS, mirroring the mockup's 108/2/106) exclude
  * it; SettingsScreen.svelte references this export directly for the section's
  * search haystack.
  */
@@ -109,6 +109,7 @@ export const SECTIONS: SectionDef[] = [
       { k: 'PARASAIL_API_KEY', kind: 'secret', def: '', desc: 'Parasail API key.' },
       { k: 'FEATHERLESS_API_KEY', kind: 'secret', def: '', desc: 'Featherless API key.' },
       { k: 'ENTRIM_API_KEY', kind: 'secret', def: '', desc: 'Entrim API key.' },
+      { k: 'STEPFUN_API_KEY', kind: 'secret', def: '', desc: 'StepFun (Step model series) API key.' },
       { k: 'CLOUDFLARE_API_KEY', kind: 'secret', def: '', desc: 'Cloudflare Workers AI key. Setting it requires CLOUDFLARE_ACCOUNT_ID.' },
       { k: 'CLOUDFLARE_ACCOUNT_ID', kind: 'str', def: '', ex: 'a1b2c3d4…', desc: 'Cloudflare account ID, required when the API key is set.' },
       { k: 'CUSTOMOPENAI_API_KEY', kind: 'secret', def: '', desc: 'API key for the self-hosted OpenAI-compatible endpoint below.' },
@@ -203,6 +204,8 @@ export const SECTIONS: SectionDef[] = [
       { k: 'EMBEDDING_MODEL', kind: 'str', def: '', ex: 'text-embedding-3-small', desc: 'Embedding model; depends on the embedding provider.' },
       { k: 'BATCH_TOKEN_LIMIT', kind: 'int', def: '30000', min: 1, desc: 'Batch token limit for context retrieval.' },
       { k: 'REACTIVE_CONTEXT_RECOVERY', kind: 'bool', def: true, desc: 'Auto-summarize and retry when the context overflows.' },
+      { k: 'CONTEXT_FORCED_COMPACTION_ENABLED', kind: 'bool', def: true, desc: 'Re-measure every thread after each answer and compact it in the background once the context reaches the threshold.' },
+      { k: 'CONTEXT_SIZE_WARNING_THRESHOLD', kind: 'int', def: '50', min: 0, max: 100, desc: 'Context percentage above which the per-turn context note fires.' },
     ],
   },
   {
@@ -238,6 +241,8 @@ export const SECTIONS: SectionDef[] = [
     desc: 'Defaults for the image-generation tools and per-provider sizing.',
     keys: [
       { k: 'IMAGE_GENERATIONS_LIMIT', kind: 'int', def: '0', min: 0, desc: 'Monthly image limit per user; 0 = unlimited.' },
+      { k: 'VIDEO_GENERATIONS_LIMIT', kind: 'int', def: '0', min: 0, desc: 'Monthly video limit per user; 0 = unlimited.' },
+      { k: 'VIDEO_GENERATIONS_WHITELIST', kind: 'csv', def: '', ex: '123456789, @foobar', desc: 'User IDs exempt from the monthly video limit.' },
       { k: 'IMAGE_N_CHOICES', kind: 'int', def: '1', min: 1, max: 4, desc: 'Number of image choices per generation (1–4).' },
       { k: 'IMAGE_QUALITY', kind: 'enum', def: 'auto', opts: ['auto', 'standard', 'hd', 'low', 'medium', 'high'], desc: 'Requested image quality.' },
       { k: 'IMAGE_ASPECT_RATIO', kind: 'enum', def: '16:9', opts: ['1:1', '4:3', '3:2', '16:9', '9:16', '21:9'], desc: 'Default aspect ratio.' },
@@ -269,6 +274,7 @@ export const SECTIONS: SectionDef[] = [
     keys: [
       { k: 'MODELS_WHITELIST', kind: 'csv', def: '', ex: 'glm-5.3, deepseek-chat', desc: 'Allowed models; when set, the blacklist is ignored.' },
       { k: 'MODELS_BLACKLIST', kind: 'csv', def: '', ex: 'some-experimental-model', desc: 'Disallowed models.' },
+      { k: 'IMAGE_MODELS_WHITELIST', kind: 'csv', def: '', ex: 'qwen-vl-max, gemini-3-pro-image', desc: 'Allowed image models; when set, the model whitelists do not apply to image models.' },
       { k: 'TOOLS_WHITELIST', kind: 'csv', def: '', ex: 'web_search, run_command', desc: 'Allowed tools; empty = all tools.' },
     ],
   },
