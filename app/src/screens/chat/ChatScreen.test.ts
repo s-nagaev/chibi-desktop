@@ -46,7 +46,7 @@ const CATALOG = {
 };
 
 function seed(
-  overrides: { threadList?: ThreadMeta[]; models?: boolean; subagents?: boolean } = {},
+  overrides: { threadList?: ThreadMeta[]; models?: boolean; subagents?: boolean; toolEvents?: boolean } = {},
 ): void {
   mock()
     .respond('get_connection_state', { state: 'connected', mock: true })
@@ -55,6 +55,7 @@ function seed(
       commands: [],
       models: overrides.models ?? false,
       subagents: overrides.subagents ?? false,
+      toolEvents: overrides.toolEvents ?? false,
     })
     .respond('get_app_settings', SEED_SETTINGS)
     .respond('thread_list', overrides.threadList ?? []);
@@ -657,6 +658,100 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     (panel?.querySelector('.subagents-toggle') as HTMLButtonElement).click();
     flushSync();
     expect(document.body.querySelectorAll('[data-testid="sub-row"]').length).toBe(0);
+
+    unmount(instance);
+  });
+
+  it('renders tool-call blocks and the activity line from tool_event traffic', async () => {
+    seed({ toolEvents: true });
+    mock()
+      .respond('send_request', { requestId: 'r-tc' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    // The tool_event gate arms asynchronously (get_ready_info settles late).
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    type('inspect the tree');
+    sendCurrent();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+    const threadId = currentThreadId();
+
+    mock().emit('backend://tool_event', {
+      requestId: 'r-tc',
+      threadId,
+      phase: 'start',
+      name: 'read_file',
+      args: { file_path: '/tmp/a.txt' },
+    });
+    flushSync();
+
+    const call = document.body.querySelector('[data-testid="tool-call"]');
+    expect(call).not.toBeNull();
+    expect(call?.querySelector('.tool-name')?.textContent).toBe('read_file');
+    expect(call?.querySelector('.tool-args')?.textContent).toBe('file_path: /tmp/a.txt');
+    // Running: the summary dot pulses and the activity line names the tool.
+    expect(
+      call?.querySelector('[data-testid="tool-dot"]')?.classList.contains('dot-run'),
+    ).toBe(true);
+    const line = document.body.querySelector('[data-testid="activity-line"]');
+    expect(line?.textContent).toContain('Running tool:');
+    expect(line?.querySelector('[data-testid="activity-tool"]')?.textContent).toBe('read_file');
+
+    mock().emit('backend://tool_event', {
+      requestId: 'r-tc',
+      threadId,
+      phase: 'end',
+      name: 'read_file',
+      ok: false,
+      resultPreview: 'permission denied',
+    });
+    flushSync();
+    expect(
+      call?.querySelector('[data-testid="tool-dot"]')?.classList.contains('dot-err'),
+    ).toBe(true);
+    expect(call?.querySelector('[data-testid="tool-out"]')?.textContent).toBe('permission denied');
+
+    mock().emit('backend://result', { requestId: 'r-tc', threadId, content: 'done' });
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="activity-line"]')).toBeNull();
+    });
+    // The settled tool block stays in the transcript after the turn ends.
+    expect(document.body.querySelector('[data-testid="tool-call"]')).not.toBeNull();
+
+    unmount(instance);
+  });
+
+  it('renders the thoughts block from the terminal result frame', async () => {
+    seed();
+    mock()
+      .respond('send_request', { requestId: 'r-th' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+
+    type('why?');
+    sendCurrent();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+    const threadId = currentThreadId();
+    // Thoughts are terminal-only: nothing is faked while streaming.
+    expect(document.body.querySelector('[data-testid="msg-thoughts"]')).toBeNull();
+
+    mock().emit('backend://result', {
+      requestId: 'r-th',
+      threadId,
+      content: 'because',
+      thoughts: 'weigh the options',
+    });
+    await vi.waitFor(() => {
+      const block = document.body.querySelector('[data-testid="msg-thoughts"]');
+      expect(block?.textContent).toContain('weigh the options');
+    });
 
     unmount(instance);
   });

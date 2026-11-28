@@ -83,7 +83,7 @@ use std::time::Duration;
 
 use chibi_protocol::{
     AgentEventKind, Capabilities, ClientMessage, DefaultModel, ErrorCode, ModelEntry, Selection,
-    ServerMessage, StatusState,
+    ServerMessage, StatusState, ToolEventPhase,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -126,7 +126,10 @@ impl std::fmt::Display for StatusUpdate {
 /// Mid-turn subagent progress delivered out-of-band from an `agent_event`
 /// frame (mirrors [`StatusUpdate`]). Never terminal: it must never resolve
 /// or consume a request's final-outcome receiver. `name` is carried for
-/// wire fidelity; current consumers do not display it.
+/// wire fidelity; current consumers do not display it. `id` is the
+/// backend's unique per-instance subagent id (`None` from a backend that
+/// predates it), the only way two same-named concurrent subagents stay
+/// distinguishable downstream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentEventUpdate {
     pub request_id: String,
@@ -134,6 +137,25 @@ pub struct AgentEventUpdate {
     pub active: u64,
     pub total: u64,
     pub name: Option<String>,
+    pub id: Option<String>,
+}
+
+/// Foreground tool-call lifecycle delivered out-of-band from a `tool_event`
+/// frame (opt-in via `capabilities.tool_events` at handshake). Request-
+/// scoped like [`AgentEventUpdate`]: it correlates to the request whose turn
+/// is running, yet is NON-terminal, so it must never resolve or consume a
+/// request's final-outcome receiver. `args` (start only), `ok` (end only) and
+/// `result_preview` (end only) are carried verbatim; the backend already
+/// capped `args`/`result_preview` at 2000 chars (`args` may be the explicit
+/// `{"_truncated": true}` marker).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolEventUpdate {
+    pub request_id: String,
+    pub phase: ToolEventPhase,
+    pub name: String,
+    pub args: Option<serde_json::Value>,
+    pub ok: Option<bool>,
+    pub result_preview: Option<String>,
 }
 
 /// Out-of-band continuation answer delivered from a `message` frame (opt-in
@@ -421,6 +443,7 @@ pub struct RequestPipeline {
     cmd_tx: mpsc::Sender<Command>,
     status_tx: broadcast::Sender<StatusUpdate>,
     agent_tx: broadcast::Sender<AgentEventUpdate>,
+    tool_tx: broadcast::Sender<ToolEventUpdate>,
     background_tx: broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: broadcast::Sender<CwdUpdateUpdate>,
     thread_renamed_tx: broadcast::Sender<ThreadRenamedUpdate>,
@@ -574,6 +597,7 @@ impl RequestPipeline {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (status_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (agent_tx, _) = broadcast::channel(status_channel_capacity.max(1));
+        let (tool_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (background_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (cwd_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (thread_renamed_tx, _) = broadcast::channel(status_channel_capacity.max(1));
@@ -587,6 +611,7 @@ impl RequestPipeline {
             cmd_rx,
             status_tx.clone(),
             agent_tx.clone(),
+            tool_tx.clone(),
             background_tx.clone(),
             cwd_tx.clone(),
             thread_renamed_tx.clone(),
@@ -606,6 +631,7 @@ impl RequestPipeline {
             cmd_tx,
             status_tx,
             agent_tx,
+            tool_tx,
             background_tx,
             cwd_tx,
             thread_renamed_tx,
@@ -771,6 +797,15 @@ impl RequestPipeline {
         self.agent_tx.subscribe()
     }
 
+    /// Subscribe to foreground tool-call lifecycle (`tool_event` frames,
+    /// emitted only for clients that declared `capabilities.tool_events`).
+    /// Same broadcast semantics as [`RequestPipeline::subscribe_agent_events`]:
+    /// these updates are request-scoped but structurally unable to consume a
+    /// request's final-outcome receiver.
+    pub fn subscribe_tool_events(&self) -> broadcast::Receiver<ToolEventUpdate> {
+        self.tool_tx.subscribe()
+    }
+
     /// Subscribe to out-of-band continuation answers (`message` frames,
     /// emitted only for clients that declared `capabilities.background_messages`).
     /// Same broadcast semantics as [`RequestPipeline::subscribe_status`]:
@@ -915,6 +950,7 @@ async fn actor_loop(
     mut cmd_rx: mpsc::Receiver<Command>,
     status_tx: broadcast::Sender<StatusUpdate>,
     agent_tx: broadcast::Sender<AgentEventUpdate>,
+    tool_tx: broadcast::Sender<ToolEventUpdate>,
     background_tx: broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: broadcast::Sender<CwdUpdateUpdate>,
     thread_renamed_tx: broadcast::Sender<ThreadRenamedUpdate>,
@@ -981,6 +1017,7 @@ async fn actor_loop(
                         &mut state,
                         &status_tx,
                         &agent_tx,
+                        &tool_tx,
                         &background_tx,
                         &cwd_tx,
                         &thread_renamed_tx,
@@ -1331,6 +1368,7 @@ async fn dispatch_frame(
     state: &mut ActorState,
     status_tx: &broadcast::Sender<StatusUpdate>,
     agent_tx: &broadcast::Sender<AgentEventUpdate>,
+    tool_tx: &broadcast::Sender<ToolEventUpdate>,
     background_tx: &broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: &broadcast::Sender<CwdUpdateUpdate>,
     thread_renamed_tx: &broadcast::Sender<ThreadRenamedUpdate>,
@@ -1359,6 +1397,7 @@ async fn dispatch_frame(
             active,
             total,
             name,
+            id,
         } => {
             let _ = agent_tx.send(AgentEventUpdate {
                 request_id,
@@ -1366,6 +1405,29 @@ async fn dispatch_frame(
                 active,
                 total,
                 name,
+                id,
+            });
+        }
+        // Foreground tool-call lifecycle: fan out to the tool-event channel
+        // and leave the request's pending entry (and its final-outcome
+        // receiver) strictly untouched: the frame is NON-terminal and must
+        // never end the request. `args`/`ok`/`result_preview` travel verbatim
+        // (already capped by the backend).
+        ServerMessage::ToolEvent {
+            request_id,
+            phase,
+            name,
+            args,
+            ok,
+            result_preview,
+        } => {
+            let _ = tool_tx.send(ToolEventUpdate {
+                request_id,
+                phase,
+                name,
+                args,
+                ok,
+                result_preview,
             });
         }
         // Out-of-band continuation answer: fan out to the background-message
@@ -1872,6 +1934,7 @@ mod tests {
                 active,
                 total,
                 name,
+                ..
             } => {
                 assert_eq!(request_id, "r1");
                 assert_eq!(event, AgentEventKind::Started);
@@ -1922,6 +1985,7 @@ mod tests {
     async fn agent_event_dispatch_never_resolves_pending() {
         let (status_tx, _status_rx) = broadcast::channel(4);
         let (agent_tx, mut agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
@@ -1945,6 +2009,7 @@ mod tests {
             &mut state,
             &status_tx,
             &agent_tx,
+            &tool_tx,
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
@@ -1972,8 +2037,153 @@ mod tests {
                 active: 2,
                 total: 5,
                 name: None,
+                id: None,
             }
         );
+    }
+
+    /// Non-terminal lifecycle: a `tool_event` frame fans out to the
+    /// tool-event channel (args on start, ok + result_preview on end, each
+    /// carried verbatim) but must NEVER resolve the request's pending
+    /// final-outcome receiver: the pending entry survives the dispatch.
+    #[tokio::test]
+    async fn tool_event_dispatch_never_resolves_pending() {
+        let (status_tx, _status_rx) = broadcast::channel(4);
+        let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, mut tool_rx) = broadcast::channel(4);
+        let (background_tx, _background_rx) = broadcast::channel(4);
+        let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
+        let (global_tx, _global_rx) = broadcast::channel(4);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        let mut state = ActorState {
+            stdin: None,
+            reaper: None,
+            pending: HashMap::new(),
+            broken_reason: None,
+        };
+        state.pending.insert("r1".to_owned(), result_tx);
+
+        let start: ServerMessage = serde_json::from_str(
+            r#"{"type":"tool_event","request_id":"r1","phase":"start","name":"read_file","args":{"file_path":"/tmp/notes.md"}}"#,
+        )
+        .expect("tool_event start parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &delta_tx,
+            &models_tx,
+            &global_tx,
+            start,
+        )
+        .await;
+
+        assert!(
+            state.pending.contains_key("r1"),
+            "a tool_event frame must not consume the pending entry"
+        );
+        assert!(
+            result_rx.try_recv().is_err(),
+            "final-outcome receiver must stay unresolved"
+        );
+        assert_eq!(
+            tool_rx.try_recv().expect("tool event fanned out"),
+            ToolEventUpdate {
+                request_id: "r1".to_owned(),
+                phase: ToolEventPhase::Start,
+                name: "read_file".to_owned(),
+                args: Some(serde_json::json!({ "file_path": "/tmp/notes.md" })),
+                ok: None,
+                result_preview: None,
+            }
+        );
+
+        let end: ServerMessage = serde_json::from_str(
+            r#"{"type":"tool_event","request_id":"r1","phase":"end","name":"read_file","ok":true,"result_preview":"done"}"#,
+        )
+        .expect("tool_event end parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &delta_tx,
+            &models_tx,
+            &global_tx,
+            end,
+        )
+        .await;
+
+        assert!(
+            state.pending.contains_key("r1"),
+            "the end frame is non-terminal too"
+        );
+        assert_eq!(
+            tool_rx.try_recv().expect("tool event fanned out"),
+            ToolEventUpdate {
+                request_id: "r1".to_owned(),
+                phase: ToolEventPhase::End,
+                name: "read_file".to_owned(),
+                args: None,
+                ok: Some(true),
+                result_preview: Some("done".to_owned()),
+            }
+        );
+    }
+
+    /// `agent_event` carries the backend's per-instance `id` through the
+    /// fan-out unchanged (two same-named subagents stay distinguishable
+    /// downstream); an older backend without one surfaces `None`.
+    #[tokio::test]
+    async fn agent_event_dispatch_passes_per_instance_id() {
+        let (status_tx, _status_rx) = broadcast::channel(4);
+        let (agent_tx, mut agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
+        let (background_tx, _background_rx) = broadcast::channel(4);
+        let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
+        let (global_tx, _global_rx) = broadcast::channel(4);
+        let mut state = ActorState {
+            stdin: None,
+            reaper: None,
+            pending: HashMap::new(),
+            broken_reason: None,
+        };
+
+        let frame: ServerMessage = serde_json::from_str(
+            r#"{"type":"agent_event","request_id":"r1","event":"started","active":1,"total":2,"name":"gpt-example","id":"abc-123"}"#,
+        )
+        .expect("id-bearing agent_event parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &delta_tx,
+            &models_tx,
+            &global_tx,
+            frame,
+        )
+        .await;
+
+        let update = agent_rx.try_recv().expect("agent event fanned out");
+        assert_eq!(update.id.as_deref(), Some("abc-123"));
+        assert_eq!(update.name.as_deref(), Some("gpt-example"));
     }
 
     /// Non-terminal lifecycle: a `message` frame (background continuation
@@ -1984,6 +2194,7 @@ mod tests {
     async fn background_message_dispatch_never_resolves_pending() {
         let (status_tx, _status_rx) = broadcast::channel(4);
         let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
         let (background_tx, mut background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
@@ -2007,6 +2218,7 @@ mod tests {
             &mut state,
             &status_tx,
             &agent_tx,
+            &tool_tx,
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
@@ -2047,6 +2259,7 @@ mod tests {
     async fn cwd_update_dispatch_never_resolves_pending() {
         let (status_tx, _status_rx) = broadcast::channel(4);
         let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, mut cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
@@ -2070,6 +2283,7 @@ mod tests {
             &mut state,
             &status_tx,
             &agent_tx,
+            &tool_tx,
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
@@ -2105,6 +2319,7 @@ mod tests {
     async fn thread_renamed_dispatch_never_resolves_pending() {
         let (status_tx, _status_rx) = broadcast::channel(4);
         let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, mut thread_renamed_rx) = broadcast::channel(4);
@@ -2128,6 +2343,7 @@ mod tests {
             &mut state,
             &status_tx,
             &agent_tx,
+            &tool_tx,
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
@@ -2163,6 +2379,7 @@ mod tests {
     async fn delta_dispatch_never_resolves_pending() {
         let (status_tx, _status_rx) = broadcast::channel(4);
         let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
@@ -2186,6 +2403,7 @@ mod tests {
             &mut state,
             &status_tx,
             &agent_tx,
+            &tool_tx,
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
@@ -2223,6 +2441,7 @@ mod tests {
     async fn global_error_dispatch_broadcasts_and_never_resolves_pending() {
         let (status_tx, _status_rx) = broadcast::channel(4);
         let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
@@ -2246,6 +2465,7 @@ mod tests {
             &mut state,
             &status_tx,
             &agent_tx,
+            &tool_tx,
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
@@ -2327,6 +2547,7 @@ mod tests {
     async fn models_result_dispatch_never_resolves_pending() {
         let (status_tx, _status_rx) = broadcast::channel(4);
         let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
@@ -2350,6 +2571,7 @@ mod tests {
             &mut state,
             &status_tx,
             &agent_tx,
+            &tool_tx,
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
@@ -2391,6 +2613,7 @@ mod tests {
     async fn models_result_dispatch_ignores_a_pending_id_collision() {
         let (status_tx, _status_rx) = broadcast::channel(4);
         let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
@@ -2414,6 +2637,7 @@ mod tests {
             &mut state,
             &status_tx,
             &agent_tx,
+            &tool_tx,
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,

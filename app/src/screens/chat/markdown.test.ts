@@ -2,8 +2,23 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import MessageBubble from './MessageBubble.svelte';
-import { handleCodeCopyClick, renderMarkdown, sanitizeHtml } from './markdown';
+import MessageBubbleSource from './MessageBubble.svelte?raw';
+import { handleCodeCopyClick, renderMarkdown, renderUserMarkdown, sanitizeHtml } from './markdown';
 import type { ChatMessage } from './state.svelte';
+import globalStyles from '../../../styles.css?raw';
+
+/**
+ * Body of the first rule for `selector` in `css`. jsdom applies no stylesheet,
+ * so the user bubble's layout contract is pinned against the style sources
+ * (same approach as the layout-containment guard).
+ */
+function cssRule(css: string, selector: string): string {
+  const start = css.indexOf(selector);
+  if (start === -1) throw new Error(`No rule found for selector "${selector}"`);
+  const open = css.indexOf('{', start);
+  const close = css.indexOf('}', open);
+  return css.slice(open + 1, close);
+}
 
 /** Parse rendered HTML the way the bubble consumes it (`{@html}` on a div). */
 function dom(html: string): HTMLElement {
@@ -460,5 +475,53 @@ describe('user message rendering', () => {
     expect(button.textContent).toBe('Copied');
 
     unmount(instance);
+  });
+});
+
+describe('renderUserMarkdown: line breaks', () => {
+  it('turns a single newline into a hard line break', () => {
+    const host = dom(renderUserMarkdown('first line\nsecond line'));
+
+    const p = host.querySelector('p')!;
+    expect(p.querySelector('br')).not.toBeNull();
+    expect(p.innerHTML).toMatch(/first line<br>\s*second line/);
+    expect(host.textContent).toContain('first line');
+    expect(host.textContent).toContain('second line');
+  });
+
+  it('leaves the assistant pipeline without a break for the same input', () => {
+    const host = dom(renderMarkdown('first line\nsecond line'));
+
+    expect(host.querySelector('p')!.querySelector('br')).toBeNull();
+    expect(host.querySelector('p')!.textContent).toBe('first line\nsecond line');
+  });
+
+  it('renders a one-line user message as a single paragraph with no stray break', () => {
+    const host = dom(renderUserMarkdown('hello world'));
+
+    const paragraphs = host.querySelectorAll('p');
+    expect(paragraphs).toHaveLength(1);
+    expect(paragraphs[0]!.textContent).toBe('hello world');
+    expect(host.querySelector('br')).toBeNull();
+  });
+
+  it('keeps block markdown working in user mode', () => {
+    const host = dom(renderUserMarkdown('- one\n- two\n\nparagraph after the list'));
+
+    expect([...host.querySelectorAll('li')].map((li) => li.textContent)).toEqual(['one', 'two']);
+    expect(host.querySelector('p')?.textContent).toBe('paragraph after the list');
+  });
+});
+
+describe('user bubble layout contract', () => {
+  it('does not re-space user text with white-space: pre-wrap', () => {
+    const userBubble = cssRule(MessageBubbleSource, '.msg.user .bubble');
+
+    expect(userBubble).toMatch(/padding:/);
+    expect(userBubble).not.toMatch(/white-space:\s*pre-wrap/);
+  });
+
+  it('collapses paragraph margins inside the user bubble', () => {
+    expect(cssRule(globalStyles, '.msg.user .bubble p')).toMatch(/margin:\s*0/);
   });
 });

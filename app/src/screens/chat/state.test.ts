@@ -20,7 +20,7 @@ const SEED_SETTINGS = {
 };
 
 function seededState(
-  ready: { models?: boolean; subagents?: boolean } = {},
+  ready: { models?: boolean; subagents?: boolean; toolEvents?: boolean } = {},
 ): ChatState {
   mock()
     .respond('get_connection_state', { state: 'connected', mock: true })
@@ -29,6 +29,7 @@ function seededState(
       commands: [],
       models: ready.models ?? false,
       subagents: ready.subagents ?? false,
+      toolEvents: ready.toolEvents ?? false,
     })
     .respond('get_app_settings', SEED_SETTINGS)
     .respond('thread_list', []);
@@ -188,7 +189,7 @@ describe('Subagent panel state (agent_event only)', () => {
     threadId: string,
     event: 'started' | 'finished',
     active: number,
-    extra: { total?: number; name?: string } = {},
+    extra: { total?: number; name?: string; id?: string } = {},
   ): AgentEventEvent {
     return { requestId: 'r-9', threadId, event, active, ...extra };
   }
@@ -349,6 +350,45 @@ describe('Subagent panel state (agent_event only)', () => {
     // A late event for thread A must not land in thread B's panel.
     mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 0, { name: 'explore' }));
     expect(state.subagentRows).toHaveLength(0);
+  });
+
+  it('keeps same-named concurrent subagents as distinct id-keyed rows', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 2, name: 'explore', id: 'a1' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 2, { total: 2, name: 'explore', id: 'a2' }));
+    flushSync();
+    // The bug: a name-keyed panel collapsed these two into one row.
+    expect(state.subagentRows).toHaveLength(2);
+    expect(state.subagentRows.map((r) => r.id)).toEqual(['a1', 'a2']);
+    expect(state.subagentSummary).toEqual({ running: 2, done: 0, queued: 0 });
+
+    // A finish for one instance retires exactly that row, by id.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'explore', id: 'a1' }));
+    flushSync();
+    expect(state.subagentRows.map((r) => r.state)).toEqual(['done', 'running']);
+    expect(state.subagentSummary).toEqual({ running: 1, done: 1, queued: 0 });
+  });
+
+  it('retires the oldest running same-named row when an id-less finish arrives', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 2, name: 'worker', id: 'w1' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 2, { total: 2, name: 'worker', id: 'w2' }));
+    flushSync();
+
+    // An older backend omits the id on its finish frame: the name is the only
+    // key, so the OLDEST still-running row with that name is the one retired.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'worker' }));
+    flushSync();
+    expect(state.subagentRows.map((r) => r.state)).toEqual(['done', 'running']);
+    expect(state.subagentSummary).toEqual({ running: 1, done: 1, queued: 0 });
   });
 });
 
@@ -1488,5 +1528,177 @@ describe('Thread fork (sidebar, /new_thread_with_current_context)', () => {
     expect(errors.current?.message).toContain('vanished');
     expect(state.threadId).toBe(sourceId);
     expect(state.forking).toBe(false);
+  });
+});
+
+describe('Thoughts plumbing (terminal-only)', () => {
+  it('captures thoughts from the result frame and persists them', async () => {
+    const state = seededState();
+    state.attach();
+    mock()
+      .respond('send_request', { requestId: 'r-th' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+
+    const send = state.sendUserMessage('think it through');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://result', {
+      requestId: 'r-th',
+      threadId: state.threadId,
+      content: 'answer',
+      thoughts: 'weigh the options first',
+    });
+    await send;
+    flushSync();
+
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.thoughts).toBe('weigh the options first');
+    // The snapshot stops hardcoding `thoughts: null`; the real value persists.
+    const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+    const stored = (save?.args as { thread: StoredThread }).thread;
+    expect(stored.messages.find((m) => m.role === 'assistant')?.thoughts).toBe(
+      'weigh the options first',
+    );
+  });
+
+  it('restores stored thoughts when a thread is reopened', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_load', {
+        id: 'thread-th',
+        title: 'Thoughts',
+        createdAt: 1_000,
+        messages: [{ id: 'm1', role: 'assistant', content: 'answer', thoughts: 'because' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    await state.openThread('thread-th');
+    expect(state.messages[0].thoughts).toBe('because');
+  });
+
+  it('does not fake thoughts while the answer streams', async () => {
+    const state = seededState();
+    state.attach();
+    mock()
+      .respond('send_request', { requestId: 'r-th2' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+
+    const send = state.sendUserMessage('hi');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://delta', { requestId: 'r-th2', threadId: state.threadId, text: 'par' });
+    flushSync();
+    // No incremental thoughts frame exists, so the block stays empty until the
+    // terminal frame lands whole.
+    expect(state.messages.find((m) => m.role === 'assistant')?.thoughts).toBeUndefined();
+
+    mock().emit('backend://result', { requestId: 'r-th2', threadId: state.threadId, content: 'hi there' });
+    await send;
+  });
+});
+
+describe('Tool-call visibility (tool_event)', () => {
+  it('folds start/end frames into running then settled tool-call entries', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    mock()
+      .respond('send_request', { requestId: 'r-tool' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const send = state.sendUserMessage('read the file');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    const threadId = state.threadId;
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+
+    mock().emit('backend://tool_event', {
+      requestId: 'r-tool',
+      threadId,
+      phase: 'start',
+      name: 'read_file',
+      args: { file_path: '/tmp/a.txt' },
+    });
+    flushSync();
+    expect(assistant?.toolCalls).toHaveLength(1);
+    expect(assistant?.toolCalls?.[0]).toMatchObject({
+      name: 'read_file',
+      args: { file_path: '/tmp/a.txt' },
+      running: true,
+    });
+    // The activity line reads the newest open entry of the streaming turn.
+    expect(state.activeTool).toEqual({ name: 'read_file', args: { file_path: '/tmp/a.txt' } });
+
+    mock().emit('backend://tool_event', {
+      requestId: 'r-tool',
+      threadId,
+      phase: 'end',
+      name: 'read_file',
+      ok: true,
+      resultPreview: 'file contents',
+    });
+    flushSync();
+    expect(assistant?.toolCalls?.[0]).toMatchObject({
+      running: false,
+      ok: true,
+      resultPreview: 'file contents',
+    });
+    expect(state.activeTool).toBeNull();
+
+    mock().emit('backend://result', { requestId: 'r-tool', threadId, content: 'done' });
+    await send;
+  });
+
+  it('records a settled entry when the end phase outruns its start', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    mock()
+      .respond('send_request', { requestId: 'r-lost-start' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const send = state.sendUserMessage('x');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', {
+      requestId: 'r-lost-start',
+      threadId,
+      phase: 'end',
+      name: 'grep',
+      ok: false,
+      resultPreview: 'no matches',
+    });
+    flushSync();
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.toolCalls).toEqual([
+      expect.objectContaining({ name: 'grep', running: false, ok: false, resultPreview: 'no matches' }),
+    ]);
+
+    mock().emit('backend://result', { requestId: 'r-lost-start', threadId, content: 'done' });
+    await send;
+  });
+
+  it('stays inert when tool_events is not advertised', async () => {
+    const state = seededState();
+    state.attach();
+    mock()
+      .respond('send_request', { requestId: 'r-gated' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    await vi.waitFor(() => expect(state.modelsLoaded).toBe(true));
+    expect(state.toolEventsEnabled).toBe(false);
+
+    const send = state.sendUserMessage('x');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', {
+      requestId: 'r-gated',
+      threadId,
+      phase: 'start',
+      name: 'read_file',
+      args: {},
+    });
+    flushSync();
+    expect(state.messages.find((m) => m.role === 'assistant')?.toolCalls).toBeUndefined();
+
+    mock().emit('backend://result', { requestId: 'r-gated', threadId, content: 'done' });
+    await send;
   });
 });

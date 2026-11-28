@@ -32,7 +32,7 @@
     </button>
     {#if !collapsed}
       <div class="subagents-body">
-        {#each chat.subagentRows as row (row.name)}
+        {#each chat.subagentRows as row (row.id ?? row.name)}
           <div class="sub-row" data-state={row.state} data-testid="sub-row">
             {#if row.state === 'running'}
               <span class="spinner" aria-hidden="true"></span>

@@ -1,19 +1,23 @@
-//! Fixture-driven conformance tests over the 15-file fixture union set
+//! Fixture-driven conformance tests over the 17-file fixture union set
 //! (`tests/fixtures/ide_protocol/`).
 //!
 //! The fixtures are canonical copies of the chibi repo's
 //! `tests/fixtures/ide_protocol/` — do not edit them here; fix them
 //! upstream and re-copy. `tests/fixture_drift.rs` guards the copy.
 //!
-//! The union set includes `valid_thread_renamed_*`: the handshake declares
+//! The union set includes `valid_thread_renamed_*` (the handshake declares
 //! the `thread_renames` capability, the backend emits a `thread_renamed`
-//! frame, and both are part of the protocol type set and round-trip
-//! strictly.
+//! frame) and `valid_tool_events_*` (the handshake declares `tool_events`,
+//! the backend emits `tool_event` start/end frames plus `agent_event` frames
+//! carrying the per-instance `id`); both are part of the protocol type set
+//! and round-trip strictly.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chibi_protocol::{ClientMessage, ModelEntry, ProtocolVersion, ServerMessage, StatusState};
+use chibi_protocol::{
+    ClientMessage, ModelEntry, ProtocolVersion, ServerMessage, StatusState, ToolEventPhase,
+};
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ide_protocol")
@@ -103,6 +107,89 @@ fn valid_subagent_events_input_roundtrip() {
 #[test]
 fn valid_subagent_events_output_roundtrip() {
     assert_server_fixture_roundtrips("valid_subagent_events_output.jsonl");
+}
+
+#[test]
+fn valid_tool_events_input_roundtrip() {
+    assert_client_fixture_roundtrips("valid_tool_events_input.jsonl");
+}
+
+#[test]
+fn valid_tool_events_output_roundtrip() {
+    assert_server_fixture_roundtrips("valid_tool_events_output.jsonl");
+}
+
+/// The tool-event fixture pair (design-doc section 8.4 convention): the
+/// handshake opts in to `tool_events`, the output session brackets one
+/// foreground tool call with a `tool_event` start/end pair, and the
+/// delegation that follows carries an id-bearing `agent_event` pair. Decoded
+/// explicitly (stronger than the generic round-trip): the frames land on the
+/// exact variants with the expected payloads.
+#[test]
+fn tool_events_fixture_decodes_start_end_and_agent_id() {
+    let input = read_lines("valid_tool_events_input.jsonl");
+    match serde_json::from_str::<ClientMessage>(&input[0]).unwrap() {
+        ClientMessage::Initialize { capabilities, .. } => {
+            let caps = capabilities.expect("tool_events handshake carries capabilities");
+            assert!(caps.tool_events, "the client opts in to tool_events");
+            assert!(caps.subagents, "the fixture also opts in to subagents");
+        }
+        other => panic!("expected Initialize, got {other:?}"),
+    }
+
+    let output = read_lines("valid_tool_events_output.jsonl");
+
+    // start: `name` plus the model-supplied `args`.
+    match serde_json::from_str::<ServerMessage>(&output[2]).unwrap() {
+        ServerMessage::ToolEvent {
+            request_id,
+            phase,
+            name,
+            args,
+            ok,
+            result_preview,
+        } => {
+            assert_eq!(request_id, "01HXY9K7TOOLEVT");
+            assert_eq!(phase, ToolEventPhase::Start);
+            assert_eq!(name, "read_file");
+            assert_eq!(args.unwrap()["file_path"], "/tmp/notes.md");
+            assert_eq!(ok, None);
+            assert_eq!(result_preview, None);
+        }
+        other => panic!("expected ToolEvent start, got {other:?}"),
+    }
+
+    // end: `name`, the boolean `ok` and the result preview.
+    match serde_json::from_str::<ServerMessage>(&output[3]).unwrap() {
+        ServerMessage::ToolEvent {
+            phase,
+            ok,
+            result_preview,
+            args,
+            ..
+        } => {
+            assert_eq!(phase, ToolEventPhase::End);
+            assert_eq!(ok, Some(true));
+            assert!(
+                result_preview.unwrap().contains("deploy pipeline"),
+                "the preview text is carried verbatim"
+            );
+            assert_eq!(args, None);
+        }
+        other => panic!("expected ToolEvent end, got {other:?}"),
+    }
+
+    // The agent_event pair shares one per-instance id.
+    let mut ids = Vec::new();
+    for line in &output[4..6] {
+        match serde_json::from_str::<ServerMessage>(line).unwrap() {
+            ServerMessage::AgentEvent { id, .. } => ids.push(id),
+            other => panic!("expected AgentEvent, got {other:?}"),
+        }
+    }
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0].as_deref(), Some("5f0d6c1e4b8a4c2f8e7d3a1b9c0d2e4f"));
+    assert_eq!(ids[0], ids[1], "started/finished share the instance id");
 }
 
 #[test]
