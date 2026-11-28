@@ -284,7 +284,8 @@ describe('SettingsModel compatible-instance integration', () => {
     expect(model.compatSaved).toEqual([instance('LMSTUDIO', 'openai', 'sk-local', 'http://localhost:1234/v1')]);
     expect(model.unknownValues).toEqual([
       ['OPENAICOMPATIBLE_ORPHAN_URL', 'http://localhost:9999/v1'],
-      ['ANTHROPICCOMPATIBLE_OLD_API_KEY', 'sk-old'],
+      // Commented keys keep their name on the card but never their stored value.
+      ['ANTHROPICCOMPATIBLE_OLD_API_KEY', null],
       ['SOME_LEGACY_KEY', 'legacy'],
     ]);
   });

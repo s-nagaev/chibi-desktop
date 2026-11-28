@@ -383,7 +383,8 @@ function liveCompatKeys(values: [string, KeyValueWire][]): CompatLiveKeys {
  * "Other keys" rows: file keys the registry does not define, minus compat keys
  * consumed by a derived instance (the key's name carries a live API key under
  * any prefix). URL-only orphan keys and commented-out compat keys stay visible:
- * no card claims them.
+ * no card claims them. A commented key keeps its name on the card but not its
+ * stored value (null renders as "(commented out)"): the value is retired.
  */
 function unknownOtherValues(
   values: [string, KeyValueWire][],
@@ -392,7 +393,7 @@ function unknownOtherValues(
   const managed = managedCompatNames(live);
   return values
     .filter(([key]) => !defOf(key) && !isRetiredKey(key) && !isConsumedCompatKey(key, managed))
-    .map(([key, kv]) => [key, kv.value ?? null]);
+    .map(([key, kv]) => [key, kv.state === 'active' ? (kv.value ?? null) : null]);
 }
 
 /** Order-insensitive equality of two instance lists (the one-unit diff). */
@@ -407,7 +408,10 @@ function sameInstances(a: readonly CompatInstance[], b: readonly CompatInstance[
 
 /** Map one wire KeyValueWire onto the draft value for its registry definition. */
 function fromWire(d: KeyDef, kv: KeyValueWire | undefined): BackendValue {
-  const present = kv !== undefined && kv.state !== 'absent';
+  // Only an ACTIVE line carries a value: a commented-out key was deleted or
+  // cleared (the engine's clear() comments it out), so it must adopt the
+  // default exactly like an absent one — the old value never resurfaces.
+  const present = kv !== undefined && kv.state === 'active';
   const raw = present ? (kv?.value ?? '') : '';
   if (d.kind === 'bool') {
     if (!present) return defValue(d);

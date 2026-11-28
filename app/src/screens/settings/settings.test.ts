@@ -753,6 +753,43 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('treats commented-out keys as absent (a deleted key never resurfaces)', async () => {
+    // Overnight bug 2 regression: the engine comments a deleted key out, the
+    // draft must adopt the default instead of the retired value.
+    seedSnapshot([
+      ['CUSTOMOPENAI_API_KEY', kv('commented', 'sk-old')],
+      ['CUSTOMOPENAI_URL', kv('commented', 'http://localhost:1234/v1')],
+      ['SOME_LEGACY_KEY', kv('commented', 'legacy-secret', false)],
+      ['OPENAI_API_KEY', kv('active', 'sk-test')],
+    ]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    // Registry fields render empty with no "set" chip, and the bar stays clean.
+    for (const key of ['CUSTOMOPENAI_API_KEY', 'CUSTOMOPENAI_URL']) {
+      const row = q(el, `[data-testid="row-${key}"]`);
+      expect(row?.classList.contains('is-set')).toBe(false);
+      expect(row?.querySelector('.set-chip')).toBeNull();
+      expect((q(el, `[data-testid="control-${key}"]`) as HTMLInputElement).value).toBe('');
+    }
+    expect(q(el, '[data-testid="save-bar"]')?.classList.contains('visible')).toBe(false);
+
+    // The other-keys card shows the commented unknown key's name, never its
+    // stored value (null renders as "(commented out)").
+    const other = q(el, '[data-testid="other-keys"]');
+    expect(other?.textContent).toContain('SOME_LEGACY_KEY');
+    expect(other?.textContent).not.toContain('legacy-secret');
+    expect(other?.textContent).toContain('(commented out)');
+
+    // A live key still adopts its value as before.
+    const openaiRow = q(el, '[data-testid="row-OPENAI_API_KEY"]');
+    expect(openaiRow?.classList.contains('is-set')).toBe(true);
+    expect(openaiRow?.querySelector('.set-chip')).not.toBeNull();
+    expect((q(el, '[data-testid="control-OPENAI_API_KEY"]') as HTMLInputElement).value).toBe('sk-test');
+
+    unmount(instance);
+  });
+
   it('renders typed editors: secret masking, failover custom chain, multiline text', async () => {
     seedSnapshot([
       ['OPENAI_API_KEY', kv('active', 'sk-test')],
