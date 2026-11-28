@@ -153,6 +153,18 @@
         id="composer-model-select"
         disabled={totalModelOptions(modelGroups) === 0}
       />
+      <button
+        type="button"
+        class="refresh-btn"
+        class:busy={chat.modelsFetching}
+        title="Refresh model list"
+        aria-label="Refresh model list"
+        disabled={chat.modelsFetching}
+        onclick={() => void chat.refreshModels()}
+        data-testid="models-refresh-btn"
+      >
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 12a9 9 0 0 1 15.3-6.4L21 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 3v5h-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
       <div class="composer-right">
         <span class="context-meter" data-testid="context-meter">
           <b>{inputK}k</b>
@@ -291,6 +303,40 @@
   .context-meter b {
     color: var(--text-muted);
     font-weight: 500;
+  }
+
+  .refresh-btn {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    flex: none;
+    border: 1px solid transparent;
+    border-radius: var(--r-full);
+    background: transparent;
+    color: var(--text-faint);
+    cursor: pointer;
+    transition: color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .refresh-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    border-color: var(--border);
+  }
+
+  .refresh-btn:disabled {
+    cursor: default;
+    opacity: 0.4;
+  }
+
+  .refresh-btn.busy svg {
+    animation: refresh-spin 0.8s linear infinite;
+  }
+
+  @keyframes refresh-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .send-btn {

@@ -111,6 +111,11 @@ export class ChatState {
   models = $state<ModelEntry[]>([]);
   /** The catalog fetch has settled (loaded, refused or failed). */
   modelsLoaded = $state(false);
+  /**
+   * A catalog fetch round is in flight (drives the picker's refresh button
+   * and the in-flight dedupe in `refreshModels`).
+   */
+  modelsFetching = $state(false);
   /** Working directory shown in the topbar chip (`backend://cwd_update`). */
   cwd = $state<string | null>(null);
   /**
@@ -152,7 +157,6 @@ export class ChatState {
   private unlisten: (() => void)[] = [];
   /** The live `agent_event` subscription, present only while gated on. */
   private agentEventUnlisten: (() => void) | null = null;
-  private modelsFetching = false;
   /**
    * The default preselect is a one-shot per new chat: consumed by the first
    * application, by a manual pick (any `model` value) or by opening an
@@ -829,7 +833,11 @@ export class ChatState {
     // A fresh handshake re-advertises everything: re-apply the subagent gate
     // even when the catalog was already loaded.
     this.applySubagentCapability(event);
-    if (event.models && this.models.length === 0) void this.refreshModels();
+    // Re-fetch on every ready/reconnect, not only when the list is empty: the
+    // backend's `list_models` is uncached, so a partial round (one provider's
+    // enumeration failed) can leave a non-empty but incomplete catalog stuck
+    // for the whole session. The next full fetch replaces it, no merge.
+    if (event.models) void this.refreshModels();
   }
 
   // ------------------------------------------------------------------

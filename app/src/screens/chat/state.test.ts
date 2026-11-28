@@ -795,6 +795,75 @@ describe('Model catalog (capability-gated)', () => {
     expect(state.models).toHaveLength(2);
     expect(state.modelsLoaded).toBe(true);
   });
+
+  it('re-fetches on a ready event even when the list is non-empty', async () => {
+    // A partial round (one provider's enumeration failed) leaves a non-empty
+    // but incomplete catalog: the stale list must not wedge the session.
+    const partial = {
+      models: [CATALOG.models[0]],
+      default: { provider: 'Melious', model: 'glm-5.3-flash' },
+    };
+    const state = seededState({ models: true });
+    mock().respond('list_models', partial);
+    state.attach();
+    await vi.waitFor(() => expect(state.modelsLoaded).toBe(true));
+    expect(state.models.map((m) => m.name)).toEqual(['glm-5.3-flash']);
+
+    // The next full handshake (startup retry or reconnect) re-lists models:
+    // the full catalog replaces the partial one, no merge.
+    mock().respond('list_models', CATALOG);
+    mock().emit('backend://ready', { protocolVersion: 1, commands: [], models: true });
+    await vi.waitFor(() => expect(state.models.map((m) => m.name)).toEqual([
+      'glm-5.3-flash',
+      'deepseek-v4.1-flash',
+    ]));
+  });
+
+  it('the manual refresh replaces the catalog and dedupes in-flight rounds', async () => {
+    const state = seededState({ models: true });
+    // Only this state's rounds count: earlier tests leave listener states
+    // behind whose re-fetches share the invocation log.
+    const ours = () =>
+      mock().invocations.filter(
+        (i) =>
+          i.cmd === 'list_models' &&
+          (i.args as { threadId: string } | undefined)?.threadId === state.threadId,
+      ).length;
+    let resolveFirst: (value: typeof CATALOG) => void = () => {};
+    // Only THIS state's round gets the deferred answer; any stray round gets
+    // the stale catalog and cannot hijack the resolver.
+    mock().respondWith(
+      'list_models',
+      ((args: unknown) => {
+        const threadId = (args as { threadId: string } | undefined)?.threadId;
+        if (threadId !== state.threadId) return CATALOG;
+        return new Promise<typeof CATALOG>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }) as unknown as (args: unknown) => typeof CATALOG,
+    );
+    state.attach();
+    await vi.waitFor(() => expect(ours()).toBe(1));
+    const baseline = ours();
+
+    // A second round started while the first is in flight is dropped.
+    await state.refreshModels();
+    expect(ours()).toBe(baseline);
+    expect(state.modelsFetching).toBe(true);
+    resolveFirst(CATALOG);
+    await vi.waitFor(() => expect(state.modelsFetching).toBe(false));
+    expect(state.models).toHaveLength(2);
+
+    // The button's round: a later fetch replaces the previous catalog.
+    const narrower = {
+      models: [CATALOG.models[1]],
+      default: null,
+    };
+    mock().respond('list_models', narrower);
+    await state.refreshModels();
+    expect(state.models.map((m) => m.name)).toEqual(['deepseek-v4.1-flash']);
+    expect(state.modelsFetching).toBe(false);
+  });
 });
 
 describe('Model selection on the wire', () => {

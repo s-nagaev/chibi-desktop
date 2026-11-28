@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import ChatScreen from '../ChatScreen.svelte';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
-import type { StoredThread, ThreadMeta } from '../../transport/types';
+import type { ModelsCatalog, StoredThread, ThreadMeta } from '../../transport/types';
 
 // Same conventions as App.test.ts: shared Svelte runtime + store singletons,
 // every test scripts the full seed set it depends on.
@@ -2383,6 +2383,90 @@ describe('ChatScreen startup: open the most recent thread', () => {
     expect(document.body.querySelector('[data-testid="chat-empty"]')).not.toBeNull();
     expect(mock().invocations.filter((i) => i.cmd === 'thread_load')).toHaveLength(loadBaseline);
 
+    unmount(instance);
+  });
+});
+
+describe('Composer model refresh button', () => {
+  const EXTENDED = {
+    models: [
+      ...CATALOG.models,
+      {
+        name: 'gpt-5-mini',
+        provider: 'OpenAI',
+        displayName: 'GPT-5 mini',
+        active: true,
+        imageGeneration: false,
+      },
+    ],
+    default: CATALOG.default,
+  };
+
+  function refreshButton(): HTMLButtonElement {
+    return document.body.querySelector(
+      '[data-testid="models-refresh-btn"]',
+    ) as HTMLButtonElement;
+  }
+
+  function modelSelect(): HTMLSelectElement {
+    return document.body.querySelector(
+      'select#composer-model-select',
+    ) as HTMLSelectElement;
+  }
+
+  it('re-fetches the catalog on demand and replaces the selector options', async () => {
+    seed({ models: true });
+    const instance = mount(ChatScreen, { target: target() });
+    await vi.waitFor(() => expect(modelSelect().options).toHaveLength(2));
+
+    // The list was served but incomplete (a provider's group is missing):
+    // the manual refresh asks the backend again, the result replaces the
+    // whole option list.
+    mock().respond('list_models', EXTENDED);
+    const baseline = mock().invocations.filter((i) => i.cmd === 'list_models').length;
+    refreshButton().click();
+    await vi.waitFor(() => {
+      expect(mock().invocations.filter((i) => i.cmd === 'list_models').length).toBe(
+        baseline + 1,
+      );
+      expect(modelSelect().options).toHaveLength(3);
+    });
+
+    unmount(instance);
+  });
+
+  it('disables while a refresh is in flight', async () => {
+    seed({ models: true });
+    const instance = mount(ChatScreen, { target: target() });
+    await vi.waitFor(() => {
+      expect(refreshButton()).not.toBeNull();
+      expect(refreshButton().disabled).toBe(false);
+      expect(modelSelect().options).toHaveLength(2);
+    });
+
+    const baseline = mock().invocations.filter((i) => i.cmd === 'list_models').length;
+    let resolveFetch: (value: ModelsCatalog) => void = () => {};
+    mock().respondWith(
+      'list_models',
+      (() =>
+        new Promise<ModelsCatalog>((resolve) => {
+          resolveFetch = resolve;
+        })) as unknown as (args: unknown) => ModelsCatalog,
+    );
+    refreshButton().click();
+    // The button's round must have reached list_models before the answer
+    // resolves: the invoke round trip is asynchronous (flushSync does not
+    // flush microtasks), so resolving earlier would land on a no-op.
+    await vi.waitFor(() =>
+      expect(mock().invocations.filter((i) => i.cmd === 'list_models').length).toBe(
+        baseline + 1,
+      ),
+    );
+    flushSync();
+    expect(refreshButton().disabled).toBe(true);
+
+    resolveFetch(EXTENDED);
+    await vi.waitFor(() => expect(refreshButton().disabled).toBe(false));
     unmount(instance);
   });
 });
