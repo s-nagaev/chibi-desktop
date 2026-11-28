@@ -625,7 +625,7 @@ describe('Thread renames (backend://thread_renamed)', () => {
     expect(state.title).toBe('New chat');
   });
 
-  it('patches the sidebar entry locally without a refetch', async () => {
+  it('patches the sidebar entry immediately and persists the open-thread rename', async () => {
     const state = seededState();
     mock().respond('thread_list', [
       { id: state.threadId, title: 'Old', createdAt: 0, updatedAt: 0, messageCount: 0 },
@@ -634,10 +634,106 @@ describe('Thread renames (backend://thread_renamed)', () => {
     await threads.refresh();
 
     const baselineLists = mock().invocations.filter((i) => i.cmd === 'thread_list').length;
+    mock()
+      .respond('thread_save', {
+        id: state.threadId,
+        title: 'Fresh name',
+        createdAt: 0,
+        updatedAt: 1,
+        messageCount: 0,
+      })
+      .respond('thread_list', [
+        { id: state.threadId, title: 'Fresh name', createdAt: 0, updatedAt: 1, messageCount: 0 },
+      ]);
     mock().emit('backend://thread_renamed', { threadId: state.threadId, name: 'Fresh name' });
     flushSync();
+    // The patch is instant: the row never flashes the old name.
     expect(threads.list[0].title).toBe('Fresh name');
-    expect(mock().invocations.filter((i) => i.cmd === 'thread_list').length).toBe(baselineLists);
+
+    // The rename also lands in the stored snapshot: the regular snapshot only
+    // rides send/terminal frames, so without this the reopen would restore
+    // the old name (the stale active-title bug).
+    await vi.waitFor(() => {
+      const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+      expect(save).toBeDefined();
+      expect((save?.args as { thread: StoredThread }).thread.title).toBe('Fresh name');
+      expect(mock().invocations.filter((i) => i.cmd === 'thread_list').length).toBeGreaterThan(
+        baselineLists,
+      );
+    });
+  });
+
+  it('persists an agent rename of a background thread through the store', async () => {
+    const state = seededState();
+    mock().respond('thread_list', [
+      { id: state.threadId, title: 'Open', createdAt: 0, updatedAt: 5, messageCount: 1 },
+      { id: 't-bg', title: 'Old name', createdAt: 0, updatedAt: 1, messageCount: 2 },
+    ]);
+    state.attach();
+    await threads.refresh();
+    mock()
+      .respond('thread_load', {
+        id: 't-bg',
+        title: 'Old name',
+        createdAt: 0,
+        messages: [
+          { id: 'm1', role: 'user', content: 'first' },
+          { id: 'm2', role: 'assistant', content: 'second' },
+        ],
+        lastModel: null,
+      })
+      .respond('thread_save', {
+        id: 't-bg',
+        title: 'New name',
+        createdAt: 0,
+        updatedAt: 1,
+        messageCount: 2,
+      })
+      .respond('thread_list', [
+        { id: state.threadId, title: 'Open', createdAt: 0, updatedAt: 5, messageCount: 1 },
+        { id: 't-bg', title: 'New name', createdAt: 0, updatedAt: 1, messageCount: 2 },
+      ]);
+
+    mock().emit('backend://thread_renamed', { threadId: 't-bg', name: 'New name' });
+    flushSync();
+    // The row updates instantly from the in-place patch.
+    expect(threads.list.find((t) => t.id === 't-bg')?.title).toBe('New name');
+
+    await vi.waitFor(() => {
+      // The stored snapshot carries the new title and keeps its messages.
+      const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+      const stored = (save?.args as { thread: StoredThread }).thread;
+      expect(stored.id).toBe('t-bg');
+      expect(stored.title).toBe('New name');
+      expect(stored.messages.map((m) => m.content)).toEqual(['first', 'second']);
+      // The refresh after the save keeps the row on the new name.
+      expect(threads.list.find((t) => t.id === 't-bg')?.title).toBe('New name');
+    });
+    // The open thread is untouched.
+    expect(state.title).toBe('New chat');
+  });
+
+  it('adopts the patched list title on reopen when the store still lags', async () => {
+    const state = seededState();
+    mock().respond('thread_list', [
+      { id: 't-agent', title: 'Fresh rename', createdAt: 0, updatedAt: 2, messageCount: 1 },
+    ]);
+    state.attach();
+    await threads.refresh();
+    // The store has not received the rename yet: the load returns the old name.
+    mock()
+      .respond('thread_load', {
+        id: 't-agent',
+        title: 'Old name',
+        createdAt: 1_000,
+        messages: [{ id: 'm1', role: 'user', content: 'question' }],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+
+    await state.openThread('t-agent');
+    // The list patch wins: the active title never flashes the old name.
+    expect(state.title).toBe('Fresh rename');
   });
 
   it('resets the override on newThread and clearConversation', () => {

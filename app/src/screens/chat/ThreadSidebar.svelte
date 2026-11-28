@@ -149,11 +149,12 @@
   }
 
   /**
-   * The visible title of a row: the open thread follows the chat state
-   * (override-aware), every other row the store entry.
+   * The visible title of a row: every row, open or not, reads the sidebar
+   * list, the single source the rename events patch. The chat state's title
+   * copy stays persistence-only, so a stale override can never show here.
    */
   function effectiveTitle(thread: ThreadMeta): string {
-    return thread.id === chat.threadId ? chat.title : thread.title;
+    return thread.title;
   }
 
   async function commitRename(id: string): Promise<void> {

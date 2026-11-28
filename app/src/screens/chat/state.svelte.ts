@@ -292,7 +292,12 @@ export class ChatState {
     this.resetRequestState();
     // The stored title is the persisted view of the override (the getter
     // prefers it), so restoring it keeps backend renames across restarts.
-    this.titleOverride = stored.title === '' ? null : stored.title;
+    // A rename event that has not landed in the store yet is already visible
+    // in the sidebar list: that patch is the fresher copy, so it wins when
+    // the two disagree (otherwise the reopen resurrects the old name).
+    const listed = threads.list.find((t) => t.id === stored.id);
+    const restored = listed && listed.title !== stored.title ? listed.title : stored.title;
+    this.titleOverride = restored === '' ? null : restored;
     this.groupOverride = stored.group?.trim() ? stored.group : null;
     // The answer arrives as `backend://cwd_update`, not as the call's value;
     // a failed probe is best effort (the chip simply stays hidden).
@@ -815,9 +820,19 @@ export class ChatState {
   }
 
   private onThreadRenamed(event: ThreadRenamedEvent): void {
-    if (event.threadId !== this.threadId) return;
+    if (event.threadId !== this.threadId) {
+      // A background thread has no in-memory copy: persist the rename so the
+      // stored snapshot (and every later reopen) carries the new name.
+      void threads.renameStored(event.threadId, event.name);
+      return;
+    }
     this.titleOverride = event.name;
     threads.applyRename(event.threadId, event.name);
+    // The regular snapshot only rides send/terminal frames; persist here too,
+    // so a rename landing after the last turn is not lost: the next reopen
+    // restores `titleOverride` from the stored title, and a stale store would
+    // bring the old name back (the stale active-title bug).
+    void this.save();
   }
 
   /** A re-fetch (`list_models`) fans the same catalog out as this event. */
