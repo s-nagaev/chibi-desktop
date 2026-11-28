@@ -410,7 +410,7 @@ function sameInstances(a: readonly CompatInstance[], b: readonly CompatInstance[
 function fromWire(d: KeyDef, kv: KeyValueWire | undefined): BackendValue {
   // Only an ACTIVE line carries a value: a commented-out key was deleted or
   // cleared (the engine's clear() comments it out), so it must adopt the
-  // default exactly like an absent one — the old value never resurfaces.
+  // default exactly like an absent one: the old value never resurfaces.
   const present = kv !== undefined && kv.state === 'active';
   const raw = present ? (kv?.value ?? '') : '';
   if (d.kind === 'bool') {
