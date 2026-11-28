@@ -201,7 +201,14 @@ impl BackendClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // Never leave orphan processes behind if we are dropped in the middle of the protocol.
-            .kill_on_drop(true);
+            .kill_on_drop(true)
+            // A `CHIBI_ENV=dev` leaked from the launching shell (via `open` /
+            // LaunchServices) made the backend skip the user settings file
+            // entirely (`chibi/config/app.py`), silently emptying the models
+            // list. The desktop app always needs production settings
+            // semantics; a dev backend is opt-in through `CHIBI_BACKEND_BIN`,
+            // never through the inherited environment.
+            .env_remove("CHIBI_ENV");
 
         // R1-A: prepend the resolved backend bin dir(s) to the child PATH so
         // the freshly installed binary (and any helper it shells out to) is
@@ -760,6 +767,47 @@ mod tests {
         );
         let _ = std::fs::remove_file(&probe);
         let _ = std::fs::remove_dir_all(&extra);
+    }
+
+    /// The spawned backend must NOT inherit `CHIBI_ENV`: in dev mode the
+    /// backend ignores the user settings file entirely, which silently
+    /// empties the models list (the overnight-bug regression this guards).
+    #[tokio::test]
+    async fn spawned_child_does_not_inherit_chibi_env() {
+        // SAFETY: same single-threaded seam as pipeline_integration.rs; no
+        // other test in this binary reads `CHIBI_ENV`, and the value is
+        // removed again before the assertions.
+        unsafe { std::env::set_var("CHIBI_ENV", "dev") };
+        let probe = std::env::temp_dir().join(format!("chibi-envprobe-{}", uuid::Uuid::new_v4()));
+        // The child writes its own `$CHIBI_ENV` (empty after the strip) to
+        // the probe file, then blocks so the pipe stays open.
+        let script = format!("printf '%s' \"$CHIBI_ENV\" > {}; sleep 60", probe.display());
+        let mut client = BackendClient::spawn_command(
+            ".",
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            &[],
+            Arc::new(DiagLogSink),
+        )
+        .await
+        .expect("sh is always spawnable");
+        // Give the shell a moment to write the file.
+        for _ in 0..50 {
+            if std::fs::read_to_string(&probe).is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        client.kill().await;
+        // Restore the parent process env before asserting.
+        unsafe { std::env::remove_var("CHIBI_ENV") };
+
+        let child_env =
+            std::fs::read_to_string(&probe).expect("child must have written $CHIBI_ENV");
+        assert!(
+            child_env.is_empty(),
+            "CHIBI_ENV must be stripped from the spawned child env, got: {child_env:?}"
+        );
+        let _ = std::fs::remove_file(&probe);
     }
 
     #[tokio::test]

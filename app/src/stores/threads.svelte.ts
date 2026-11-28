@@ -44,6 +44,26 @@ class ThreadsStore {
   }
 
   /**
+   * Persist an agent-side rename of a background (not open) thread: patch the
+   * sidebar entry for the instant update, then push the title into the stored
+   * snapshot via a load-mutate-save round trip (like `setGroup`), so later
+   * `thread_load`s return the new name instead of resurrecting the old one.
+   * Only for background threads: the open thread's snapshot belongs to the
+   * chat state, a stale load here would clobber its newer messages.
+   */
+  async renameStored(threadId: string, title: string): Promise<void> {
+    this.applyRename(threadId, title);
+    try {
+      const stored = await this.load(threadId);
+      if (stored.title === title) return;
+      await this.save({ ...stored, title });
+    } catch {
+      // Best effort: the in-place patch already shows the new name; the next
+      // successful refresh reconciles the list with the store.
+    }
+  }
+
+  /**
    * Patch one sidebar entry's folder group in place (the open thread's move
    * is persisted by the regular snapshot, like `applyRename`).
    */

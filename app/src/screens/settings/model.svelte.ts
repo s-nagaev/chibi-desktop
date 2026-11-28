@@ -12,6 +12,15 @@
 import { transport } from '../../transport';
 import { asCmdError } from '../../transport/types';
 import type { KeyValueWire, SettingsSnapshot } from '../../transport/types';
+import {
+  deriveCompatInstances,
+  isCompatKey,
+  isConsumedCompatKey,
+  managedCompatNames,
+  projectCompatEdits,
+  type CompatInstance,
+  type CompatLiveKeys,
+} from './compat';
 import { SECTIONS, defOf, sectionById, type KeyDef } from './registry';
 
 export type BackendValue = string | boolean;
@@ -85,6 +94,15 @@ export class SettingsModel {
   forceNextSave = $state(false);
   /** Providers rows in configured-first order (refreshed on load/save/reset). */
   providerOrder = $state<KeyDef[]>([]);
+  /**
+   * Compatible-provider instances derived from the live compat keys as of the
+   * last load/save (the saved side of the one-unit instance diff).
+   */
+  compatSaved = $state<CompatInstance[]>([]);
+  /** Editable instance cards (the draft side of the one-unit instance diff). */
+  compatDraft = $state<CompatInstance[]>([]);
+  /** Active compat keys on disk as of the last load/save (projection base). */
+  compatLive = $state<CompatLiveKeys>({});
 
   // -- app-level location/mode controls, derived from the keys they govern --
 
@@ -116,13 +134,22 @@ export class SettingsModel {
     this.draft = next;
     this.saved = { ...next };
     this.errors = {};
-    this.unknownValues = snap.values
-      .filter(([key]) => !defOf(key) && !isRetiredKey(key))
-      .map(([key, kv]) => [key, kv.value ?? null]);
+    this.adoptCompat(snap.values);
+    this.unknownValues = unknownOtherValues(snap.values, this.compatLive);
     this.conflictVisible = false;
     this.forceNextSave = false;
     this.loaded = true;
     this.refreshProviderOrder();
+  }
+
+  /**
+   * Derive the compatible-provider instances from the snapshot's live compat
+   * keys and reset both sides of the one-unit diff (fresh draft == saved).
+   */
+  private adoptCompat(values: [string, KeyValueWire][]): void {
+    this.compatLive = liveCompatKeys(values);
+    this.compatSaved = deriveCompatInstances(this.compatLive);
+    this.compatDraft = this.compatSaved.map((instance) => ({ ...instance }));
   }
 
   /** Reorder the provider rows: configured first, alphabetical inside each group. */
@@ -167,7 +194,21 @@ export class SettingsModel {
   }
 
   get changedCount(): number {
-    return this.changedKeys().length;
+    // The compatible-instance list counts as one dirty unit regardless of how
+    // many cards moved.
+    return this.changedKeys().length + (this.isCompatChanged() ? 1 : 0);
+  }
+
+  // -- compatible-provider instances (one draft unit) --------------------------
+
+  /** Replace the editable instance cards (the renderer's single entry point). */
+  setCompatInstances(instances: CompatInstance[]): void {
+    this.compatDraft = instances;
+  }
+
+  /** The instance list differs from the last saved state (as one unit). */
+  isCompatChanged(): boolean {
+    return !sameInstances(this.compatDraft, this.compatSaved);
   }
 
   // -- editing ---------------------------------------------------------------
@@ -201,6 +242,7 @@ export class SettingsModel {
   /** Discard every unsaved change (draft returns to the saved state). */
   discard(): void {
     this.draft = { ...this.saved };
+    this.compatDraft = this.compatSaved.map((instance) => ({ ...instance }));
     this.errors = {};
     this.refreshProviderOrder();
   }
@@ -276,12 +318,18 @@ export class SettingsModel {
     const firstInvalid = this.validateAll();
     if (firstInvalid) return { ok: false, blocked: true };
 
-    const edits = this.changedKeys().map((key) => {
-      const v = this.draft[key];
-      const value = typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v).trim();
-      // Empty string comments the key out (design-doc §6.2 / engine semantics).
-      return { key, value: value === '' ? null : value };
-    });
+    const edits = [
+      ...this.changedKeys().map((key) => {
+        const v = this.draft[key];
+        const value = typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v).trim();
+        // Empty string comments the key out (design-doc §6.2 / engine semantics).
+        return { key, value: value === '' ? null : value };
+      }),
+      // Instance projection runs on every save: even an untouched draft must
+      // clean up collision losers and stale keys, so the file never carries
+      // two live prefixes for one name.
+      ...projectCompatEdits(this.compatLive, this.compatDraft),
+    ];
 
     if (edits.length > 0) {
       try {
@@ -291,9 +339,10 @@ export class SettingsModel {
         this.forceNextSave = false;
         this.saved = { ...this.draft };
         this.path = snap.path;
-        this.unknownValues = snap.values
-          .filter(([key]) => !defOf(key) && !isRetiredKey(key))
-          .map(([key, kv]) => [key, kv.value ?? null]);
+        // Re-derive from the saved snapshot: names round-trip uppercased, so
+        // the fresh draft must adopt the persisted (uppercase) forms.
+        this.adoptCompat(snap.values);
+        this.unknownValues = unknownOtherValues(snap.values, this.compatLive);
         this.refreshProviderOrder();
       } catch (err) {
         const cmd = asCmdError(err);
@@ -321,9 +370,48 @@ function sectionList() {
   return SECTIONS;
 }
 
+/** Active compatible keys on disk, key → value (the projection base). */
+function liveCompatKeys(values: [string, KeyValueWire][]): CompatLiveKeys {
+  const live: CompatLiveKeys = {};
+  for (const [key, kv] of values) {
+    if (kv.state === 'active' && isCompatKey(key)) live[key] = kv.value ?? '';
+  }
+  return live;
+}
+
+/**
+ * "Other keys" rows: file keys the registry does not define, minus compat keys
+ * consumed by a derived instance (the key's name carries a live API key under
+ * any prefix). URL-only orphan keys and commented-out compat keys stay visible:
+ * no card claims them. A commented key keeps its name on the card but not its
+ * stored value (null renders as "(commented out)"): the value is retired.
+ */
+function unknownOtherValues(
+  values: [string, KeyValueWire][],
+  live: CompatLiveKeys,
+): [string, string | null][] {
+  const managed = managedCompatNames(live);
+  return values
+    .filter(([key]) => !defOf(key) && !isRetiredKey(key) && !isConsumedCompatKey(key, managed))
+    .map(([key, kv]) => [key, kv.state === 'active' ? (kv.value ?? null) : null]);
+}
+
+/** Order-insensitive equality of two instance lists (the one-unit diff). */
+function sameInstances(a: readonly CompatInstance[], b: readonly CompatInstance[]): boolean {
+  if (a.length !== b.length) return false;
+  const signature = (instance: CompatInstance) =>
+    `${instance.name}\u0000${instance.type}\u0000${instance.apiKey}\u0000${instance.url}`;
+  const left = a.map(signature).sort();
+  const right = b.map(signature).sort();
+  return left.every((value, i) => value === right[i]);
+}
+
 /** Map one wire KeyValueWire onto the draft value for its registry definition. */
 function fromWire(d: KeyDef, kv: KeyValueWire | undefined): BackendValue {
-  const present = kv !== undefined && kv.state !== 'absent';
+  // Only an ACTIVE line carries a value: a commented-out key was deleted or
+  // cleared (the engine's clear() comments it out), so it must adopt the
+  // default exactly like an absent one: the old value never resurfaces.
+  const present = kv !== undefined && kv.state === 'active';
   const raw = present ? (kv?.value ?? '') : '';
   if (d.kind === 'bool') {
     if (!present) return defValue(d);

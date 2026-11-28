@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import ChatScreen from '../ChatScreen.svelte';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
-import type { StoredThread, ThreadMeta } from '../../transport/types';
+import type { ModelsCatalog, StoredThread, ThreadMeta } from '../../transport/types';
 
 // Same conventions as App.test.ts: shared Svelte runtime + store singletons,
 // every test scripts the full seed set it depends on.
@@ -1760,6 +1760,107 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
 
     unmount(instance);
   });
+
+  it('shows the renamed title when an inactive thread is selected (stale-header regression)', async () => {
+    // The bug: the agent renamed the thread while it sat inactive in the
+    // sidebar (the row showed the new name), but selecting it brought the old
+    // name back, because the open title was restored from the stale stored
+    // snapshot instead of the patched sidebar entry.
+    const now = Date.now();
+    seed({
+      threadList: [
+        {
+          id: 't-open',
+          title: 'Open chat',
+          createdAt: 0,
+          updatedAt: now,
+          messageCount: 1,
+        },
+        {
+          id: 't-bg',
+          title: 'Old name',
+          createdAt: 0,
+          updatedAt: now - 1_000,
+          messageCount: 1,
+        },
+      ],
+    });
+    mock()
+      .respondWith('thread_load', (args: unknown) => {
+        const { threadId } = args as { threadId: string };
+        return threadId === 't-open'
+          ? {
+              id: 't-open',
+              title: 'Open chat',
+              createdAt: 0,
+              messages: [{ id: 'm1', role: 'user', content: 'open question' }],
+              lastModel: null,
+            }
+          : {
+              // The store has not received the rename yet: the load still
+              // carries the old name, the sidebar patch is the fresher copy.
+              id: 't-bg',
+              title: 'Old name',
+              createdAt: 0,
+              messages: [{ id: 'm2', role: 'user', content: 'background question' }],
+              lastModel: null,
+            };
+      })
+      .respond('get_cwd', undefined)
+      .respond('thread_save', {
+        id: 't-bg',
+        title: 'Renamed in background',
+        createdAt: 0,
+        updatedAt: now - 1_000,
+        messageCount: 1,
+      });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
+      // The startup auto-open picked the most recent thread.
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Open chat',
+      );
+    });
+
+    // The agent renames the inactive thread: its row shows the new name.
+    // The rename persists through a load-mutate-save round trip, whose
+    // refresh returns the store with the new title.
+    mock().respond('thread_list', [
+      { id: 't-open', title: 'Open chat', createdAt: 0, updatedAt: now, messageCount: 1 },
+      {
+        id: 't-bg',
+        title: 'Renamed in background',
+        createdAt: 0,
+        updatedAt: now - 1_000,
+        messageCount: 1,
+      },
+    ]);
+    mock().emit('backend://thread_renamed', {
+      threadId: 't-bg',
+      name: 'Renamed in background',
+    });
+    await vi.waitFor(() => {
+      const items = [...document.body.querySelectorAll('[data-testid="thread-item"]')];
+      expect(items[1]?.textContent).toContain('Renamed in background');
+      expect(items[0]?.textContent).toContain('Open chat');
+    });
+
+    // Selecting the renamed thread shows the new name everywhere, without a
+    // reselect cycle and without the old name flashing back.
+    (document.body.querySelectorAll('[data-testid="thread-item"]')[1] as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Renamed in background',
+      );
+    });
+    const items = [...document.body.querySelectorAll('[data-testid="thread-item"]')];
+    expect(items[1]?.textContent).toContain('Renamed in background');
+
+    unmount(instance);
+  });
 });
 
 
@@ -2478,6 +2579,90 @@ describe('ChatScreen startup: open the most recent thread', () => {
     expect(document.body.querySelector('[data-testid="chat-empty"]')).not.toBeNull();
     expect(mock().invocations.filter((i) => i.cmd === 'thread_load')).toHaveLength(loadBaseline);
 
+    unmount(instance);
+  });
+});
+
+describe('Composer model refresh button', () => {
+  const EXTENDED = {
+    models: [
+      ...CATALOG.models,
+      {
+        name: 'gpt-5-mini',
+        provider: 'OpenAI',
+        displayName: 'GPT-5 mini',
+        active: true,
+        imageGeneration: false,
+      },
+    ],
+    default: CATALOG.default,
+  };
+
+  function refreshButton(): HTMLButtonElement {
+    return document.body.querySelector(
+      '[data-testid="models-refresh-btn"]',
+    ) as HTMLButtonElement;
+  }
+
+  function modelSelect(): HTMLSelectElement {
+    return document.body.querySelector(
+      'select#composer-model-select',
+    ) as HTMLSelectElement;
+  }
+
+  it('re-fetches the catalog on demand and replaces the selector options', async () => {
+    seed({ models: true });
+    const instance = mount(ChatScreen, { target: target() });
+    await vi.waitFor(() => expect(modelSelect().options).toHaveLength(2));
+
+    // The list was served but incomplete (a provider's group is missing):
+    // the manual refresh asks the backend again, the result replaces the
+    // whole option list.
+    mock().respond('list_models', EXTENDED);
+    const baseline = mock().invocations.filter((i) => i.cmd === 'list_models').length;
+    refreshButton().click();
+    await vi.waitFor(() => {
+      expect(mock().invocations.filter((i) => i.cmd === 'list_models').length).toBe(
+        baseline + 1,
+      );
+      expect(modelSelect().options).toHaveLength(3);
+    });
+
+    unmount(instance);
+  });
+
+  it('disables while a refresh is in flight', async () => {
+    seed({ models: true });
+    const instance = mount(ChatScreen, { target: target() });
+    await vi.waitFor(() => {
+      expect(refreshButton()).not.toBeNull();
+      expect(refreshButton().disabled).toBe(false);
+      expect(modelSelect().options).toHaveLength(2);
+    });
+
+    const baseline = mock().invocations.filter((i) => i.cmd === 'list_models').length;
+    let resolveFetch: (value: ModelsCatalog) => void = () => {};
+    mock().respondWith(
+      'list_models',
+      (() =>
+        new Promise<ModelsCatalog>((resolve) => {
+          resolveFetch = resolve;
+        })) as unknown as (args: unknown) => ModelsCatalog,
+    );
+    refreshButton().click();
+    // The button's round must have reached list_models before the answer
+    // resolves: the invoke round trip is asynchronous (flushSync does not
+    // flush microtasks), so resolving earlier would land on a no-op.
+    await vi.waitFor(() =>
+      expect(mock().invocations.filter((i) => i.cmd === 'list_models').length).toBe(
+        baseline + 1,
+      ),
+    );
+    flushSync();
+    expect(refreshButton().disabled).toBe(true);
+
+    resolveFetch(EXTENDED);
+    await vi.waitFor(() => expect(refreshButton().disabled).toBe(false));
     unmount(instance);
   });
 });

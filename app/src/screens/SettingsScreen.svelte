@@ -8,7 +8,7 @@
    * disk-conflict flow); app-level prefs go through the `appSettings` store
    * (`get_app_settings` / `set_app_settings`) and never touch the dotenv file.
    */
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
 
   import { router } from '../lib/router.svelte';
   import { connection } from '../stores/connection.svelte';
@@ -27,14 +27,27 @@
     KIND_LABEL,
     SECTIONS,
     TOTAL_ROWS,
+    compatInstancesDef,
     isFullWidth,
     sectionById,
     type KeyDef,
     type SectionDef,
   } from './settings/registry';
   import { SettingsModel } from './settings/model.svelte';
+  import CompatProviders from './settings/CompatProviders.svelte';
+  import {
+    BUILTIN_PROVIDER_NAMES,
+    CUSTOM_OPTION,
+    comboOptionValues,
+    filterInstances,
+    instanceIgnored,
+    providerComboState,
+    validInstanceNames,
+    validateCompatInstances,
+  } from './settings/compat-ui';
 
   const model = new SettingsModel();
+  let compatRef: ReturnType<typeof CompatProviders> | null = $state(null);
 
   // -- app-level prefs (draft of the `AppSettings` document fields) ----------
   let appBin = $state('');
@@ -85,6 +98,10 @@
   const isDirty = $derived(dirtyCount > 0);
   const providerSetCount = $derived(providers.keys.filter((d) => model.isSet(d)).length);
   const providerDefCount = $derived(providers.keys.length - providerSetCount);
+  // Compatible-provider counts for the nav chip (mockup: "N instances · M
+  // configured" in the section header, N in the sidebar); fully-empty cards
+  // count nowhere.
+  const compatInstanceCount = $derived(model.compatDraft.filter((inst) => !instanceIgnored(inst)).length);
   const theme = $derived(appSettings.settings?.theme ?? DEFAULT_THEME);
   const backendState = $derived(connection.connection.state);
   const hasQuery = $derived(globalQuery.trim() !== '');
@@ -211,7 +228,30 @@
   }
 
   function visibleRowCount(section: SectionDef): number {
+    // The compat section matches like its cards do (mockup dataset.search:
+    // name + URL + type), not like a key list. The placeholder row itself is
+    // referenced directly (the SectionDef carries no keys, so the provenance
+    // row counts stay at the mockup's 102/2/100).
+    if (section.id === 'compat') return compatMatches() > 0 ? 1 : 0;
     return section.keys.filter((d) => !rowHidden(section, d)).length;
+  }
+
+  /**
+   * Compat-card matches under the active global query; everything matches
+   * while the query only hits the section's own key text or description.
+   */
+  function compatMatches(): number {
+    const q = globalQuery.trim().toLowerCase();
+    if (q === '') return compatInstanceCount;
+    const d = compatInstancesDef;
+    if (d && `${d.k} ${d.desc}`.toLowerCase().includes(q)) return compatInstanceCount;
+    return filterInstances(model.compatDraft, globalQuery).length;
+  }
+
+  /** Sidebar count per section (mockup: the compat chip shows the instance count). */
+  function navCount(section: SectionDef): number {
+    if (section.id === 'compat') return hasQuery ? compatMatches() : compatInstanceCount;
+    return hasQuery ? visibleRowCount(section) : section.keys.length;
   }
 
   function providerVisibleCount(group: 'set' | 'default'): number {
@@ -288,6 +328,24 @@
     } else {
       model.setKey(d.k, mode);
     }
+  }
+
+  /**
+   * Routing provider combo (mockup combo change handler): picking a named
+   * option writes it; picking "custom…" keeps the value in the free-text
+   * reveal (clearing it first when it was a named option) and focuses the
+   * input, so unset, hand-typed and deleted-instance names all survive.
+   */
+  function onProviderComboChange(d: KeyDef, value: string): void {
+    if (value !== CUSTOM_OPTION) {
+      model.setKey(d.k, value);
+      return;
+    }
+    const prev = String(model.draft[d.k] ?? '');
+    if (comboOptionValues(model.compatDraft).includes(prev)) model.setKey(d.k, '');
+    void tick().then(() => {
+      document.querySelector<HTMLElement>(`[data-testid="custom-${d.k}"]`)?.focus();
+    });
   }
 
   function toggleReveal(key: string): void {
@@ -375,6 +433,11 @@
     const firstInvalid = model.validateAll();
     if (firstInvalid) {
       scrollToKey(firstInvalid);
+      return;
+    }
+    const compat = validateCompatInstances(model.compatDraft);
+    if (!compat.ok && compat.firstBad) {
+      compatRef?.focusBad(compat.firstBad);
       return;
     }
     saving = true;
@@ -487,7 +550,7 @@
           {#if globalQuery.trim() === '' || visibleRowCount(s) > 0}
             <button type="button" class="nav-link" class:active={activeNav === `sec-${s.id}`} onclick={() => scrollToSection(`sec-${s.id}`)}>
               <span>{s.title}</span>
-              <span class="nav-count">{hasQuery ? visibleRowCount(s) : s.keys.length}</span>
+              <span class="nav-count">{navCount(s)}</span>
             </button>
           {/if}
         {/each}
@@ -671,7 +734,15 @@
 
       <!-- ============ backend dotenv sections ============ -->
       {#each SECTIONS as s (s.id)}
-        {#if globalQuery.trim() === '' || visibleRowCount(s) > 0}
+        {#if s.id === 'compat'}
+          {#if globalQuery.trim() === '' || visibleRowCount(s) > 0}
+            <!-- SectionDef-driven mount (compatible-providers/plan.md task 3):
+                 the registry places the section right after Providers; the
+                 widget renders the whole section incl. its instance-count chip
+                 and the card filter (mockup renderCompat). -->
+            <CompatProviders bind:this={compatRef} model={model} />
+          {/if}
+        {:else if globalQuery.trim() === '' || visibleRowCount(s) > 0}
         <section class="section" id={`sec-${s.id}`} data-testid={`section-${s.id}`}>
           <div class="section-head">
             <div class="section-title-row">
@@ -876,6 +947,38 @@
                         value={String(model.draft[d.k] ?? '')}
                         oninput={(e) => setKey(d.k, e.currentTarget.value)}
                       ></textarea>
+                    {:else if d.kind === 'provider-combo'}
+                      {@const combo = providerComboState(String(model.draft[d.k] ?? ''), model.compatDraft)}
+                      <div class="inline-control">
+                        <select
+                          class="select"
+                          style="min-width:180px"
+                          aria-label={d.k}
+                          data-testid={`control-${d.k}`}
+                          value={combo.selected}
+                          onchange={(e) => onProviderComboChange(d, e.currentTarget.value)}
+                        >
+                          {#each BUILTIN_PROVIDER_NAMES as name (name)}
+                            <option value={name}>{name}</option>
+                          {/each}
+                          {#each validInstanceNames(model.compatDraft) as name}
+                            <option value={name}>{name} (custom)</option>
+                          {/each}
+                          <option value={CUSTOM_OPTION}>custom…</option>
+                        </select>
+                      </div>
+                      {#if combo.showCustom}
+                        <input
+                          class="text-input w-wide"
+                          type="text"
+                          spellcheck="false"
+                          placeholder={d.ex ? `provider name (e.g. ${d.ex})` : 'provider name'}
+                          aria-label={`${d.k} custom provider`}
+                          data-testid={`custom-${d.k}`}
+                          value={combo.customValue}
+                          oninput={(e) => setKey(d.k, e.currentTarget.value)}
+                        />
+                      {/if}
                     {:else}
                       <div class="inline-control">
                         <input

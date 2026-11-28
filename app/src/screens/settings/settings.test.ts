@@ -4,10 +4,11 @@
  * dirty bar, validation block, conflict banner, save, restart modal, provider
  * filter, conditional reveal. No backend installed, no Tauri shell.
  */
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import SettingsScreen from '../SettingsScreen.svelte';
+import { APP_ROWS, BACKEND_ROWS, SECTIONS, TOTAL_ROWS, sectionById } from './registry';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { KeyValueWire, SettingsSnapshot } from '../../transport/types';
@@ -91,7 +92,7 @@ beforeEach(() => {
 });
 
 describe('SettingsScreen (UI-level, over MockTransport)', () => {
-  it('loads the snapshot and renders the 10 backend sections with counts and app cards', async () => {
+  it('loads the snapshot and renders the 11 backend sections with counts and app cards', async () => {
     seedSnapshot([
       ['OPENAI_API_KEY', kv('active', 'sk-test')],
       ['TEMPERATURE', kv('active', '1.0')],
@@ -101,6 +102,7 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
 
     for (const id of [
       'providers',
+      'compat',
       'routing',
       'behavior',
       'capabilities',
@@ -112,10 +114,28 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
       'advanced',
     ]) {
       expect(q(el, `[data-testid="section-${id}"]`)).not.toBeNull();
-      expect(q(el, `[data-testid="count-${id}"]`)?.textContent).toContain('keys ·');
+      // The compat chip follows the mockup's instance format, not "keys ·".
+      if (id !== 'compat') expect(q(el, `[data-testid="count-${id}"]`)?.textContent).toContain('keys ·');
     }
-    // Sidebar nav carries the 10 backend sections.
-    expect(el.querySelectorAll('.settings-nav .nav-link').length).toBe(13);
+    // The compat section sits at the mockup position: right after Providers,
+    // not appended last.
+    expect(q(el, '[data-testid="section-compat"]')?.previousElementSibling).toBe(
+      q(el, '[data-testid="section-providers"]'),
+    );
+    // Sidebar nav carries the 11 backend sections.
+    expect(el.querySelectorAll('.settings-nav .nav-link').length).toBe(14);
+    // Provenance parity with the mockup (design/ui-mockup/settings.html):
+    // the compat group placeholder stays out of the row counts, so the
+    // constants pin at 106 backend keys + 2 app-level controls = 108 rows.
+    expect(BACKEND_ROWS).toBe(106);
+    expect(APP_ROWS).toBe(2);
+    expect(TOTAL_ROWS).toBe(108);
+    // The compat nav chip counts instances, not registry rows.
+    const navLinks = [...el.querySelectorAll('.settings-nav .nav-link')];
+    const compatNav = navLinks.find((b) => b.textContent?.includes('Compatible providers'));
+    expect(compatNav?.querySelector('.nav-count')?.textContent).toBe('0');
+    // Empty draft: the section header chip shows the mockup's zero state.
+    expect(q(el, '[data-testid="count-compat"]')?.textContent).toContain('0 instances · 0 configured');
 
     // The seeded key is marked "set"; TEMPERATURE at its default is not.
     const openaiRow = q(el, '[data-testid="row-OPENAI_API_KEY"]');
@@ -125,6 +145,16 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     expect(tempRow?.classList.contains('is-set')).toBe(false);
 
     unmount(instance);
+  });
+
+  it('registers the backend StepFun key in the providers section', () => {
+    const providers = sectionById('providers');
+    expect(providers).toBeDefined();
+    const stepfun = providers?.keys.find((d) => d.k === 'STEPFUN_API_KEY');
+    expect(stepfun).toBeDefined();
+    expect(stepfun?.kind).toBe('secret');
+    // The mockup SECTIONS mirror stays key-for-key with the registry.
+    expect(SECTIONS.find((s) => s.id === 'providers')?.keys.some((d) => d.k === 'STEPFUN_API_KEY')).toBe(true);
   });
 
   it('never shows retired keys and never transmits them on save', async () => {
@@ -332,6 +362,283 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('keeps compatible-provider keys out of the other-keys card', async () => {
+    seedSnapshot([
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local', false)],
+      ['OPENAICOMPATIBLE_LMSTUDIO_URL', kv('active', 'http://localhost:1234/v1', false)],
+      ['ANTHROPICCOMPATIBLE_PROXY_API_KEY', kv('active', 'sk-ant', false)],
+      // URL-only orphan: no card claims it, so it must surface as an
+      // "Other keys" row instead of vanishing from the UI.
+      ['OPENAICOMPATIBLE_ORPHAN_URL', kv('active', 'http://localhost:9999/v1', false)],
+      ['SOME_LEGACY_KEY', kv('active', 'legacy', false)],
+      ['OPENAI_API_KEY', kv('active', 'sk-test')],
+    ]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    // Every instance would otherwise appear twice (editable card + stale
+    // read-only row); the compat keys belong to the compat section instead.
+    const other = q(el, '[data-testid="other-keys"]');
+    expect(other).not.toBeNull();
+    expect(other?.textContent).toContain('SOME_LEGACY_KEY');
+    // Orphan compat keys stay visible: no derived instance consumes them.
+    expect(other?.textContent).toContain('OPENAICOMPATIBLE_ORPHAN_URL');
+    // Consumed keys (name with a live API key) stay out of the card.
+    expect(other?.textContent).not.toContain('OPENAICOMPATIBLE_LMSTUDIO_API_KEY');
+    expect(other?.textContent).not.toContain('OPENAICOMPATIBLE_LMSTUDIO_URL');
+    expect(other?.textContent).not.toContain('ANTHROPICCOMPATIBLE_PROXY_API_KEY');
+
+    unmount(instance);
+  });
+
+  it('renders compatible-provider cards and blocks an invalid save (compat UI smoke)', async () => {
+    seedSnapshot([
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+      ['OPENAICOMPATIBLE_LMSTUDIO_URL', kv('active', 'http://localhost:1234/v1')],
+    ]);
+    mock().respond(
+      'backend_settings_save',
+      snapshot([
+        ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+        ['OPENAICOMPATIBLE_LMSTUDIO_URL', kv('active', 'http://localhost:1234/v1')],
+        ['ANTHROPICCOMPATIBLE_PROXY_API_KEY', kv('active', 'sk-ant')],
+      ]),
+    );
+    const { instance, el } = mountScreen();
+    await settle();
+
+    // The standalone section renders the derived card with its env-key chips.
+    expect(q(el, '[data-testid="section-compat"]')).not.toBeNull();
+    expect(q(el, '[data-testid="count-compat"]')?.textContent).toContain('1 instances · 1 configured');
+    expect((q(el, '[data-testid="compat-name-0"]') as HTMLInputElement).value).toBe('LMSTUDIO');
+    expect(q(el, '[data-testid="compat-chip-0-apikey"]')?.textContent).toBe('OPENAICOMPATIBLE_LMSTUDIO_API_KEY');
+    expect(q(el, '[data-testid="compat-chip-0-url"]')?.textContent).toBe('OPENAICOMPATIBLE_LMSTUDIO_URL');
+
+    // The card filter works over name + URL + type.
+    const filter = q(el, '[data-testid="compat-filter"]') as HTMLInputElement;
+    filter.value = 'no-such-instance';
+    filter.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(q(el, '[data-testid="compat-card-0"]')).toBeNull();
+    expect(q(el, '[data-testid="compat-no-match"]')).not.toBeNull();
+    filter.value = '';
+    filter.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    // "+ Add provider" appends a focused empty card; the bar counts the
+    // instance list as one dirty unit.
+    (q(el, '[data-testid="compat-add"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(q(el, '[data-testid="compat-card-1"]')).not.toBeNull();
+    // Regression (review issue 1): the new card is the last of a non-empty
+    // list, so focus must land on compat-name-1, not stay on the add button.
+    await tick();
+    expect(document.activeElement).toBe(q(el, '[data-testid="compat-name-1"]'));
+    expect(q(el, '[data-testid="save-bar"]')?.classList.contains('visible')).toBe(true);
+    expect(q(el, '[data-testid="dirty-count"]')?.textContent).toContain('1 changed');
+
+    // Name the new card (a named card with no key is no longer ignored).
+    (q(el, '[data-testid="compat-name-1"]') as HTMLInputElement).value = 'PROXY';
+    (q(el, '[data-testid="compat-name-1"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    // The empty key blocks the save: no transport call, visible error.
+    const savesBefore = mock().invocations.filter((c) => c.cmd === 'backend_settings_save').length;
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(mock().invocations.filter((c) => c.cmd === 'backend_settings_save').length).toBe(savesBefore);
+    expect(q(el, '[data-testid="compat-err-1-key"]')?.textContent).toContain('API key is required');
+
+    // Finish the card as an anthropic instance; the save projects its keys.
+    const type = q(el, '[data-testid="compat-type-1"]') as HTMLSelectElement;
+    type.value = 'anthropic';
+    type.dispatchEvent(new Event('change', { bubbles: true }));
+    (q(el, '[data-testid="compat-apikey-1"]') as HTMLInputElement).value = 'sk-ant';
+    (q(el, '[data-testid="compat-apikey-1"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="restart-modal"]')).not.toBeNull();
+    });
+    const saves = mock().invocations.filter((c) => c.cmd === 'backend_settings_save');
+    expect((saves[saves.length - 1].args as { request: { edits: { key: string; value: string }[] } }).request.edits).toEqual([
+      { key: 'ANTHROPICCOMPATIBLE_PROXY_API_KEY', value: 'sk-ant' },
+    ]);
+
+    unmount(instance);
+  });
+
+  it('focuses the name field of the first card added to an empty compat list', async () => {
+    seedSnapshot([]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    expect(q(el, '[data-testid="compat-card-0"]')).toBeNull();
+
+    // Regression (review issue 1): with the list empty, the appended card sits
+    // at index 0 and its name field must receive the focus (the old code read
+    // the list length after the model update and targeted a missing index 1).
+    (q(el, '[data-testid="compat-add"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(q(el, '[data-testid="compat-card-0"]')).not.toBeNull();
+    await tick();
+    expect(document.activeElement).toBe(q(el, '[data-testid="compat-name-0"]'));
+    expect(document.activeElement).not.toBe(q(el, '[data-testid="compat-add"]'));
+
+    unmount(instance);
+  });
+
+  it('jumps the focus to the offending compat field when a card blocks the save', async () => {
+    seedSnapshot([['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')]]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    // A second card with an invalid name blocks the save on the name field.
+    (q(el, '[data-testid="compat-add"]') as HTMLButtonElement).click();
+    flushSync();
+    const name = q(el, '[data-testid="compat-name-1"]') as HTMLInputElement;
+    name.value = 'BAD NAME';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    const savesBefore = mock().invocations.filter((c) => c.cmd === 'backend_settings_save').length;
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(mock().invocations.filter((c) => c.cmd === 'backend_settings_save').length).toBe(savesBefore);
+    expect(q(el, '[data-testid="compat-err-1-name"]')?.textContent).toContain('Only letters, digits');
+    await tick();
+    expect(document.activeElement).toBe(q(el, '[data-testid="compat-name-1"]'));
+
+    // Fixing the name moves the block to the empty API-key field of the same
+    // card: the jump follows the first bad field in card order.
+    name.value = 'PROXY';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    flushSync();
+    await tick();
+    expect(document.activeElement).toBe(q(el, '[data-testid="compat-apikey-1"]'));
+    expect(q(el, '[data-testid="compat-err-1-key"]')?.textContent).toContain('API key is required');
+
+    unmount(instance);
+  });
+
+  it('removes an instance card as one dirty unit and comments its keys out on save', async () => {
+    seedSnapshot([
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+      ['OPENAICOMPATIBLE_LMSTUDIO_URL', kv('active', 'http://localhost:1234/v1')],
+    ]);
+    mock().respond('backend_settings_save', snapshot([]));
+    const { instance, el } = mountScreen();
+    await settle();
+
+    expect(q(el, '[data-testid="compat-card-0"]')).not.toBeNull();
+    (q(el, '[data-testid="compat-delete-0"]') as HTMLButtonElement).click();
+    flushSync();
+
+    expect(q(el, '[data-testid="compat-card-0"]')).toBeNull();
+    expect(q(el, '[data-testid="save-bar"]')?.classList.contains('visible')).toBe(true);
+    expect(q(el, '[data-testid="dirty-count"]')?.textContent).toContain('1 changed');
+    // Zero instances: the header chip shows the mockup's empty state.
+    expect(q(el, '[data-testid="count-compat"]')?.textContent).toContain('0 instances · 0 configured');
+
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="restart-modal"]')).not.toBeNull();
+    });
+    const saves = mock().invocations.filter((c) => c.cmd === 'backend_settings_save');
+    expect((saves[saves.length - 1].args as { request: { edits: { key: string; value: string | null }[] } }).request.edits).toEqual([
+      { key: 'OPENAICOMPATIBLE_LMSTUDIO_API_KEY', value: null },
+      { key: 'OPENAICOMPATIBLE_LMSTUDIO_URL', value: null },
+    ]);
+
+    unmount(instance);
+  });
+
+  it('refreshes the routing combo options on rename/type-switch/delete and saves a picked instance', async () => {
+    seedSnapshot([
+      ['DEFAULT_PROVIDER', kv('active', 'melious')],
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+    ]);
+    mock().respond(
+      'backend_settings_save',
+      snapshot([
+        ['DEFAULT_PROVIDER', kv('active', 'GATEWAY')],
+        ['ANTHROPICCOMPATIBLE_GATEWAY_API_KEY', kv('active', 'sk-local')],
+      ]),
+    );
+    const { instance, el } = mountScreen();
+    await settle();
+
+    const def = q(el, '[data-testid="control-DEFAULT_PROVIDER"]') as HTMLSelectElement;
+    expect(Array.from(def.options).map((o) => o.value)).toContain('LMSTUDIO');
+    expect(q(el, '[data-testid="save-bar"]')?.classList.contains('visible')).toBe(false);
+
+    // Renaming the draft card moves the combo option live: the old name is
+    // gone, the new one appears without a reload.
+    const name = q(el, '[data-testid="compat-name-0"]') as HTMLInputElement;
+    name.value = 'GATEWAY';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    let options = Array.from(def.options).map((o) => o.value);
+    expect(options).toContain('GATEWAY');
+    expect(options).not.toContain('LMSTUDIO');
+
+    // A type-switch keeps the option (the name is unchanged) and re-derives
+    // the env-key chip.
+    const type = q(el, '[data-testid="compat-type-0"]') as HTMLSelectElement;
+    type.value = 'anthropic';
+    type.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(Array.from(def.options).map((o) => o.value)).toContain('GATEWAY');
+    expect(q(el, '[data-testid="compat-chip-0-apikey"]')?.textContent).toBe('ANTHROPICCOMPATIBLE_GATEWAY_API_KEY');
+
+    // The cards are the only dirty unit so far; picking the instance option
+    // adds the key as a second dirty source.
+    expect(q(el, '[data-testid="dirty-count"]')?.textContent).toContain('1 changed');
+    def.value = 'GATEWAY';
+    def.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(def.value).toBe('GATEWAY');
+    expect(q(el, '[data-testid="dirty-count"]')?.textContent).toContain('2 changed');
+
+    (q(el, '[data-testid="save-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="restart-modal"]')).not.toBeNull();
+    });
+    const saves = mock().invocations.filter((c) => c.cmd === 'backend_settings_save');
+    const edits = (saves[saves.length - 1].args as { request: { edits: { key: string; value: string | null }[] } }).request.edits;
+    expect(edits).toContainEqual({ key: 'DEFAULT_PROVIDER', value: 'GATEWAY' });
+    expect(edits).toContainEqual({ key: 'ANTHROPICCOMPATIBLE_GATEWAY_API_KEY', value: 'sk-local' });
+    expect(edits).toContainEqual({ key: 'OPENAICOMPATIBLE_LMSTUDIO_API_KEY', value: null });
+
+    unmount(instance);
+  });
+
+  it('falls back to the custom reveal when the selected instance option is deleted', async () => {
+    seedSnapshot([
+      ['DEFAULT_PROVIDER', kv('active', 'LMSTUDIO')],
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+    ]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    const def = q(el, '[data-testid="control-DEFAULT_PROVIDER"]') as HTMLSelectElement;
+    expect(def.value).toBe('LMSTUDIO');
+    expect(q(el, '[data-testid="custom-DEFAULT_PROVIDER"]')).toBeNull();
+
+    (q(el, '[data-testid="compat-delete-0"]') as HTMLButtonElement).click();
+    flushSync();
+
+    // The bare name survives: the combo drops into the custom reveal with the
+    // deleted instance prefilled instead of losing the value.
+    expect(def.value).toBe('__custom__');
+    expect((q(el, '[data-testid="custom-DEFAULT_PROVIDER"]') as HTMLInputElement).value).toBe('LMSTUDIO');
+
+    unmount(instance);
+  });
+
   it('filters the provider keys live and shows the no-match note', async () => {
     seedSnapshot([
       ['OPENAI_API_KEY', kv('active', 'sk-test')],
@@ -456,6 +763,43 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('treats commented-out keys as absent (a deleted key never resurfaces)', async () => {
+    // Overnight bug 2 regression: the engine comments a deleted key out, the
+    // draft must adopt the default instead of the retired value.
+    seedSnapshot([
+      ['CUSTOMOPENAI_API_KEY', kv('commented', 'sk-old')],
+      ['CUSTOMOPENAI_URL', kv('commented', 'http://localhost:1234/v1')],
+      ['SOME_LEGACY_KEY', kv('commented', 'legacy-secret', false)],
+      ['OPENAI_API_KEY', kv('active', 'sk-test')],
+    ]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    // Registry fields render empty with no "set" chip, and the bar stays clean.
+    for (const key of ['CUSTOMOPENAI_API_KEY', 'CUSTOMOPENAI_URL']) {
+      const row = q(el, `[data-testid="row-${key}"]`);
+      expect(row?.classList.contains('is-set')).toBe(false);
+      expect(row?.querySelector('.set-chip')).toBeNull();
+      expect((q(el, `[data-testid="control-${key}"]`) as HTMLInputElement).value).toBe('');
+    }
+    expect(q(el, '[data-testid="save-bar"]')?.classList.contains('visible')).toBe(false);
+
+    // The other-keys card shows the commented unknown key's name, never its
+    // stored value (null renders as "(commented out)").
+    const other = q(el, '[data-testid="other-keys"]');
+    expect(other?.textContent).toContain('SOME_LEGACY_KEY');
+    expect(other?.textContent).not.toContain('legacy-secret');
+    expect(other?.textContent).toContain('(commented out)');
+
+    // A live key still adopts its value as before.
+    const openaiRow = q(el, '[data-testid="row-OPENAI_API_KEY"]');
+    expect(openaiRow?.classList.contains('is-set')).toBe(true);
+    expect(openaiRow?.querySelector('.set-chip')).not.toBeNull();
+    expect((q(el, '[data-testid="control-OPENAI_API_KEY"]') as HTMLInputElement).value).toBe('sk-test');
+
+    unmount(instance);
+  });
+
   it('renders typed editors: secret masking, failover custom chain, multiline text', async () => {
     seedSnapshot([
       ['OPENAI_API_KEY', kv('active', 'sk-test')],
@@ -478,6 +822,65 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     const role = q(el, '[data-testid="control-LLM_ROLE"]');
     expect(role?.tagName).toBe('TEXTAREA');
     expect((role as HTMLTextAreaElement).value).toBe('You are precise.');
+
+    unmount(instance);
+  });
+
+  it('renders routing provider combos with live instance options and a custom reveal', async () => {
+    seedSnapshot([
+      ['DEFAULT_PROVIDER', kv('active', 'melious')],
+      ['STT_PROVIDER', kv('active', 'my-gateway')],
+      ['OPENAICOMPATIBLE_LMSTUDIO_API_KEY', kv('active', 'sk-local')],
+    ]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    // The free-text routing inputs became combo selects.
+    const def = q(el, '[data-testid="control-DEFAULT_PROVIDER"]') as HTMLSelectElement;
+    expect(def.tagName).toBe('SELECT');
+    const defOptions = Array.from(def.options).map((o) => o.value);
+    expect(defOptions).toContain('melious');
+    expect(defOptions[defOptions.length - 1]).toBe('__custom__');
+    expect(def.value).toBe('melious');
+    expect(q(el, '[data-testid="custom-DEFAULT_PROVIDER"]')).toBeNull();
+
+    // A saved value that is neither built-in nor instance keeps its value in
+    // the custom reveal instead of being dropped.
+    const stt = q(el, '[data-testid="control-STT_PROVIDER"]') as HTMLSelectElement;
+    expect(stt.value).toBe('__custom__');
+    expect((q(el, '[data-testid="custom-STT_PROVIDER"]') as HTMLInputElement).value).toBe('my-gateway');
+
+    // Draft instances appear as "(custom)" options on every routing combo.
+    const tts = q(el, '[data-testid="control-TTS_PROVIDER"]') as HTMLSelectElement;
+    const ttsOptions = Array.from(tts.options);
+    expect(ttsOptions.map((o) => o.value)).toContain('LMSTUDIO');
+    expect(ttsOptions.find((o) => o.value === 'LMSTUDIO')?.textContent).toContain('(custom)');
+
+    // Selecting "custom…" clears a previously picked named option, reveals
+    // and focuses the input (mockup combo change handler).
+    def.value = '__custom__';
+    def.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect((q(el, '[data-testid="custom-DEFAULT_PROVIDER"]') as HTMLInputElement).value).toBe('');
+    expect(document.activeElement).toBe(q(el, '[data-testid="custom-DEFAULT_PROVIDER"]'));
+
+    // Picking a named option writes it and hides the reveal again.
+    def.value = 'openai';
+    def.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(def.value).toBe('openai');
+    expect(q(el, '[data-testid="custom-DEFAULT_PROVIDER"]')).toBeNull();
+
+    // The option list live-updates from the draft cards: a completed instance
+    // card shows up on the routing combos without a reload.
+    (q(el, '[data-testid="compat-add"]') as HTMLButtonElement).click();
+    flushSync();
+    (q(el, '[data-testid="compat-name-1"]') as HTMLInputElement).value = 'MYGATEWAY';
+    (q(el, '[data-testid="compat-name-1"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
+    (q(el, '[data-testid="compat-apikey-1"]') as HTMLInputElement).value = 'sk-x';
+    (q(el, '[data-testid="compat-apikey-1"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(Array.from(tts.options).map((o) => o.value)).toContain('MYGATEWAY');
 
     unmount(instance);
   });
