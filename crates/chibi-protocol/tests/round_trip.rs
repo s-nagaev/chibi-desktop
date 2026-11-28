@@ -5,7 +5,7 @@
 use chibi_protocol::{
     AgentEventKind, Capabilities, ClientCapabilities, ClientInfo, ClientMessage, CursorPosition,
     DefaultModel, ErrorCode, ModelEntry, ProtocolVersion, Selection, ServerInfo, ServerMessage,
-    StatusState, Usage,
+    StatusState, ToolEventPhase, Usage,
 };
 
 /// Every client → server frame type defined in protocol.rs, as a canonical
@@ -25,6 +25,7 @@ fn client_frames() -> Vec<ClientMessage> {
                 cwd_updates: true,
                 streaming: true,
                 thread_renames: true,
+                tool_events: true,
             }),
         },
         ClientMessage::Request {
@@ -100,6 +101,25 @@ fn server_frames() -> Vec<ServerMessage> {
             active: 2,
             total: 5,
             name: Some("researcher".into()),
+            id: Some("5f0d6c1e4b8a4c2f8e7d3a1b9c0d2e4f".into()),
+        },
+        // Tool-call lifecycle: the `start` shape carries `name` + `args`, the
+        // `end` shape `name` + `ok` + an optional `result_preview`.
+        ServerMessage::ToolEvent {
+            request_id: "01HXY9K1ABCDEFGH".into(),
+            phase: ToolEventPhase::Start,
+            name: "read_file".into(),
+            args: Some(serde_json::json!({ "file_path": "/tmp/notes.md" })),
+            ok: None,
+            result_preview: None,
+        },
+        ServerMessage::ToolEvent {
+            request_id: "01HXY9K1ABCDEFGH".into(),
+            phase: ToolEventPhase::End,
+            name: "read_file".into(),
+            args: None,
+            ok: Some(true),
+            result_preview: Some("# Notes".into()),
         },
         ServerMessage::Delta {
             request_id: "01HXY9K1ABCDEFGH".into(),

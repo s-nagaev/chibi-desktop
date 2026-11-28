@@ -96,17 +96,19 @@ themes).
   "Generating · 482 tokens · esc to interrupt" pill — mirroring the coalesced
   `BackendEvent::Delta` flow from the stdio research (§4.4).
 - **Tool call affordance**: collapsible `<details>` block ("Bash · cargo tree …") with
-  exit-status dot and scrollable output — the `BackendEvent::Tool*` surface.
+  exit-status dot and scrollable output — delivered by the shipped `tool_event` frames
+  (`start` carries the tool name and args, `end` the exit status and a result preview).
 - **Master-agent activity line**: a Claude Code-style "● Running tool: …" line docked
-  above the composer, fed from a mock field. **Protocol note**: rendering this live
-  requires a `BackendEvent` status-frame enrichment (a "current activity" field for
-  the main agent) — a protocol extension deliberately not designed in this mockup
-  (see the HTML comment next to `#activityLine`).
+  above the composer, fed from a mock field. **Protocol note**: rendering this live is
+  derived from the shipped `tool_event` start/end frames plus `status`/delta activity.
+  A dedicated `master_activity` frame remains a deferred candidate and is not needed
+  for v1 (see the HTML comment next to `#activityLine`).
 - **Subagent status panel**: collapsible strip between the conversation and the
   composer. Summary row ("2 running · 1 queued · 1 done · 1 error"); expanded rows
   show name, role, live state chip (`running` with spinner / `done` / `queued` /
   `error` with a mock Retry), a mini progress bar and elapsed time. Five mock
-  subagents cover all four states. Collapsed state hides only the rows.
+  subagents cover all four states. Collapsed state hides only the rows. Live rows are
+  keyed by the `agent_event` per-instance `id` so same-named subagents stay distinct.
 - **Message metadata**: who · model · timestamp, deliberately small and dim
   (`--text-faint`, ≥ 4.5:1 on the app surface in every theme).
 - **Composer**: auto-growing textarea (up to 200px, then scrolls), model selector
@@ -350,11 +352,11 @@ Per the stdio research (§4.4), the UI must never touch processes — it consume
 |---|---|
 | Streaming text + caret + "Generating" pill | coalesced `Delta` chunks (~512 chars / 200 ms) |
 | Sidebar/topbar status dots, settings status row | `Status` events |
-| Tool call `<details>` block + exit dot | tool/background events |
+| Tool call `<details>` block + exit dot | `tool_event` frames (start: name + args; end: ok + result preview) |
 | Onboarding verify checklist | handshake/tool-sync/model-list events |
 | "connected · stdio" topbar pill | connection lifecycle |
-| Subagent panel rows/states | subagent `agent_event` frames |
-| Master-agent activity line | **protocol extension required** — status-frame enrichment with a "current activity" field for the main agent; not designed here |
+| Subagent panel rows/states | subagent `agent_event` frames (keyed by the per-instance `id`) |
+| Master-agent activity line | derived from `tool_event` start/end + `status`/delta activity; a dedicated `master_activity` frame stays a deferred candidate |
 
 Keep everything dependency-free: relative `themes.css` / `styles.css` / `theme.js`,
 inline SVG, inline JS, `data:` URIs only. If markdown rendering is added later, it

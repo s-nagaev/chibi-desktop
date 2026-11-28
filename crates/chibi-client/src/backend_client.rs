@@ -375,8 +375,8 @@ impl BackendClient {
 
     /// The `initialize` frame of the mandatory handshake: desktop identity
     /// (design-doc section 2.2) — client name `chibi-desktop`, version from
-    /// `CARGO_PKG_VERSION`, and all six protocol v1 capability flags `true`
-    /// (including `thread_renames`, design-doc section 8.4).
+    /// `CARGO_PKG_VERSION`, and all seven protocol v1 capability flags `true`
+    /// (including `thread_renames`, design-doc section 8.4, and `tool_events`).
     fn initialize_message() -> ClientMessage {
         ClientMessage::Initialize {
             protocol_version: ProtocolVersion::CURRENT,
@@ -391,6 +391,7 @@ impl BackendClient {
                 cwd_updates: true,
                 streaming: true,
                 thread_renames: true,
+                tool_events: true,
             }),
         }
     }
@@ -796,7 +797,7 @@ echo '{"type":"ready","protocol_version":1,"server":{"name":"chibi","version":"1
 
     /// Desktop identity (design-doc section 2.2): the `initialize` frame
     /// names the client `chibi-desktop` (not the TUI's old name), carries the
-    /// crate version, and declares all six capability flags.
+    /// crate version, and declares all seven capability flags.
     #[test]
     fn initialize_frame_carries_desktop_identity_and_all_capabilities() {
         match BackendClient::initialize_message() {
@@ -813,6 +814,7 @@ echo '{"type":"ready","protocol_version":1,"server":{"name":"chibi","version":"1
                 assert!(caps.cwd_updates, "cwd_updates capability declared");
                 assert!(caps.streaming, "streaming capability declared");
                 assert!(caps.thread_renames, "thread_renames capability declared");
+                assert!(caps.tool_events, "tool_events capability declared");
             }
             other => panic!("expected Initialize, got {other:?}"),
         }
@@ -820,7 +822,7 @@ echo '{"type":"ready","protocol_version":1,"server":{"name":"chibi","version":"1
 
     /// Same identity, proven on the wire: the mock echoes the exact JSONL
     /// line the client sends, so the serialized frame is observable
-    /// byte-for-byte (all six flags spell out `true`; `skip_serializing_if`
+    /// byte-for-byte (all seven flags spell out `true`; `skip_serializing_if`
     /// only omits `false` flags).
     #[tokio::test]
     async fn handshake_wire_frame_names_chibi_desktop() {
@@ -849,6 +851,7 @@ exit 0
             "cwd_updates",
             "streaming",
             "thread_renames",
+            "tool_events",
         ] {
             assert_eq!(value["capabilities"][flag], true, "{flag} must be true");
         }

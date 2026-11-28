@@ -4,15 +4,21 @@
    * highlighted code, sanitised HTML), streaming caret, generating pill and
    * inline terminal-error strip (`code: "cancelled"` renders as a clean
    * "Cancelled", per design-doc §3.2). User input is untrusted just like model
-   * output, so it goes through the same sanitising pipeline.
+   * output, so it goes through the same sanitising pipeline. User text keeps
+   * its own line breaks through `renderUserMarkdown` (a single newline becomes a
+   * `<br>`): the user bubble hugs its text instead of re-spacing it with
+   * `white-space: pre-wrap`.
    */
   import type { ChatMessage } from './state.svelte';
-  import { handleCodeCopyClick, renderMarkdown } from './markdown';
+  import { handleCodeCopyClick, renderMarkdown, renderUserMarkdown } from './markdown';
   import { renderMermaidPlaceholders } from './mermaid-render';
+  import { formatToolArgs } from './toolArgs';
 
   let { message }: { message: ChatMessage } = $props();
 
-  const html = $derived(renderMarkdown(message.content));
+  const html = $derived(
+    message.role === 'user' ? renderUserMarkdown(message.content) : renderMarkdown(message.content),
+  );
 
   let bubble: HTMLDivElement | null = $state(null);
 
@@ -65,6 +71,42 @@
       <span class="stream-tag" data-testid="stream-tag">&#9679; streaming</span>
     {/if}
   </div>
+
+  <!-- Thoughts and tool-call blocks sit outside the sanitised markdown island
+       (and outside `.md`, whose `details` rule would restyle them): model
+       reasoning first, then the turn's tool calls in arrival order, then the
+       answer text. -->
+  {#if message.role === 'assistant' && message.thoughts}
+    <details class="thoughts" data-testid="msg-thoughts">
+      <summary>
+        <span class="chev" aria-hidden="true"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <span class="thoughts-label">Thoughts</span>
+        <span class="thoughts-hint">model reasoning</span>
+      </summary>
+      <div class="thoughts-body">{message.thoughts}</div>
+    </details>
+  {/if}
+
+  {#if message.role === 'assistant'}
+    {#each message.toolCalls ?? [] as call (call.id)}
+      <details class="tool-call" data-testid="tool-call">
+        <summary>
+          <span class="chev" aria-hidden="true"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="tool-name">{call.name}</span>
+          <span class="tool-args">{formatToolArgs(call.args)}</span>
+          <span
+            class="dot {call.running ? 'dot-run' : call.ok === false ? 'dot-err' : 'dot-ok'}"
+            style="margin-left:auto"
+            title={call.running ? 'running' : call.ok === false ? 'failed' : 'ok'}
+            data-testid="tool-dot"
+          ></span>
+        </summary>
+        {#if call.resultPreview}
+          <div class="tool-out" data-testid="tool-out">{call.resultPreview}</div>
+        {/if}
+      </details>
+    {/each}
+  {/if}
 
   <div class="bubble md" bind:this={bubble}>
     {@html html}
@@ -149,7 +191,6 @@
     border-radius: var(--r-lg);
     padding: var(--sp-3) var(--sp-4);
     color: var(--text-primary);
-    white-space: pre-wrap;
   }
 
   .caret {

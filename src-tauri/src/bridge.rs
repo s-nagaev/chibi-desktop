@@ -72,6 +72,8 @@ pub const EVENT_BACKEND_ERROR: &str = "backend://backend_error";
 pub const EVENT_MESSAGE: &str = "backend://message";
 /// Mid-turn subagent progress.
 pub const EVENT_AGENT_EVENT: &str = "backend://agent_event";
+/// Foreground tool-call lifecycle (start/end), thread-annotated.
+pub const EVENT_TOOL_EVENT: &str = "backend://tool_event";
 /// Effective working directory update for a thread.
 pub const EVENT_CWD_UPDATE: &str = "backend://cwd_update";
 /// Agent-initiated thread rename (`thread_renamed` frame, section 8.4).
@@ -265,6 +267,13 @@ pub struct ReadyInfo {
     /// flag and simply never emits frames, so this reports the bridge-side
     /// opt-in and the frontend uses it as the panel's gate.
     pub subagents: bool,
+    /// Foreground tool-call stream (`backend://tool_event`). Mirror of
+    /// [`ReadyInfo::subagents`] for the `tool_events` opt-in: the bridge
+    /// declares `tool_events: true` in its initialize frame and the backend
+    /// then delivers `tool_event` start/end frames. Reported as the
+    /// bridge-side opt-in (an older backend ignores the flag and emits
+    /// nothing); the frontend gates the tool-call UI on it.
+    pub tool_events: bool,
 }
 
 /// One entry of the model catalog, in the frontend's camelCase wire shape.
@@ -846,6 +855,7 @@ impl Actor {
                     "commands": info.commands,
                     "models": info.models,
                     "subagents": info.subagents,
+                    "toolEvents": info.tool_events,
                 })),
             );
         }
@@ -899,6 +909,7 @@ impl Actor {
                     commands: pipeline.commands().to_vec(),
                     models: pipeline.models_capability(),
                     subagents: true,
+                    tool_events: true,
                 };
                 let cmd_tx = self.self_tx.clone();
                 self.session_seq += 1;
@@ -1028,6 +1039,9 @@ impl Actor {
             // Mirror the live path's opt-in so the subagent panel gate is
             // exercised in `--mock` mode too.
             subagents: true,
+            // Mirror the live tool-event opt-in so the tool-call UI gate is
+            // exercised in `--mock` mode too.
+            tool_events: true,
         }));
         self.set_connection(connection::CONNECTED, None);
     }
@@ -1440,6 +1454,11 @@ fn spawn_live_pumps(
             sink.clone(),
             tables.clone(),
         ),
+        tool_pump(
+            pipeline.subscribe_tool_events(),
+            sink.clone(),
+            tables.clone(),
+        ),
         message_pump(
             pipeline.subscribe_background_messages(),
             sink.clone(),
@@ -1536,7 +1555,9 @@ fn delta_pump(
 }
 
 /// Agent-event frames carry only `request_id` (section 8.1 feeds the
-/// subagent panel).
+/// subagent panel). The backend's per-instance `id` (absent from older
+/// backends) is forwarded as-is so the panel can tell two same-named
+/// concurrent subagents apart.
 fn agent_pump(
     mut rx: broadcast::Receiver<chibi_client::request_pipeline::AgentEventUpdate>,
     sink: Arc<dyn EventSink>,
@@ -1563,6 +1584,49 @@ fn agent_pump(
                             "active": update.active,
                             "total": update.total,
                             "name": update.name,
+                            "id": update.id,
+                        })),
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Tool-event frames carry only `request_id`; the bridge annotates the thread
+/// UUID from its table (like `status_pump`). Unknown ids cannot be routed and
+/// are skipped with a diagnostics trace. `args`/`ok`/`result_preview` travel
+/// verbatim (the backend already capped `args`/`result_preview` at 2000
+/// chars); `null` optionals are stripped by `no_nulls`.
+fn tool_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::ToolEventUpdate>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    tables.note_activity(&update.request_id);
+                    let Some(thread_id) = tables.thread_of(&update.request_id) else {
+                        chibi_client::diag::append_client_event(format!(
+                            "tool_event for unroutable request {} dropped",
+                            update.request_id
+                        ));
+                        continue;
+                    };
+                    sink.emit(
+                        EVENT_TOOL_EVENT,
+                        no_nulls(json!({
+                            "requestId": update.request_id,
+                            "threadId": thread_id,
+                            "phase": update.phase.as_str(),
+                            "name": update.name,
+                            "args": update.args,
+                            "ok": update.ok,
+                            "resultPreview": update.result_preview,
                         })),
                     );
                 }
@@ -2240,6 +2304,8 @@ mod tests {
 
     /// The ready payload carries the models capability, so a late window can
     /// gate the selector on `get_ready_info` without waiting for an event.
+    /// The bridge-local `subagents`/`toolEvents` opt-ins ride along as the
+    /// subagent panel's and tool-call UI's gates.
     #[tokio::test]
     async fn ready_payload_carries_the_models_capability() {
         let sink = RecordingSink::new();
@@ -2251,10 +2317,12 @@ mod tests {
             commands: vec!["/help".to_owned()],
             models: true,
             subagents: true,
+            tool_events: true,
         }));
         let payload = sink.payloads(EVENT_READY).pop().expect("ready emitted");
         assert_eq!(payload["models"], json!(true));
         assert_eq!(payload["subagents"], json!(true));
+        assert_eq!(payload["toolEvents"], json!(true));
         assert_eq!(payload["protocolVersion"], json!(1));
 
         actor.publish_ready(Some(ReadyInfo {
@@ -2263,6 +2331,7 @@ mod tests {
             commands: Vec::new(),
             models: false,
             subagents: false,
+            tool_events: false,
         }));
         let payload = sink.payloads(EVENT_READY).pop().expect("ready emitted");
         assert_eq!(
@@ -2271,6 +2340,7 @@ mod tests {
             "an unadvertised capability is reported, not dropped"
         );
         assert_eq!(payload["subagents"], json!(false));
+        assert_eq!(payload["toolEvents"], json!(false));
     }
 
     /// Section 9.3 backoff curve: attempt N waits `base * 2^(N-1)` — the
@@ -2518,6 +2588,125 @@ mod tests {
         assert!(
             events[0].get("threadId").is_some(),
             "threadId is always present, never null: {events:?}"
+        );
+    }
+
+    /// The tool pump routes `tool_event` updates through the submit-time
+    /// request table, emitting camelCase payloads (args on start, ok +
+    /// resultPreview on end) and dropping a frame whose request is unroutable.
+    #[tokio::test]
+    async fn tool_pump_routes_known_ids_and_drops_unknown_ones() {
+        use chibi_client::request_pipeline::ToolEventUpdate;
+        use chibi_protocol::ToolEventPhase;
+
+        let (tx, _rx) = broadcast::channel::<ToolEventUpdate>(8);
+        let sink = RecordingSink::new();
+        let tables = Arc::new(Tables::default());
+        let known = "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071";
+        tables.register("r1", known);
+
+        let handle = tool_pump(tx.subscribe(), Arc::new(sink.clone()), tables);
+
+        tx.send(ToolEventUpdate {
+            request_id: "r1".to_owned(),
+            phase: ToolEventPhase::Start,
+            name: "read_file".to_owned(),
+            args: Some(json!({ "file_path": "/tmp/notes.md" })),
+            ok: None,
+            result_preview: None,
+        })
+        .expect("routable start is delivered");
+        tx.send(ToolEventUpdate {
+            request_id: "r1".to_owned(),
+            phase: ToolEventPhase::End,
+            name: "read_file".to_owned(),
+            args: None,
+            ok: Some(true),
+            result_preview: Some("# Notes".to_owned()),
+        })
+        .expect("routable end is delivered");
+        tx.send(ToolEventUpdate {
+            request_id: "bridge-never-saw-it".to_owned(),
+            phase: ToolEventPhase::Start,
+            name: "bash".to_owned(),
+            args: None,
+            ok: None,
+            result_preview: None,
+        })
+        .expect("unroutable frame is consumed and dropped");
+        drop(tx);
+        handle
+            .await
+            .expect("the pump exits when the channel closes");
+
+        let events = sink.payloads(EVENT_TOOL_EVENT);
+        assert_eq!(
+            events.len(),
+            2,
+            "the unroutable frame is dropped, never forwarded: {events:?}"
+        );
+        assert_eq!(events[0]["requestId"], json!("r1"));
+        assert_eq!(events[0]["threadId"], json!(known));
+        assert_eq!(events[0]["phase"], json!("start"));
+        assert_eq!(events[0]["name"], json!("read_file"));
+        assert_eq!(events[0]["args"]["file_path"], json!("/tmp/notes.md"));
+        assert!(
+            events[0].get("ok").is_none() && events[0].get("resultPreview").is_none(),
+            "null optionals stay off the payload: {events:?}"
+        );
+        assert_eq!(events[1]["phase"], json!("end"));
+        assert_eq!(events[1]["ok"], json!(true));
+        assert_eq!(events[1]["resultPreview"], json!("# Notes"));
+        assert!(
+            events[1].get("args").is_none(),
+            "args are absent on the end frame: {events:?}"
+        );
+    }
+
+    /// The agent pump forwards the backend's per-instance `id` and omits it
+    /// when the backend predates it, so a legacy frame stays id-less.
+    #[tokio::test]
+    async fn agent_pump_forwards_per_instance_id() {
+        use chibi_client::request_pipeline::AgentEventUpdate;
+        use chibi_protocol::AgentEventKind;
+
+        let (tx, _rx) = broadcast::channel::<AgentEventUpdate>(8);
+        let sink = RecordingSink::new();
+        let tables = Arc::new(Tables::default());
+        let known = "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071";
+        tables.register("r1", known);
+
+        let handle = agent_pump(tx.subscribe(), Arc::new(sink.clone()), tables);
+
+        tx.send(AgentEventUpdate {
+            request_id: "r1".to_owned(),
+            event: AgentEventKind::Started,
+            active: 1,
+            total: 2,
+            name: Some("gpt-example".to_owned()),
+            id: Some("abc-123".to_owned()),
+        })
+        .expect("id-bearing event is delivered");
+        tx.send(AgentEventUpdate {
+            request_id: "r1".to_owned(),
+            event: AgentEventKind::Finished,
+            active: 0,
+            total: 2,
+            name: Some("gpt-example".to_owned()),
+            id: None,
+        })
+        .expect("legacy id-less event is delivered");
+        drop(tx);
+        handle
+            .await
+            .expect("the pump exits when the channel closes");
+
+        let events = sink.payloads(EVENT_AGENT_EVENT);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["id"], json!("abc-123"));
+        assert!(
+            events[1].get("id").is_none(),
+            "an absent id must not be forwarded as null: {events:?}"
         );
     }
 }

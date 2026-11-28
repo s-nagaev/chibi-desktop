@@ -3,9 +3,13 @@ import { describe, expect, it } from 'vitest';
 import {
   EVENT_INSTALL_PROGRESS,
   EVENT_MODELS,
+  EVENT_TOOL_EVENT,
+  type AgentEventEvent,
   type CommandMap,
   type EventPayloadMap,
   type InstallProgressEvent,
+  type ReadyInfo,
+  type ToolEventEvent,
 } from './types';
 
 /** The `finished` variant exactly as the emitter in install.rs builds it. */
@@ -98,5 +102,69 @@ describe('model catalog payload', () => {
 
     expect(fromEvent.default).toBeUndefined();
     expect(fromCommand.default).toBeNull();
+  });
+});
+
+describe('tool_event payload', () => {
+  it('accepts the start shape (name + args) and the end shape (ok + preview)', () => {
+    // Compile-time check: each fixture must satisfy the event-map entry for
+    // backend://tool_event.
+    const start: EventPayloadMap[typeof EVENT_TOOL_EVENT] = {
+      requestId: 'r1',
+      threadId: 'thread-1',
+      phase: 'start',
+      name: 'read_file',
+      args: { file_path: '/tmp/notes.md' },
+    };
+    const end: ToolEventEvent = {
+      requestId: 'r1',
+      threadId: 'thread-1',
+      phase: 'end',
+      name: 'read_file',
+      ok: true,
+      resultPreview: '# Notes',
+    };
+
+    expect(start.args).toEqual({ file_path: '/tmp/notes.md' });
+    expect(start.ok).toBeUndefined();
+    expect(end.args).toBeUndefined();
+    expect(end.ok).toBe(true);
+    expect(end.resultPreview).toBe('# Notes');
+  });
+});
+
+describe('ready and agent_event opt-ins', () => {
+  it('exposes the toolEvents gate and the per-instance subagent id', () => {
+    // `toolEvents` is optional on the wire: absent means off (an older bridge).
+    const legacyBridge: ReadyInfo = { protocolVersion: 1, commands: [], models: false };
+    const currentBridge: ReadyInfo = {
+      protocolVersion: 1,
+      commands: [],
+      models: true,
+      subagents: true,
+      toolEvents: true,
+    };
+    expect(legacyBridge.toolEvents).toBeUndefined();
+    expect(currentBridge.toolEvents).toBe(true);
+
+    const withId: AgentEventEvent = {
+      requestId: 'r1',
+      threadId: 'thread-1',
+      event: 'started',
+      active: 1,
+      total: 2,
+      name: 'gpt-example',
+      id: 'abc-123',
+    };
+    const legacyEvent: AgentEventEvent = {
+      requestId: 'r1',
+      threadId: 'thread-1',
+      event: 'finished',
+      active: 0,
+      total: 2,
+      name: 'gpt-example',
+    };
+    expect(withId.id).toBe('abc-123');
+    expect(legacyEvent.id).toBeUndefined();
   });
 });

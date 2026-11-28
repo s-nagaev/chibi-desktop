@@ -176,6 +176,7 @@ invoke("reconnect")     ───────►                 fresh LiveBacke
 backend://status       ◄──────── bridge.rs ◄──── broadcast (status)
 backend://delta        ◄──────── bridge.rs ◄──── broadcast (delta)
 backend://agent_event  ◄──────── bridge.rs ◄──── broadcast (agent_event)
+backend://tool_event   ◄──────── bridge.rs ◄──── broadcast (tool_event)
 backend://message      ◄──────── bridge.rs ◄──── broadcast (message)
 backend://cwd_update   ◄──────── bridge.rs ◄──── broadcast (cwd_update)
 backend://result       ◄──────── bridge.rs ◄──── per-request oneshot (terminal)
@@ -194,8 +195,8 @@ reused as-is.
 
 The bridge keeps a `request_id → thread UUID` table filled at submit time, and
 annotates every forwarded event with the frontend thread id, because several
-protocol frames (`status`, `agent_event`, request-scoped `error`) carry only
-`request_id` while the UI keys state by thread.
+protocol frames (`status`, `agent_event`, `tool_event`, request-scoped `error`)
+carry only `request_id` while the UI keys state by thread.
 
 Deltas arrive already coalesced server-side (flush at ≥512 chars or 0.2 s). The
 bridge forwards them unchanged; render throttling (batching per animation frame) is
@@ -208,14 +209,15 @@ bridge. `threadId` is the frontend UUID string; `requestId` is the wire UUID str
 
 | Protocol frame | Tauri event | Payload |
 |---|---|---|
-| `ready` | `backend://ready` | `{ serverVersion, protocolVersion: 1, commands: string[] }`. Emitted once per connection; the advertised `commands` list gates slash-command UI (detection, not assumption). |
+| `ready` | `backend://ready` | `{ serverVersion, protocolVersion: 1, commands: string[], models, subagents, toolEvents }`. Emitted once per connection; the advertised `commands` list gates slash-command UI (detection, not assumption). `models` is the backend's advertised `capabilities.models`; `subagents`/`toolEvents` are the bridge-side opt-ins (it always declares them in its initialize frame) and gate the subagent panel and the tool-call UI respectively. |
 | `status` | `backend://status` | `{ requestId, threadId, state: "running" \| "queued" }`. `threadId` annotated by the bridge. Not terminal. |
 | `delta` | `backend://delta` | `{ requestId, threadId, text }`. The frame carries `thread_id` itself; still normalized to the UUID. All deltas for a request precede its terminal frame. |
 | `result` | `backend://result` | `{ requestId, threadId, content, model?, provider?, usage?: { inputTokens, outputTokens, contextWindow? }, thoughts? }`. Terminal. |
 | `error` (request-scoped) | `backend://error` | `{ requestId, threadId, code, message, retryAfter?, cause? }`. Terminal. `code: "cancelled"` renders as a clean "Cancelled", exactly as chibi-tui's `render_pipeline_error` does. Unknown `code` strings must parse (research gap #8): the payload carries them opaquely. |
 | `error` (global, `request_id: null`) | `backend://backend_error` | `{ code, message }`. New surface: the pipeline currently drops these by design; chibi-client v1 forwards them on a broadcast (adaptation, section 9.4) so backend-level warnings reach the UI. |
 | `message` | `backend://message` | `{ threadId, content, model?, provider?, thoughts? }`. Out-of-band background tool answers and scheduler delivery. Never resolves a request. |
-| `agent_event` | `backend://agent_event` | `{ requestId, threadId, event: "started" \| "finished", active, total, name? }`. Feeds the subagent panel (section 8.1). |
+| `agent_event` | `backend://agent_event` | `{ requestId, threadId, event: "started" \| "finished", active, total, name?, id? }`. Feeds the subagent panel (section 8.1). `id` is the backend's unique per-instance subagent id (absent from an older backend), the grouping key that keeps two same-named concurrent subagents distinguishable. |
+| `tool_event` | `backend://tool_event` | `{ requestId, threadId, phase: "start" \| "end", name, args?, ok?, resultPreview? }`. Foreground tool-call lifecycle, gated on the `toolEvents` opt-in (section 8.2). `start` carries `name` + `args`, `end` carries `name` + `ok` + optional `resultPreview`. The backend caps `args`/`resultPreview` at 2000 characters (`args` becomes `{"_truncated": true}` when oversized); the bridge forwards them verbatim and strips absent optionals. Non-terminal. |
 | `cwd_update` | `backend://cwd_update` | `{ threadId, cwd }`. Emitted on a thread's first request and on `get_cwd`. |
 | `thread_renamed` | `backend://thread_renamed` | `{ threadId, name }`. Delivered: the desktop declares `thread_renames`, the pipeline routes the `ThreadRenamed` variant on a broadcast, and the bridge resolves the wire thread id to the local thread uuid at emission (unknown ids drop with a diagnostics event, never forwarded). Section 8.4. |
 | `master_activity` (proposed, deferred) | `backend://master_activity` | Not in protocol v1. Section 8.2 defines the deferred proposal; the UI slot exists. |
@@ -536,17 +538,55 @@ per-row **Retry**. A per-request terminal `backend://error` greys the whole pane
 for that request. Extending `agent_event` with an error state belongs to the
 same future protocol-revision batch as section 8.2.
 
-### 8.2 Master-agent activity line (deferred protocol extension)
+### 8.2 Master-agent activity line and tool-call visibility (shipped contract)
 
 The mockup's Claude Code-style "● Running tool: …" line docked above the composer
-has **no protocol source today**: the server sends no frames about the master
-agent's current activity. In v1 the slot exists in the UI and shows what v1
-honest data allows: a generic "Generating…" state derived from
-`backend://status` and delta activity, plus subagent summary when
-`agent_event`s flow. It is not fed fake tool names.
+is fed by the **shipped** `tool_event` frame plus the existing status/delta
+signals. The backend emits a foreground tool call's lifecycle; the activity line
+renders the latest open `tool_event` (falling back to the generic
+status/delta-derived "Generating…" state when no tool is running), and the
+tool-call blocks in the conversation render the same frames. It is not fed fake
+tool names.
 
-Deferred proposal (protocol v1.1, opt-in capability, implemented at the end of
-the desktop work as a separate backend + client PR pair):
+Shipped contract (backend PR + this desktop PR pair; protocol_version stays `1`,
+additive capability family):
+
+- New capability flag in `initialize.capabilities`: `"tool_events": true`
+  (declared by the desktop bridge; absent/false means the server never emits the
+  frame, the same opt-in mechanism as `subagents`/`streaming`). The opt-in is
+  independent of `subagents`: the owning request id resolves from the
+  transport's own active-request bookkeeping, so a client that declares
+  `tool_events` without `subagents` still receives its frames.
+- New server→client frame (non-terminal):
+
+```json
+{"type": "tool_event", "request_id": "…", "phase": "start" | "end",
+ "name": "read_file", "args": {"file_path": "…"},
+ "ok": true, "result_preview": "…"}
+```
+
+- `start` carries `name` plus `args` (the model-supplied arguments, capped at
+  2000 characters; an oversized mapping is replaced by `{"_truncated": true}`).
+  `end` carries `name`, a boolean `ok` and a `result_preview` sliced to its first
+  2000 characters (omitted when there is nothing to preview). Background tool
+  runs (`run_in_background`) and interface-less (sub-agent-internal) calls emit
+  nothing at all — there is no request context to attribute them to.
+- `agent_event` gains an optional `id` (unique per subagent instance, minted by
+  the backend) so two same-named concurrent subagents stay distinguishable; it
+  is the grouping key for the subagent panel and, later, for grouping tool calls
+  by subagent. An older backend omits it; an older client ignores it.
+- Client: a `ToolEvent` variant in `chibi-protocol`'s `ServerMessage` (+ the
+  `tool_events` capability flag), broadcast-routed in the pipeline
+  (`subscribe_tool_events`), forwarded by the bridge as `backend://tool_event`
+  with the wire thread id resolved to the local thread uuid (unroutable frames
+  drop with a diagnostics event). The frontend renders the activity line and the
+  tool-call blocks from it.
+
+`master_activity` remains a **deferred candidate**: with `tool_event` in place it
+is not needed for v1 and is revisited only if phases without tool calls
+(thinking, provider retries) prove invisible in the derived activity line.
+
+Deferred proposal (not shipped; kept for a possible future revision):
 
 - New capability flag in `initialize.capabilities`:
   `"master_activity": true`. Absent/false means the server never emits the frame,
@@ -572,16 +612,21 @@ the desktop work as a separate backend + client PR pair):
   rendered into the existing slot.
 
 The mockup README speculated about enriching `status` frames with a current-
-activity field instead; this document chooses a dedicated frame because `status`
-is a request-lifecycle state machine (running/queued) and activity is a high-
-frequency, overlapping progress signal. Both are v1.1 candidates; the choice is
-flagged in Appendix A and finalized when the extension is actually designed.
+activity field instead; this document chose a dedicated frame family because
+`status` is a request-lifecycle state machine (running/queued) and activity is a
+high-frequency, overlapping progress signal. `tool_event` is the shipped member
+of that family; `master_activity` is the deferred one. Both are flagged in
+Appendix A.
 
 ### 8.3 Slot in v1
 
-The activity-line element ships in v1 wired only to honest v1 signals (status,
-deltas, agent events) so the layout is stable and the extension lands as a data
-change, not a layout change.
+The activity-line element ships wired to the honest signals available: the
+shipped `tool_event` start/end frames (the primary source, section 8.2), plus
+`backend://status`/delta activity and the `agent_event` subagent summary as
+fallbacks so the layout stays stable when no tool is running. The tool-call
+blocks in the conversation consume the same `tool_event` frames. `master_activity`
+stays a deferred candidate (section 8.2) and lands as a data change, not a layout
+change, if it is ever needed.
 
 ### 8.4 Thread renames (`thread_renamed`)
 
@@ -756,13 +801,21 @@ by comparing bytes in CI, which both repos can run.
   REST false; the desktop generation path forces all three true (owner decision).
   The TUI's generation path forces only STDIO true. Explicit and intended.
 - **Master-activity mechanism:** the mockup README suggested a status-frame
-  enrichment ("current activity" field); this doc proposes a dedicated
-  `master_activity` frame. Both are deferred v1.1 candidates; final choice at
-  extension time (section 8.2).
+  enrichment ("current activity" field). The shipped answer (section 8.2) is the
+  opt-in `tool_event` frame family, which the desktop declares and renders end
+  to end; a dedicated `master_activity` frame remains a deferred candidate,
+  revisited only if phases without tool calls prove invisible.
+- **`tool_events`:** backend-gated capability that the desktop declares; the
+  backend emits foreground `tool_event` start/end frames (section 8.2) and the
+  bridge delivers them end to end as `backend://tool_event`, resolving the wire
+  thread id and dropping unroutable frames. Paired with the opt-in `agent_event.id`
+  field (unique per subagent instance) for same-named subagent disambiguation.
+  The fixture union set gains the `valid_tool_events_*` pair (17 files in the
+  desktop crate).
 - **`thread_renames`:** backend-gated capability that chibi-tui never declares;
   the desktop declares it and delivers the rename end to end (section 8.4),
-  which is why the desktop crate carries the full 14-fixture set while the TUI
-  carries 12.
+  which is why the desktop crate carries the wider fixture set (the
+  `thread_renamed` and `tool_events` pairs that the TUI's 12-file set lacks).
 - **`server.version` in the `ready` frame** is a hardcoded `"1.0.0"` literal; the
   desktop uses `capabilities.commands` for feature detection and never trusts it
   (research gap #7).

@@ -142,6 +142,16 @@ pub struct ClientCapabilities {
     /// ignore the unknown flag, so the field is safe to always send.
     #[serde(default, skip_serializing_if = "is_false")]
     pub thread_renames: bool,
+    /// Opts in to `tool_event` frames: the backend reports each foreground
+    /// tool call's start/end around the request's turn (`start` carries the
+    /// tool name and its arguments, `end` an ok flag and a result preview).
+    /// The opt-in is independent of `subagents` (the owning request is
+    /// resolved from the transport's own active-request bookkeeping), so a
+    /// client that declares `tool_events` without `subagents` still receives
+    /// its frames. Old backends ignore the unknown flag, so the field is
+    /// safe to always send.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tool_events: bool,
 }
 
 /// `skip_serializing_if` predicate: a capability flag that stays "off" is
@@ -164,6 +174,24 @@ impl AgentEventKind {
         match self {
             Self::Started => "started",
             Self::Finished => "finished",
+        }
+    }
+}
+
+/// Phase of a `tool_event` frame: a foreground tool call began (`start`) or
+/// ended (`end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolEventPhase {
+    Start,
+    End,
+}
+
+impl ToolEventPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::End => "end",
         }
     }
 }
@@ -332,6 +360,39 @@ pub enum ServerMessage {
         total: u64,
         #[serde(default)]
         name: Option<String>,
+        /// Unique per-instance subagent id (the backend mints a fresh value
+        /// per spawned instance). Optional: an older backend omits it and an
+        /// older client ignores the unknown field, so the frame stays
+        /// forward/backward compatible. Two same-named subagents running
+        /// concurrently stay distinguishable only through this id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// Foreground tool-call lifecycle for a request (opt-in via
+    /// `capabilities.tool_events` at handshake). NON-terminal: like
+    /// `status`/`agent_event` it flows through the reader as a pure
+    /// frontend-state update and must never end the request lifecycle.
+    ///
+    /// `phase` is `start` (carrying `name` and the model-supplied `args`) or
+    /// `end` (carrying `name`, a boolean `ok`, and an optional
+    /// `result_preview`). Background tool runs and interface-less
+    /// (sub-agent-internal) calls emit no frame at all.
+    ///
+    /// The backend bounds both payloads at 2000 characters: an oversized
+    /// `args` mapping is replaced by `{"_truncated": true}` and an oversized
+    /// `result_preview` is sliced to its first 2000 characters. This type
+    /// carries either value verbatim and performs no re-validation, so a
+    /// payload of any size (or with unknown fields) still parses.
+    ToolEvent {
+        request_id: String,
+        phase: ToolEventPhase,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ok: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_preview: Option<String>,
     },
     /// Live text chunk for a request whose turn is still running (opt-in via
     /// `capabilities.streaming` at handshake). NON-terminal: like
@@ -605,7 +666,8 @@ mod tests {
     /// Handshake: the client's initialize frame carries
     /// `capabilities: {"thoughts": true, "subagents": true,
     /// "background_messages": true, "cwd_updates": true, "streaming": true,
-    /// "thread_renames": true}` on the wire, protocol_version 1.
+    /// "thread_renames": true, "tool_events": true}` on the wire,
+    /// protocol_version 1.
     #[test]
     fn initialize_serializes_client_capabilities() {
         let msg = ClientMessage::Initialize {
@@ -621,6 +683,7 @@ mod tests {
                 cwd_updates: true,
                 streaming: true,
                 thread_renames: true,
+                tool_events: true,
             }),
         };
         let line = serde_json::to_string(&msg).expect("initialize serializes");
@@ -632,6 +695,7 @@ mod tests {
         assert_eq!(value["capabilities"]["cwd_updates"], true);
         assert_eq!(value["capabilities"]["streaming"], true);
         assert_eq!(value["capabilities"]["thread_renames"], true);
+        assert_eq!(value["capabilities"]["tool_events"], true);
 
         // Deserializing it back keeps the capabilities (round-trip sanity).
         match serde_json::from_str::<ClientMessage>(&line).expect("round-trips") {
@@ -645,6 +709,7 @@ mod tests {
                         cwd_updates: true,
                         streaming: true,
                         thread_renames: true,
+                        tool_events: true,
                     })
                 );
             }
@@ -782,12 +847,14 @@ mod tests {
                 active,
                 total,
                 name,
+                id,
             } => {
                 assert_eq!(request_id, "r1");
                 assert_eq!(event, AgentEventKind::Started);
                 assert_eq!(active, 2);
                 assert_eq!(total, 5);
                 assert_eq!(name.as_deref(), Some("researcher"));
+                assert_eq!(id, None, "a v1 backend without per-instance ids");
             }
             other => panic!("expected AgentEvent, got {other:?}"),
         }
@@ -805,12 +872,14 @@ mod tests {
                 active,
                 total,
                 name,
+                id,
             } => {
                 assert_eq!(request_id, "r1");
                 assert_eq!(event, AgentEventKind::Finished);
                 assert_eq!(active, 0);
                 assert_eq!(total, 3);
                 assert_eq!(name, None);
+                assert_eq!(id, None);
             }
             other => panic!("expected AgentEvent, got {other:?}"),
         }
@@ -893,15 +962,219 @@ mod tests {
                 active,
                 total,
                 name,
+                id,
             } => {
                 assert_eq!(request_id, "r1");
                 assert_eq!(event, AgentEventKind::Started);
                 assert_eq!(active, 2);
                 assert_eq!(total, 5);
                 assert_eq!(name.as_deref(), Some("scout"));
+                assert_eq!(id, None);
             }
             other => panic!("expected AgentEvent, got {other:?}"),
         }
+    }
+
+    /// `tool_event` frame: the `start` shape carries `name` and `args`; the
+    /// `end` shape carries `name`, `ok` and an optional `result_preview`.
+    /// Both round-trip byte-compatibly (absent optionals stay off the wire).
+    #[test]
+    fn tool_event_start_and_end_parse_and_round_trip() {
+        let start = r#"{"type":"tool_event","request_id":"r1","phase":"start","name":"read_file","args":{"file_path":"/tmp/notes.md"}}"#;
+        let msg: ServerMessage = serde_json::from_str(start).expect("start parses");
+        match &msg {
+            ServerMessage::ToolEvent {
+                request_id,
+                phase,
+                name,
+                args,
+                ok,
+                result_preview,
+            } => {
+                assert_eq!(request_id, "r1");
+                assert_eq!(*phase, ToolEventPhase::Start);
+                assert_eq!(name, "read_file");
+                assert_eq!(args.as_ref().unwrap()["file_path"], "/tmp/notes.md");
+                assert_eq!(*ok, None);
+                assert_eq!(*result_preview, None);
+            }
+            other => panic!("expected ToolEvent, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(&msg).unwrap(),
+            serde_json::from_str::<serde_json::Value>(start).unwrap(),
+            "the start frame re-serializes without inventing ok/result_preview"
+        );
+
+        let end = r##"{"type":"tool_event","request_id":"r1","phase":"end","name":"read_file","ok":true,"result_preview":"# Notes"}"##;
+        let msg: ServerMessage = serde_json::from_str(end).expect("end parses");
+        match &msg {
+            ServerMessage::ToolEvent {
+                phase,
+                name,
+                args,
+                ok,
+                result_preview,
+                ..
+            } => {
+                assert_eq!(*phase, ToolEventPhase::End);
+                assert_eq!(name, "read_file");
+                assert_eq!(*ok, Some(true));
+                assert_eq!(result_preview.as_deref(), Some("# Notes"));
+                assert_eq!(*args, None);
+            }
+            other => panic!("expected ToolEvent, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(&msg).unwrap(),
+            serde_json::from_str::<serde_json::Value>(end).unwrap(),
+            "the end frame re-serializes without inventing args"
+        );
+    }
+
+    /// `tool_event` frame: an `end` without `result_preview` (the backend
+    /// omits it when there is nothing to preview) and a `start` with an empty
+    /// args mapping both parse tolerantly.
+    #[test]
+    fn tool_event_tolerates_absent_preview_and_empty_args() {
+        let end =
+            r#"{"type":"tool_event","request_id":"r2","phase":"end","name":"bash","ok":false}"#;
+        match serde_json::from_str::<ServerMessage>(end).expect("preview-less end parses") {
+            ServerMessage::ToolEvent {
+                phase,
+                ok,
+                result_preview,
+                args,
+                ..
+            } => {
+                assert_eq!(phase, ToolEventPhase::End);
+                assert_eq!(ok, Some(false));
+                assert_eq!(result_preview, None);
+                assert_eq!(args, None);
+            }
+            other => panic!("expected ToolEvent, got {other:?}"),
+        }
+
+        let start =
+            r#"{"type":"tool_event","request_id":"r2","phase":"start","name":"bash","args":{}}"#;
+        match serde_json::from_str::<ServerMessage>(start).expect("empty-args start parses") {
+            ServerMessage::ToolEvent { args, ok, .. } => {
+                assert_eq!(args, Some(serde_json::json!({})));
+                assert_eq!(ok, None);
+            }
+            other => panic!("expected ToolEvent, got {other:?}"),
+        }
+    }
+
+    /// The tolerance contract: a `tool_event` carrying fields this client does
+    /// not know (a forward protocol addition) still parses and keeps every
+    /// known value.
+    #[test]
+    fn tool_event_extra_unknown_fields_ignored() {
+        let frame = r#"{
+            "type": "tool_event",
+            "request_id": "r1",
+            "phase": "end",
+            "name": "read_file",
+            "ok": true,
+            "result_preview": "preview",
+            "future_thing": {"nested": [1, 2, 3]},
+            "duration_ms": 42
+        }"#;
+        match serde_json::from_str::<ServerMessage>(frame).expect("extra fields ignored") {
+            ServerMessage::ToolEvent {
+                request_id,
+                phase,
+                name,
+                ok,
+                result_preview,
+                ..
+            } => {
+                assert_eq!(request_id, "r1");
+                assert_eq!(phase, ToolEventPhase::End);
+                assert_eq!(name, "read_file");
+                assert_eq!(ok, Some(true));
+                assert_eq!(result_preview.as_deref(), Some("preview"));
+            }
+            other => panic!("expected ToolEvent, got {other:?}"),
+        }
+    }
+
+    /// The backend's 2000-char caps travel verbatim: an oversize `args`
+    /// mapping arrives as the explicit `{"_truncated": true}` marker and a
+    /// 2000-char `result_preview` is carried unmodified (the client performs
+    /// no re-validation or re-capping).
+    #[test]
+    fn tool_event_backend_caps_are_carried_verbatim() {
+        let start = r#"{"type":"tool_event","request_id":"r1","phase":"start","name":"bash","args":{"_truncated":true}}"#;
+        match serde_json::from_str::<ServerMessage>(start).expect("truncated args parse") {
+            ServerMessage::ToolEvent { args, .. } => {
+                assert_eq!(args, Some(serde_json::json!({ "_truncated": true })));
+            }
+            other => panic!("expected ToolEvent, got {other:?}"),
+        }
+
+        let preview = "x".repeat(2000);
+        let line = serde_json::json!({
+            "type": "tool_event",
+            "request_id": "r1",
+            "phase": "end",
+            "name": "bash",
+            "ok": true,
+            "result_preview": preview,
+        })
+        .to_string();
+        match serde_json::from_str::<ServerMessage>(&line).expect("full-size preview parses") {
+            ServerMessage::ToolEvent { result_preview, .. } => {
+                assert_eq!(result_preview.as_deref(), Some(preview.as_str()));
+                assert_eq!(result_preview.unwrap().chars().count(), 2000);
+            }
+            other => panic!("expected ToolEvent, got {other:?}"),
+        }
+    }
+
+    /// `request_id`, `phase` and `name` are required on `tool_event`: a frame
+    /// missing any of them fails at the type level, and an unknown `phase`
+    /// value is rejected (strict enum policy, like every other wire enum).
+    #[test]
+    fn tool_event_missing_required_fields_and_bad_phase_fail_parse() {
+        for frame in [
+            r#"{"type":"tool_event","phase":"start","name":"bash"}"#,
+            r#"{"type":"tool_event","request_id":"r1","name":"bash"}"#,
+            r#"{"type":"tool_event","request_id":"r1","phase":"start"}"#,
+            r#"{"type":"tool_event","request_id":"r1","phase":"exploded","name":"bash"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ServerMessage>(frame).is_err(),
+                "must not parse: {frame}"
+            );
+        }
+    }
+
+    /// `agent_event` with a per-instance `id` parses and carries the id
+    /// through a round-trip; without it the field stays off the wire.
+    #[test]
+    fn agent_event_id_parses_and_round_trips() {
+        let with_id = r#"{"type":"agent_event","request_id":"r1","event":"started","active":1,"total":1,"name":"gpt-example","id":"5f0d6c1e4b8a4c2f8e7d3a1b9c0d2e4f"}"#;
+        let msg: ServerMessage = serde_json::from_str(with_id).expect("id-bearing frame parses");
+        match &msg {
+            ServerMessage::AgentEvent { id, .. } => {
+                assert_eq!(id.as_deref(), Some("5f0d6c1e4b8a4c2f8e7d3a1b9c0d2e4f"));
+            }
+            other => panic!("expected AgentEvent, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(&msg).unwrap(),
+            serde_json::from_str::<serde_json::Value>(with_id).unwrap()
+        );
+
+        let without_id = r#"{"type":"agent_event","request_id":"r1","event":"finished","active":0,"total":1,"name":"gpt-example"}"#;
+        let msg: ServerMessage = serde_json::from_str(without_id).expect("legacy frame parses");
+        let back = serde_json::to_value(&msg).unwrap();
+        assert!(
+            back.get("id").is_none(),
+            "an absent id must not be invented on the wire: {back}"
+        );
     }
 
     /// The `delta` frame parses exactly (request-scoped, non-terminal) and
@@ -1000,6 +1273,10 @@ mod tests {
                 assert!(!caps.thoughts && !caps.subagents, "absent flags mean off");
                 assert!(
                     !caps.background_messages && !caps.cwd_updates,
+                    "absent flags mean off"
+                );
+                assert!(
+                    !caps.thread_renames && !caps.tool_events,
                     "absent flags mean off"
                 );
             }
