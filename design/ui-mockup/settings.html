@@ -274,6 +274,61 @@
   }
   .no-match.visible { display: block; }
 
+  /* ---------- compatible providers (dynamic env instances) ---------- */
+  .inst-list { display: flex; flex-direction: column; gap: var(--sp-3); }
+  .inst-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    overflow: hidden;
+  }
+  .inst-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: 10px var(--sp-4);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elevated);
+  }
+  .inst-title { font-size: var(--fs-sm); font-weight: 600; }
+  .inst-title.empty { color: var(--text-faint); font-weight: 500; font-style: italic; }
+  .inst-flabel { font-size: 12px; font-weight: 550; color: var(--text-primary); }
+  .type-chip {
+    font-size: 9px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    border: 1px solid var(--border);
+    border-radius: var(--r-full);
+    padding: 1px 7px;
+    white-space: nowrap;
+  }
+  .type-chip.t-openai { color: var(--accent-text); border-color: var(--accent-ring); background: var(--accent-dim); }
+  .type-chip.t-anthropic { color: var(--success); border-color: var(--success-border); background: transparent; }
+  .inst-del { margin-left: auto; padding: 5px 8px; }
+  .inst-card.inst-ignored .krow { opacity: 0.55; }
+  .warn-msg {
+    font-size: 11px;
+    color: var(--warning);
+    display: none;
+  }
+  .krow.warn .warn-msg { display: block; }
+  .add-inst-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    margin-top: var(--sp-3);
+    padding: 11px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-lg);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--fs-sm);
+  }
+  .add-inst-btn:hover { color: var(--text-primary); border-color: var(--text-faint); background: var(--bg-panel); }
+
   /* provider grouping (configured-first ordering) */
   .group-divider {
     display: flex;
@@ -878,6 +933,7 @@
     {
       id: "routing", title: "Model Routing",
       desc: "Which provider and model serve each capability, and how requests fail over when a provider is unavailable.",
+      searchable: true,
       keys: [
         { k: "DEFAULT_PROVIDER", kind: "str", def: "", ex: "Melious", desc: "Provider used when a request doesn't specify one." },
         { k: "DEFAULT_MODEL", kind: "str", def: "", ex: "glm-5.3", desc: "Model used when a request doesn't specify one." },
@@ -898,6 +954,7 @@
     {
       id: "behavior", title: "Behavior",
       desc: "Sampling, retry and persona knobs applied to every LLM call.",
+      searchable: true,
       keys: [
         { k: "TEMPERATURE", kind: "float", def: "1.0", min: 0, max: 2, desc: "Sampling temperature; higher is more random." },
         { k: "MAX_TOKENS", kind: "int", def: "32000", min: 1, desc: "Maximum response tokens." },
@@ -915,6 +972,7 @@
     {
       id: "capabilities", title: "Capabilities",
       desc: "What the agent may do on this machine and which MCP transports are enabled.",
+      searchable: true,
       keys: [
         { k: "FILESYSTEM_ACCESS", kind: "bool", def: true, desc: "Let the agent read and write the filesystem. Forced ON by desktop onboarding (mirrors TUI generation)." },
         { k: "ALLOW_DELEGATION", kind: "bool", def: true, desc: "Allow the master agent to spawn sub-agents." },
@@ -931,6 +989,7 @@
     {
       id: "memory", title: "Memory & Context",
       desc: "Long-term vector memory and conversation-context management. ChromaDB runs embedded (local) by default; switch its location to remote to expose the server connection fields.",
+      searchable: true,
       keys: [
         { k: "MAX_HISTORY_TOKENS", kind: "int", def: "200000", min: 1, desc: "Prompt-size threshold that triggers proactive summarization." },
         { k: "ENABLE_INFINITE_CONTEXT", kind: "bool", def: true, desc: "ChromaDB-backed long-term memory. Forced ON by desktop onboarding (mirrors TUI generation)." },
@@ -952,6 +1011,7 @@
     {
       id: "storage", title: "Storage",
       desc: "Where conversations, uploaded files and vector data live. Pick local file storage or Redis; DynamoDB support is being removed from the backend.",
+      searchable: true,
       keys: [
         { k: "STORAGE_MODE", kind: "app-enum", app: true, appKey: "storageMode", def: "local", opts: ["local", "redis"],
           desc: "Backend storage engine. local = files under LOCAL_DATA_PATH. redis reveals the connection fields below; switching back to local clears them.",
@@ -965,6 +1025,7 @@
     {
       id: "search", title: "Search & Web",
       desc: "Credentials for tool-backed web search and reader access.",
+      searchable: true,
       keys: [
         { k: "JINA_API_KEY", kind: "secret", def: "", desc: "Jina Reader/search; enables Jina-first hybrid web routing (500 RPM free tier)." }
       ]
@@ -972,6 +1033,7 @@
     {
       id: "imagegen", title: "Image Generation",
       desc: "Defaults for the image-generation tools and per-provider sizing.",
+      searchable: true,
       keys: [
         { k: "IMAGE_GENERATIONS_LIMIT", kind: "int", def: "0", min: 0, desc: "Monthly image limit per user; 0 = unlimited." },
         { k: "VIDEO_GENERATIONS_LIMIT", kind: "int", def: "0", min: 0, desc: "Monthly video limit per user; 0 = unlimited." },
@@ -988,6 +1050,7 @@
     {
       id: "scheduler", title: "Scheduler",
       desc: "Background scheduled tasks: what they may do and how failures are reported.",
+      searchable: true,
       keys: [
         { k: "SCHEDULER_TOOL_ENABLED", kind: "bool", def: true, desc: "Expose the scheduler tool to the agent." },
         { k: "SCHEDULER_NOTIFY_ENABLED", kind: "bool", def: false, desc: "Allow scheduled tasks to send notifications." },
@@ -1000,6 +1063,7 @@
     {
       id: "advanced", title: "Advanced",
       desc: "Model and tool restrictions. Leave empty to allow everything.",
+      searchable: true,
       keys: [
         { k: "MODELS_WHITELIST", kind: "csv", def: "", ex: "glm-5.3, deepseek-chat", desc: "Allowed models; when set, the blacklist is ignored." },
         { k: "MODELS_BLACKLIST", kind: "csv", def: "", ex: "some-experimental-model", desc: "Disallowed models." },
@@ -1095,7 +1159,25 @@
     return { v: STATE_VERSION, backend: defaultBackend(), app: Object.assign({}, APP_DEFAULTS) };
   }
 
+  var NAME_RE = /^[A-Za-z0-9_]+$/;
+  var COMPAT_PREFIX = { openai: "OPENAICOMPATIBLE_", anthropic: "ANTHROPICCOMPATIBLE_" };
+  var COMPAT_DEFAULT_URL = { openai: "http://localhost:1234/v1", anthropic: "https://api.anthropic.com" };
+  var BUILTIN_PROVIDERS = ["alibaba", "anthropic", "baseten", "cloudflare", "customopenai", "deepinfra", "deepseek", "elevenlabs", "entrim", "featherless", "fireworks", "gemini", "greenpt", "grok", "lyceum", "melious", "minimax", "mistralai", "moonshotai", "nebius", "novita", "openai", "open_router", "parasail", "sambanova", "siliconflow", "stepfun", "suno", "together", "xiaomi", "zhipuai"];
+  var COMBO_KEYS = { DEFAULT_PROVIDER: 1, STT_PROVIDER: 1, TTS_PROVIDER: 1 };
+  var CUSTOM_OPTION = "__custom__";
+  var SEED_INSTANCES = [
+    { name: "LMSTUDIO", type: "openai", apiKey: "lm-studio-c2f9a41e8b7d", url: "http://localhost:1234/v1" },
+    { name: "GLMLOCAL", type: "anthropic", apiKey: "glm-local-9d3e7b1f5a2c", url: "https://api.anthropic.com" }
+  ];
   var saved = loadState();
+  /* tolerate older saves: absent/malformed `instances` seeds the mock defaults */
+  if (!Array.isArray(saved.instances)) {
+    saved.instances = [
+      { name: "LMSTUDIO", type: "openai", apiKey: "lm-studio-c2f9a41e8b7d", url: "http://localhost:1234/v1" },
+      { name: "GLMLOCAL", type: "anthropic", apiKey: "glm-local-9d3e7b1f5a2c", url: "https://api.anthropic.com" }
+    ];
+  }
+  syncInstancesInto(saved.backend, saved.instances);
   var draft = JSON.parse(JSON.stringify(saved));
 
   function persist() {
@@ -1123,6 +1205,67 @@
     return String(v).trim() !== String(dv).trim();
   }
   function normalize(v) { return typeof v === "string" ? v.trim() : v; }
+
+  /* ============================================================
+     Compatible providers (dynamic, env-defined instances)
+     ------------------------------------------------------------
+     Ground truth (backend): OPENAICOMPATIBLE_<NAME>_API_KEY plus
+     OPENAICOMPATIBLE_<NAME>_URL register an OpenAI-compatible
+     instance (chat + TTS + STT, default URL http://localhost:1234/v1);
+     ANTHROPICCOMPATIBLE_<NAME>_* registers a chat-only
+     Anthropic-compatible instance (default URL https://api.anthropic.com).
+     <NAME> must match ^[A-Za-z0-9_]+$ and is uppercased into the env
+     key; an instance is registered only while its API key is set.
+     These keys are NOT part of the static SECTIONS registry.
+
+     Persisted localStorage schema (STORE_KEY, state version stays 4):
+       { v, backend: {...}, app: {...},
+         instances: [{ name: "LMSTUDIO", type: "openai" | "anthropic",
+                       apiKey: "…", url: "" }] }    // url "" = default
+     `instances` may be absent on older saves (tolerated): it is then
+     seeded with the mock defaults below. Derived env keys are mirrored
+     into `backend` as plain strings (empty = key not written to the
+     file), so the ordinary draft/changed-keys machinery counts them.
+     ============================================================ */
+
+  function seedInstances() {
+    return JSON.parse(JSON.stringify(SEED_INSTANCES));
+  }
+
+
+  function compatKeysOf(inst) {
+    if (!inst || !String(inst.name || "").trim() || !String(inst.apiKey || "").trim()) return [];
+    var p = COMPAT_PREFIX[inst.type] || COMPAT_PREFIX.openai;
+    var keys = [p + inst.name.toUpperCase() + "_API_KEY"];
+    if (String(inst.url || "").trim()) keys.push(p + inst.name.toUpperCase() + "_URL");
+    return keys;
+  }
+  function instanceIgnored(inst) {
+    return !String(inst.name || "").trim() && !String(inst.apiKey || "").trim() && !String(inst.url || "").trim();
+  }
+  /* mirror instances into a backend map: drop every derived key, then
+     re-derive from the current state (empty URL = default, not written) */
+  function syncInstancesInto(backend, instances) {
+    Object.keys(backend).forEach(function (k) {
+      if (/^(OPENAI|ANTHROPIC)COMPATIBLE_/.test(k)) delete backend[k];
+    });
+    instances.forEach(function (inst) {
+      if (instanceIgnored(inst)) return;
+      compatKeysOf(inst).forEach(function (k) {
+        backend[k] = /_URL$/.test(k) ? String(inst.url).trim() : String(inst.apiKey).trim();
+      });
+    });
+  }
+  function validInstanceNames() {
+    /* backend registers the lowercased name; the mockup keeps the typed
+       casing for readability and persists the bare name to routing keys */
+    return draft.instances
+      .filter(function (i) { return !instanceIgnored(i) && String(i.name || "").trim() && String(i.apiKey || "").trim(); })
+      .map(function (i) { return i.name; });
+  }
+  function comboOptionValues() {
+    return BUILTIN_PROVIDERS.concat(validInstanceNames());
+  }
 
   /* ============================================================
      validation (TUI-typed-editor semantics)
@@ -1362,6 +1505,10 @@
       return c;
     }
 
+    /* routing provider combos (DEFAULT_PROVIDER / STT_PROVIDER / TTS_PROVIDER):
+       built-ins + dynamic instances + "custom…" free-text reveal */
+    if (COMBO_KEYS[d.k]) return buildProviderCombo(d);
+
     /* plain str (incl. URLs) */
     var sin = document.createElement("input");
     sin.type = "text"; sin.className = "text-input w-wide"; sin.spellcheck = false;
@@ -1517,6 +1664,21 @@
     navRoot.appendChild(b);
   });
 
+  /* Compatible providers nav entry, right after Providers */
+  (function () {
+    var b = el("button", "nav-link");
+    b.dataset.target = "sec-compat";
+    var t = el("span", "", "Compatible providers");
+    var c = el("span", "nav-count");
+    c.dataset.navcountFor = "compat";
+    b.appendChild(t); b.appendChild(c);
+    var provNav = navRoot.querySelector('[data-target="sec-providers"]');
+    navRoot.insertBefore(b, provNav.nextSibling);
+  })();
+
+  /* compatible providers section (dynamic env instances) */
+  renderCompat();
+
   document.getElementById("provenanceLine").textContent =
     BACKEND_KEYS + " backend keys + " + APP_ROWS + " app-level controls (" + TOTAL_KEYS + " rows) · mirrors chibi config_generator.py DEFAULT_CONFIG · DynamoDB removed · provenance: design/backend-settings-inventory.md";
 
@@ -1543,6 +1705,7 @@
       var n = navRoot.querySelector('[data-navcount-for="' + s.id + '"]');
       if (n) n.textContent = String(total);
     });
+    refreshCompatCounts();
     updateProviderGrouping();
   }
 
@@ -1658,6 +1821,7 @@
     if (!key) return;
     var d = defOf(key);
     if (!d) return;
+    if (t.tagName === "SELECT" && t.dataset.combo) return; /* handled by the change listener */
     if (t.dataset.failoverCustom) {
       var sel = root.querySelector('select[data-key="' + key + '"]');
       if (sel && sel.value === "custom") draft.backend[key] = t.value;
@@ -1713,6 +1877,22 @@
       refreshRow(key); touch();
       return;
     }
+    if (t.tagName === "SELECT" && t.dataset.combo) {
+      var ckey = t.dataset.key;
+      if (t.value === CUSTOM_OPTION) {
+        var cprev = draft.backend[ckey];
+        var cnamed = comboOptionValues().indexOf(cprev) !== -1;
+        draft.backend[ckey] = cnamed ? "" : (cprev || "");
+        var ccin = root.querySelector('input[data-combo-custom][data-key="' + ckey + '"]');
+        if (ccin) { ccin.value = draft.backend[ckey]; ccin.style.display = ""; ccin.focus(); }
+      } else {
+        draft.backend[ckey] = t.value;
+        var ccin2 = root.querySelector('input[data-combo-custom][data-key="' + ckey + '"]');
+        if (ccin2) ccin2.style.display = "none";
+      }
+      refreshRow(ckey); touch();
+      return;
+    }
     if (t.tagName === "SELECT") {
       draft.backend[key] = t.value;
       refreshRow(key); touch();
@@ -1763,6 +1943,18 @@
     var q = t.value.trim().toLowerCase();
     var sec = root.querySelector('[data-section="' + t.dataset.searchFor + '"]');
     if (!sec) return;
+    if (t.dataset.searchFor === "compat") {
+      /* instance cards filter on name / URL / type, not on key rows */
+      var shownCards = 0;
+      Array.prototype.forEach.call(sec.querySelectorAll(".inst-card"), function (c) {
+        var hit = !q || (c.dataset.search || "").indexOf(q) !== -1;
+        c.style.display = hit ? "" : "none";
+        if (hit) shownCards++;
+      });
+      var cnm = sec.querySelector("[data-nomatch-for]");
+      if (cnm) cnm.classList.toggle("visible", shownCards === 0);
+      return;
+    }
     var rows = sec.querySelectorAll(".krow, .krow-full");
     var shown = 0;
     Array.prototype.forEach.call(rows, function (r) {
@@ -1776,6 +1968,390 @@
     /* filtered Providers view must keep the grouping affordance consistent:
        a group whose rows are all filtered out loses its divider */
     if (t.dataset.searchFor === "providers") updateProviderGrouping();
+  });
+
+  /* ============================================================
+     Compatible providers: combo builder, instance cards, events
+     ============================================================ */
+  var trashSvg = '<svg width="12" height="12" viewBox="0 0 14 14" fill="none"><path d="M2 3.5h10M5.5 3.5V2a.5.5 0 01.5-.5h2a.5.5 0 01.5.5v1.5M3.5 3.5l.6 8a.5.5 0 00.5.5h4.8a.5.5 0 00.5-.5l.6-8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  var searchIconSvg = '<svg width="12" height="12" viewBox="0 0 14 14" fill="none"><circle cx="6" cy="6" r="4.2" stroke="currentColor" stroke-width="1.3"/><path d="M9.2 9.2l3 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
+
+  function fillComboOptions(sel, current) {
+    sel.innerHTML = "";
+    BUILTIN_PROVIDERS.forEach(function (n) {
+      var o = document.createElement("option");
+      o.value = n; o.textContent = n;
+      sel.appendChild(o);
+    });
+    validInstanceNames().forEach(function (n) {
+      var o = document.createElement("option");
+      o.value = n; o.textContent = n + " (custom)";
+      sel.appendChild(o);
+    });
+    var c = document.createElement("option");
+    c.value = CUSTOM_OPTION; c.textContent = "custom…";
+    sel.appendChild(c);
+    sel.value = comboOptionValues().indexOf(current) !== -1 ? current : CUSTOM_OPTION;
+  }
+
+  function buildProviderCombo(d) {
+    var c = el("div", "kcontrol");
+    var inline = el("div", "inline-control");
+    var sel = document.createElement("select");
+    sel.className = "select"; sel.dataset.key = d.k; sel.dataset.combo = "1";
+    sel.style.minWidth = "180px";
+    fillComboOptions(sel, draft.backend[d.k] || "");
+    inline.appendChild(sel);
+    c.appendChild(inline);
+
+    /* free-text reveal, same pattern as the failover custom chain */
+    var cin = document.createElement("input");
+    cin.type = "text"; cin.className = "text-input w-wide"; cin.spellcheck = false;
+    cin.dataset.key = d.k; cin.dataset.comboCustom = "1";
+    cin.placeholder = "provider name (e.g. " + d.ex + ")";
+    var v = draft.backend[d.k] || "";
+    var named = comboOptionValues().indexOf(v) !== -1;
+    cin.value = named ? "" : v;
+    cin.style.display = named ? "none" : "";
+    c.appendChild(cin);
+    c.appendChild(el("div", "err-msg"));
+    return c;
+  }
+
+  /* keep combo options in sync with the current draft instances; a
+     deleted instance leaves its bare name in the free-text input */
+  function refreshProviderCombos() {
+    Object.keys(COMBO_KEYS).forEach(function (key) {
+      var sel = root.querySelector('select[data-combo][data-key="' + key + '"]');
+      if (!sel) return;
+      fillComboOptions(sel, draft.backend[key] || "");
+      var cin = root.querySelector('input[data-combo-custom][data-key="' + key + '"]');
+      if (!cin) return;
+      var v = draft.backend[key] || "";
+      var named = comboOptionValues().indexOf(v) !== -1;
+      cin.value = named ? "" : v;
+      cin.style.display = named ? "none" : "";
+    });
+  }
+
+  function derivedKeyText(inst, suffix) {
+    var prefix = inst.type === "anthropic" ? COMPAT_PREFIX.anthropic : COMPAT_PREFIX.openai;
+    return prefix + (String(inst.name || "").trim() ? inst.name.toUpperCase() : "…") + suffix;
+  }
+
+  function buildInstanceCard(inst, idx) {
+    var isAnth = inst.type === "anthropic";
+    var defUrl = COMPAT_DEFAULT_URL[isAnth ? "anthropic" : "openai"];
+    var card = el("div", "inst-card");
+    card.dataset.instIndex = idx;
+    card.dataset.search = ((inst.name || "") + " " + (inst.url || "") + " " + inst.type).toLowerCase();
+
+    /* header: live name, type chip, delete */
+    var head = el("div", "inst-head");
+    var title = el("span", "inst-title" + (inst.name ? "" : " empty"), inst.name || "New instance");
+    title.dataset.instTitle = "1";
+    var chip = el("span", "type-chip t-" + (isAnth ? "anthropic" : "openai"), isAnth ? "Anthropic" : "OpenAI");
+    chip.dataset.instChip = "1";
+    var del = el("button", "mini-btn inst-del");
+    del.type = "button"; del.dataset.act = "inst-del";
+    del.title = "Remove instance — its derived env keys are removed on Save";
+    del.innerHTML = trashSvg;
+    head.appendChild(title); head.appendChild(chip); head.appendChild(del);
+    card.appendChild(head);
+
+    /* Name */
+    var rName = el("div", "krow");
+    rName.dataset.field = "name";
+    var labN = el("div", "klabel");
+    labN.appendChild(el("div", "inst-flabel", "Name"));
+    var descN = el("p", "kdesc");
+    descN.appendChild(document.createTextNode("Env prefix "));
+    descN.appendChild(el("code", "", isAnth ? COMPAT_PREFIX.anthropic : COMPAT_PREFIX.openai));
+    descN.appendChild(document.createTextNode(" · uppercased into the env key · A–Z a–z 0–9 _"));
+    labN.appendChild(descN);
+    rName.appendChild(labN);
+    var cN = el("div", "kcontrol");
+    var inN = document.createElement("input");
+    inN.type = "text"; inN.className = "text-input w-wide"; inN.spellcheck = false;
+    inN.dataset.instField = "name"; inN.dataset.instIndex = idx;
+    inN.placeholder = "e.g. LMSTUDIO"; inN.value = inst.name || "";
+    cN.appendChild(inN);
+    cN.appendChild(el("div", "err-msg"));
+    cN.appendChild(el("div", "warn-msg"));
+    rName.appendChild(cN);
+    card.appendChild(rName);
+
+    /* Type */
+    var rType = el("div", "krow");
+    rType.dataset.field = "type";
+    var labT = el("div", "klabel");
+    labT.appendChild(el("div", "inst-flabel", "Type"));
+    var descT = el("p", "kdesc");
+    descT.dataset.instDesc = "1";
+    descT.textContent = isAnth
+      ? "Anthropic-compatible: chat only."
+      : "OpenAI-compatible: chat, speech-to-text and text-to-speech.";
+    labT.appendChild(descT);
+    rType.appendChild(labT);
+    var cT = el("div", "kcontrol");
+    var selT = document.createElement("select");
+    selT.className = "select"; selT.style.minWidth = "200px";
+    selT.dataset.instField = "type"; selT.dataset.instIndex = idx;
+    [["openai", "OpenAI-compatible"], ["anthropic", "Anthropic-compatible"]].forEach(function (p) {
+      var o = document.createElement("option");
+      o.value = p[0]; o.textContent = p[1];
+      selT.appendChild(o);
+    });
+    selT.value = isAnth ? "anthropic" : "openai";
+    cT.appendChild(selT);
+    rType.appendChild(cT);
+    card.appendChild(rType);
+
+    /* API key — same secret editor pattern (mask + reveal + paste) */
+    var rKey = el("div", "krow");
+    rKey.dataset.field = "key";
+    var labK = el("div", "klabel");
+    labK.appendChild(el("div", "inst-flabel", "API key"));
+    var descK = el("p", "kdesc");
+    var keyChip = el("code", "kkey", derivedKeyText(inst, "_API_KEY"));
+    keyChip.dataset.derivedKey = "apiKey";
+    descK.appendChild(keyChip);
+    descK.appendChild(document.createTextNode(" The instance is registered only while this key is set."));
+    labK.appendChild(descK);
+    rKey.appendChild(labK);
+    var cK = el("div", "kcontrol");
+    var inlineK = el("div", "inline-control");
+    var inK = document.createElement("input");
+    inK.type = "password"; inK.className = "text-input"; inK.autocomplete = "off"; inK.spellcheck = false;
+    inK.dataset.instField = "apiKey"; inK.dataset.instIndex = idx; inK.dataset.secret = "1";
+    inK.placeholder = "not set"; inK.value = inst.apiKey || "";
+    inlineK.appendChild(inK);
+    var revK = el("button", "mini-btn");
+    revK.type = "button"; revK.dataset.act = "reveal"; revK.title = "Reveal / hide";
+    revK.innerHTML = eyeSvg(true);
+    inlineK.appendChild(revK);
+    var pasteK = el("button", "mini-btn");
+    pasteK.type = "button"; pasteK.dataset.act = "paste"; pasteK.title = "Paste from clipboard";
+    pasteK.textContent = "Paste";
+    inlineK.appendChild(pasteK);
+    cK.appendChild(inlineK);
+    cK.appendChild(el("div", "err-msg"));
+    rKey.appendChild(cK);
+    card.appendChild(rKey);
+
+    /* Base URL — empty = default, default surfaced as helper text */
+    var rUrl = el("div", "krow");
+    rUrl.dataset.field = "url";
+    var labU = el("div", "klabel");
+    labU.appendChild(el("div", "inst-flabel", "Base URL"));
+    var descU = el("p", "kdesc");
+    var urlChip = el("code", "kkey", derivedKeyText(inst, "_URL"));
+    urlChip.dataset.derivedKey = "url";
+    descU.appendChild(urlChip);
+    descU.appendChild(document.createTextNode(" Empty = default."));
+    labU.appendChild(descU);
+    rUrl.appendChild(labU);
+    var cU = el("div", "kcontrol");
+    var inU = document.createElement("input");
+    inU.type = "text"; inU.className = "text-input w-wide"; inU.spellcheck = false;
+    inU.dataset.instField = "url"; inU.dataset.instIndex = idx;
+    inU.placeholder = "e.g. " + defUrl;
+    inU.value = inst.url || "";
+    cU.appendChild(inU);
+    var hintU = el("div", "field-hint");
+    hintU.dataset.urlHint = "1";
+    hintU.textContent = "default: " + defUrl;
+    cU.appendChild(hintU);
+    cU.appendChild(el("div", "err-msg"));
+    rUrl.appendChild(cU);
+    card.appendChild(rUrl);
+
+    return card;
+  }
+
+  /* per-card validation. focus=false for live typing (highlight only),
+     focus=true before Save (also scrolls to and focuses the first bad row).
+     Errors block Save; a built-in-name collision is a non-blocking warning
+     (the backend silently skips such instances). An untouched empty card is
+     ignored: no errors, not persisted. */
+  function applyInstanceValidation(focus) {
+    var sec = root.querySelector('[data-section="compat"]');
+    if (!sec) return true;
+    var counts = {};
+    draft.instances.forEach(function (i) {
+      if (instanceIgnored(i)) return;
+      var nm = String(i.name || "").trim().toLowerCase();
+      if (nm) counts[nm] = (counts[nm] || 0) + 1;
+    });
+    var ok = true, firstBad = null;
+    Array.prototype.forEach.call(sec.querySelectorAll(".inst-card"), function (card) {
+      var inst = draft.instances[+card.dataset.instIndex];
+      if (!inst) return;
+      var name = String(inst.name || "").trim();
+      var key = String(inst.apiKey || "").trim();
+      var nameRow = card.querySelector('[data-field="name"]');
+      var keyRow = card.querySelector('[data-field="key"]');
+      nameRow.classList.remove("invalid", "warn");
+      keyRow.classList.remove("invalid");
+      var ignored = instanceIgnored(inst);
+      card.classList.toggle("inst-ignored", ignored);
+      if (ignored) return;
+      var err = null, warn = null;
+      if (!name) err = "Name is required";
+      else if (!NAME_RE.test(name)) err = "Only letters, digits and underscores are allowed";
+      else if (counts[name.toLowerCase()] > 1) err = "Duplicate instance name";
+      else if (BUILTIN_PROVIDERS.indexOf(name.toLowerCase()) !== -1) {
+        warn = "A built-in provider named “" + name.toLowerCase() + "” already exists — the backend will silently skip this instance.";
+      }
+      if (err) {
+        ok = false;
+        nameRow.classList.add("invalid");
+        nameRow.querySelector(".err-msg").textContent = err;
+        if (!firstBad) firstBad = nameRow;
+      } else if (warn) {
+        nameRow.classList.add("warn");
+        nameRow.querySelector(".warn-msg").textContent = warn;
+      }
+      if (!key) {
+        ok = false;
+        keyRow.classList.add("invalid");
+        keyRow.querySelector(".err-msg").textContent = "API key is required — the instance is registered only while the key is set";
+        if (!firstBad) firstBad = keyRow;
+      }
+    });
+    if (focus && firstBad) {
+      firstBad.scrollIntoView({ behavior: "smooth", block: "center" });
+      var bad = firstBad.querySelector(".text-input");
+      if (bad) bad.focus();
+    }
+    return ok;
+  }
+
+  function refreshCompatCounts() {
+    var insts = draft.instances.filter(function (i) { return !instanceIgnored(i); });
+    var configured = insts.filter(function (i) {
+      return String(i.name || "").trim() && String(i.apiKey || "").trim();
+    }).length;
+    var c = root.querySelector('[data-count-for="compat"]');
+    if (c) c.textContent = insts.length + " instances · " + configured + " configured";
+    var n = navRoot.querySelector('[data-navcount-for="compat"]');
+    if (n) n.textContent = String(insts.length);
+  }
+
+  function renderCompat() {
+    var old = root.querySelector('[data-section="compat"]');
+    var sec = el("section", "section");
+    sec.id = "sec-compat";
+    sec.dataset.navtarget = "";
+    sec.dataset.section = "compat";
+
+    var head = el("div", "section-head");
+    var trow = el("div", "section-title-row");
+    trow.appendChild(el("span", "section-title", "Compatible providers"));
+    var count = el("span", "section-count");
+    count.dataset.countFor = "compat";
+    trow.appendChild(count);
+    head.appendChild(trow);
+    head.appendChild(el("p", "section-desc",
+      "Self-hosted or gateway instances registered from environment variables: OPENAICOMPATIBLE_<NAME>_API_KEY / _URL (chat, speech-to-text and text-to-speech) and ANTHROPICCOMPATIBLE_<NAME>_API_KEY / _URL (chat only). An instance is registered only while its API key is set. A name colliding with a built-in provider is silently skipped by the backend on startup."));
+    var sw = el("div", "search-wrap");
+    sw.innerHTML = searchIconSvg;
+    var si = document.createElement("input");
+    si.type = "text"; si.className = "text-input"; si.spellcheck = false;
+    si.placeholder = "Filter instances…";
+    si.setAttribute("aria-label", "Filter compatible provider instances");
+    si.dataset.searchFor = "compat";
+    sw.appendChild(si);
+    head.appendChild(sw);
+    sec.appendChild(head);
+
+    var list = el("div", "inst-list");
+    draft.instances.forEach(function (inst, i) { list.appendChild(buildInstanceCard(inst, i)); });
+    sec.appendChild(list);
+
+    var add = el("button", "add-inst-btn");
+    add.type = "button"; add.dataset.act = "inst-add";
+    add.textContent = "+ Add provider";
+    sec.appendChild(add);
+
+    var nm = el("div", "no-match", "No instances match the filter.");
+    nm.dataset.nomatchFor = "compat";
+    sec.appendChild(nm);
+
+    if (old) root.replaceChild(sec, old);
+    else {
+      var provSec = root.querySelector('[data-section="providers"]');
+      provSec.parentNode.insertBefore(sec, provSec.nextSibling);
+    }
+    refreshCompatCounts();
+  }
+
+  /* instance field edits (name / type / apiKey / url) */
+  root.addEventListener("input", function (e) {
+    var t = e.target;
+    if (!t.dataset || !t.dataset.instField) return;
+    var inst = draft.instances[+t.dataset.instIndex];
+    if (!inst) return;
+    inst[t.dataset.instField] = t.value;
+    var card = t.closest(".inst-card");
+    if (card) {
+      if (t.dataset.instField === "name" || t.dataset.instField === "type") {
+        var isAnth = inst.type === "anthropic";
+        var title = card.querySelector("[data-inst-title]");
+        if (title) {
+          title.textContent = inst.name || "New instance";
+          title.classList.toggle("empty", !inst.name);
+        }
+        var chip = card.querySelector("[data-inst-chip]");
+        if (chip) {
+          chip.className = "type-chip t-" + (isAnth ? "anthropic" : "openai");
+          chip.textContent = isAnth ? "Anthropic" : "OpenAI";
+        }
+        var ka = card.querySelector('[data-derived-key="apiKey"]');
+        if (ka) ka.textContent = derivedKeyText(inst, "_API_KEY");
+        var ku = card.querySelector('[data-derived-key="url"]');
+        if (ku) ku.textContent = derivedKeyText(inst, "_URL");
+        var td = card.querySelector("[data-inst-desc]");
+        if (td) td.textContent = isAnth
+          ? "Anthropic-compatible: chat only."
+          : "OpenAI-compatible: chat, speech-to-text and text-to-speech.";
+        var uh = card.querySelector("[data-url-hint]");
+        if (uh) uh.textContent = "default: " + COMPAT_DEFAULT_URL[isAnth ? "anthropic" : "openai"];
+        refreshProviderCombos();
+      }
+      card.dataset.search = ((inst.name || "") + " " + (inst.url || "") + " " + inst.type).toLowerCase();
+    }
+    syncInstancesInto(draft.backend, draft.instances);
+    applyInstanceValidation(false);
+    refreshCompatCounts();
+    syncBar();
+  });
+
+  /* add / delete instance: full re-render keeps card indexes in sync */
+  root.addEventListener("click", function (e) {
+    var btn = e.target.closest ? e.target.closest("button[data-act='inst-add'], button[data-act='inst-del']") : null;
+    if (!btn) return;
+    if (btn.dataset.act === "inst-del") {
+      var card = btn.closest(".inst-card");
+      if (!card) return;
+      draft.instances.splice(+card.dataset.instIndex, 1);
+    } else {
+      draft.instances.push({ name: "", type: "openai", apiKey: "", url: "" });
+    }
+    syncInstancesInto(draft.backend, draft.instances);
+    renderCompat();
+    refreshProviderCombos();
+    applyInstanceValidation(false);
+    syncBar();
+    if (btn.dataset.act === "inst-add") {
+      var cards = root.querySelectorAll('[data-section="compat"] .inst-card');
+      var last = cards[cards.length - 1];
+      if (last) {
+        last.scrollIntoView({ behavior: "smooth", block: "center" });
+        var nin = last.querySelector('[data-inst-field="name"]');
+        if (nin) nin.focus();
+      }
+    }
   });
 
   /* ============================================================
@@ -1799,9 +2375,15 @@
       if (bad) bad.focus();
       return;
     }
+    if (!applyInstanceValidation(true)) return;
+    /* drop untouched empty cards, mirror the derived env keys, commit */
+    draft.instances = draft.instances.filter(function (i) { return !instanceIgnored(i); });
+    syncInstancesInto(draft.backend, draft.instances);
     saved = JSON.parse(JSON.stringify(draft));
     persist();
     reorderProviders();
+    renderCompat();
+    refreshProviderCombos();
     refreshCounts(); syncBar(); flashSaved();
     restartModal.classList.add("visible");
     document.getElementById("restartLaterBtn").focus();
@@ -1828,6 +2410,7 @@
   function rebuildAll() {
     root.innerHTML = "";
     SECTIONS.forEach(function (s) { root.appendChild(buildSection(s)); });
+    renderCompat();
     appToUi();
     refreshCounts();
     applyConditionalVis();
@@ -1837,6 +2420,8 @@
         if (d.kind === "enum-failover") refreshFailoverVis(d.k);
       });
     });
+    refreshProviderCombos();
+    applyInstanceValidation(false);
     syncBar();
   }
 

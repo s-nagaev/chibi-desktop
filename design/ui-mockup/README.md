@@ -98,6 +98,10 @@ themes).
 - **Tool call affordance**: collapsible `<details>` block ("Bash · cargo tree …") with
   exit-status dot and scrollable output — delivered by the shipped `tool_event` frames
   (`start` carries the tool name and args, `end` the exit status and a result preview).
+- **Model thoughts**: a quieter collapsible `<details class="thoughts">` sits above the
+  tool calls inside an assistant bubble ("Мысли · рассуждение модели"), italic scrollable
+  body. Thoughts come free from the existing `thoughts` field of the `result`/`message`
+  frames; the tool-call blocks render the shipped `tool_event` frames.
 - **Master-agent activity line**: a Claude Code-style "● Running tool: …" line docked
   above the composer, fed from a mock field. **Protocol note**: rendering this live is
   derived from the shipped `tool_event` start/end frames plus `status`/delta activity.
@@ -353,6 +357,7 @@ Per the stdio research (§4.4), the UI must never touch processes — it consume
 | Streaming text + caret + "Generating" pill | coalesced `Delta` chunks (~512 chars / 200 ms) |
 | Sidebar/topbar status dots, settings status row | `Status` events |
 | Tool call `<details>` block + exit dot | `tool_event` frames (start: name + args; end: ok + result preview) |
+| Thoughts `<details>` block | `thoughts` field of `result`/`message` frames |
 | Onboarding verify checklist | handshake/tool-sync/model-list events |
 | "connected · stdio" topbar pill | connection lifecycle |
 | Subagent panel rows/states | subagent `agent_event` frames (keyed by the per-instance `id`) |
