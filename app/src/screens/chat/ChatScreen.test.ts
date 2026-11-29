@@ -1203,6 +1203,103 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('follows tool-call events while the reader stays at the bottom', async () => {
+    seed({ toolEvents: true });
+    mock()
+      .respond('send_request', { requestId: 'r-scroll-tool' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    // The tool_event gate arms asynchronously (get_ready_info settles late).
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    const box = conversationBox();
+    box.setContent(1200);
+    type('run a tool');
+    sendCurrent();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+    const threadId = currentThreadId();
+    expect(box.top()).toBe(1200);
+
+    // A tool event starts: its block appears in the transcript and grows the
+    // conversation; the view must follow it like a streaming delta.
+    box.setContent(1500);
+    mock().emit('backend://tool_event', {
+      requestId: 'r-scroll-tool',
+      threadId,
+      phase: 'start',
+      name: 'read_file',
+      args: { file_path: '/tmp/a.txt' },
+    });
+    flushSync();
+    expect(box.top()).toBe(1500);
+
+    // The settled outcome rewrites the same block (no length change): the
+    // reassignment must still be tracked and keep the view pinned.
+    box.setContent(1800);
+    mock().emit('backend://tool_event', {
+      requestId: 'r-scroll-tool',
+      threadId,
+      phase: 'end',
+      name: 'read_file',
+      ok: true,
+      resultPreview: '42 lines',
+    });
+    flushSync();
+    expect(box.top()).toBe(1800);
+
+    unmount(instance);
+  });
+
+  it('keeps the reading position when tool events arrive after the reader scrolled up', async () => {
+    seed({ toolEvents: true });
+    mock()
+      .respond('send_request', { requestId: 'r-scroll-tool-up' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    // The tool_event gate arms asynchronously (get_ready_info settles late).
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    const box = conversationBox();
+    box.setContent(1200);
+    type('run a tool while I read');
+    sendCurrent();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+    const threadId = currentThreadId();
+
+    // The reader scrolls up to read history; arriving tool events must not
+    // yank the view back down.
+    box.scrollTo(0);
+    box.setContent(1600);
+    mock().emit('backend://tool_event', {
+      requestId: 'r-scroll-tool-up',
+      threadId,
+      phase: 'start',
+      name: 'read_file',
+      args: { file_path: '/tmp/a.txt' },
+    });
+    flushSync();
+    mock().emit('backend://tool_event', {
+      requestId: 'r-scroll-tool-up',
+      threadId,
+      phase: 'end',
+      name: 'read_file',
+      ok: false,
+      resultPreview: 'permission denied',
+    });
+    flushSync();
+
+    expect(box.top()).toBe(0);
+    unmount(instance);
+  });
+
   it('opens a loaded thread at the bottom', async () => {
     seed({
       threadList: [
