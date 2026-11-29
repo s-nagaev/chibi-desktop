@@ -215,6 +215,43 @@ a:hover { text-decoration: underline; }
   word-break: break-word;
 }
 
+/* ---------- Grouped tool-call bubble ---------- */
+/* All tool calls of one assistant message render inside a single
+   visually-transparent container, so the grouping itself adds no chrome:
+   only the per-row cards above carry the design. The container's height is
+   capped at ~5 rows (a row is its 32px summary plus 1px top and bottom
+   borders = 34px, plus the 6px gap); extra rows scroll INSIDE the bubble and
+   never grow the chat layout. Sticky-bottom follow is component JS. */
+.tool-group {
+  --tc-gap: 6px;
+  /* full row box incl. 1px top+bottom borders */
+  --tc-row: 34px;
+  margin: var(--sp-3) 0;
+  background: transparent;
+  border-radius: var(--r-md);
+}
+.tool-group-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tc-gap);
+  max-height: calc(5 * var(--tc-row) + 4 * var(--tc-gap));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.tool-group-scroll::-webkit-scrollbar { width: 6px; }
+.tool-group-scroll::-webkit-scrollbar-track { background: transparent; }
+.tool-group-scroll::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: var(--r-full);
+}
+.tool-group .tool-call { margin: 0; flex: none; }
+.tool-group .tool-call > summary {
+  height: 32px;
+  box-sizing: border-box;
+}
+
 /* Model thoughts: visually quieter than a tool call (transparent panel, no
    accent) so reasoning reads as secondary to the answer and the tool calls. */
 .thoughts {
