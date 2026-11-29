@@ -86,6 +86,10 @@
     const threadId = chat.threadId;
     void messages.length;
     void last?.content.length;
+    // A `tool_event` start/end reassigns the message's `toolCalls` list
+    // without touching `content`, so track it: a tool-call block grows the
+    // transcript exactly like a streaming delta does.
+    void last?.toolCalls;
     if (!conversation) return;
 
     const turns = messages.reduce((n, m) => n + (m.role === 'user' ? 1 : 0), 0);
