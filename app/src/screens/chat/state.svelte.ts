@@ -379,6 +379,16 @@ export class ChatState {
       streaming: false,
       lost: false,
       thoughts: m.thoughts ?? undefined,
+      toolCalls: m.toolCalls?.length
+        ? m.toolCalls.map((call) => ({
+            id: call.id,
+            name: call.name,
+            args: call.args ?? undefined,
+            ok: call.ok ?? undefined,
+            resultPreview: call.resultPreview ?? undefined,
+            running: call.running ?? false,
+          }))
+        : undefined,
     }));
     // A turn that ran (or is still running) while this thread was in the
     // background carries messages the snapshot has never seen: splice them
@@ -1226,6 +1236,20 @@ export class ChatState {
       provider: null,
       thoughts: message.thoughts ?? null,
       usage: null,
+      // The turn's tool calls ride the snapshot (the thread store keeps the
+      // field verbatim in `StoredMessage.extra`), so they survive a chat
+      // switch, a reopen and an app restart instead of living only in the
+      // turn-scoped live state.
+      toolCalls: message.toolCalls?.length
+        ? message.toolCalls.map((call) => ({
+            id: call.id,
+            name: call.name,
+            args: call.args ?? null,
+            ok: call.ok ?? null,
+            resultPreview: call.resultPreview ?? null,
+            running: call.running,
+          }))
+        : null,
     };
   }
 

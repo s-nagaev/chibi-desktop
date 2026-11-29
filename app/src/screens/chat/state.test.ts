@@ -1703,31 +1703,37 @@ describe('Tool-call visibility (tool_event)', () => {
   });
 });
 
-describe('In-flight turns across chat switches', () => {
-  /** A thread_load/thread_save pair backed by a mutable per-id store. */
-  function scriptThreadStore(): { store: Map<string, StoredThread> } {
-    const store = new Map<string, StoredThread>();
-    mock()
-      .respondWith('thread_load', (args) => {
-        const id = (args as { threadId: string }).threadId;
-        const stored = store.get(id);
-        if (!stored) throw Object.assign(new Error('not found'), { code: 'not_found' });
-        return structuredClone(stored);
-      })
-      .respondWith('thread_save', (args) => {
-        const thread = (args as { thread: StoredThread }).thread;
-        store.set(thread.id, structuredClone(thread));
-        return {
-          id: thread.id,
-          title: thread.title,
-          createdAt: thread.createdAt ?? 0,
-          updatedAt: thread.updatedAt ?? 0,
-          messageCount: thread.messages.length,
-        };
-      });
-    return { store };
-  }
+/** The wire is JSON: normalize through it (a $state deep proxy survives
+ * JSON.stringify but not structuredClone). */
+function jsonClone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
 
+/** A thread_load/thread_save pair backed by a mutable per-id store. */
+function scriptThreadStore(): { store: Map<string, StoredThread> } {
+  const store = new Map<string, StoredThread>();
+  mock()
+    .respondWith('thread_load', (args) => {
+      const id = (args as { threadId: string }).threadId;
+      const stored = store.get(id);
+      if (!stored) throw Object.assign(new Error('not found'), { code: 'not_found' });
+      return jsonClone(stored);
+    })
+    .respondWith('thread_save', (args) => {
+      const thread = (args as { thread: StoredThread }).thread;
+      store.set(thread.id, jsonClone(thread));
+      return {
+        id: thread.id,
+        title: thread.title,
+        createdAt: thread.createdAt ?? 0,
+        updatedAt: thread.updatedAt ?? 0,
+        messageCount: thread.messages.length,
+      };
+    });
+  return { store };
+}
+
+describe('In-flight turns across chat switches', () => {
   it('delivers the response of a turn that streamed while its thread was in the background', async () => {
     const state = seededState();
     state.attach();
@@ -1858,5 +1864,65 @@ describe('In-flight turns across chat switches', () => {
     expect(assistant?.content).toBe('par');
     expect(assistant?.streaming).toBe(false);
     expect(state.inFlight).toBe(false);
+  });
+});
+
+describe('Tool-call persistence in the snapshot', () => {
+  it('persists tool calls with the thread snapshot and restores them on reopen', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'A', createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'read it' }],
+    });
+    mock().respond('send_request', { requestId: 'r-persist' }).respond('get_cwd', undefined);
+
+    const send = state.sendUserMessage('read it');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-persist', threadId: threadA, phase: 'start', name: 'read_file', args: { file_path: '/tmp/a.txt' },
+    });
+    mock().emit('backend://tool_event', {
+      requestId: 'r-persist', threadId: threadA, phase: 'end', name: 'read_file', ok: true, resultPreview: 'contents',
+    });
+    mock().emit('backend://result', { requestId: 'r-persist', threadId: threadA, content: 'done' });
+    await send;
+
+    // The snapshot carries the settled tool-call entries.
+    const stored = store.get(threadA);
+    expect(stored?.messages[1].toolCalls).toEqual([
+      {
+        id: expect.any(String),
+        name: 'read_file',
+        args: { file_path: '/tmp/a.txt' },
+        ok: true,
+        resultPreview: 'contents',
+        running: false,
+      },
+    ]);
+
+    // A reopen (or chat switch) rehydrates them onto the message.
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    await state.openThread('thread-b');
+    await state.openThread(threadA);
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.toolCalls).toEqual([
+      expect.objectContaining({ name: 'read_file', running: false, ok: true, resultPreview: 'contents' }),
+    ]);
+  });
+
+  it('keeps messages without tool calls free of the field', async () => {
+    const state = seededState();
+    state.attach();
+    const { store } = scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-plain' });
+    await state.sendUserMessage('plain');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://result', { requestId: 'r-plain', threadId: state.threadId, content: 'done' });
+    await state.save();
+    expect(store.get(state.threadId)?.messages[1].toolCalls).toBeNull();
   });
 });

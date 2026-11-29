@@ -312,7 +312,22 @@ export interface StoredUsage {
   contextWindow?: number | null;
 }
 
-/** One chat bubble (`thread_store::StoredMessage`; `extra` omitted on the wire). */
+/**
+ * Persisted foreground tool call of a turn (`ChatMessage.toolCalls` snapshot
+ * form). The thread store keeps this field verbatim in `StoredMessage.extra`
+ * (additive format: unknown fields are preserved, never dropped), so an older
+ * shell round-trips it without knowing it.
+ */
+export interface StoredToolCall {
+  id: string;
+  name: string;
+  args?: unknown;
+  ok?: boolean | null;
+  resultPreview?: string | null;
+  running?: boolean;
+}
+
+/** One chat bubble (`thread_store::StoredMessage`). */
 export interface StoredMessage {
   id: string;
   role: string;
@@ -322,6 +337,8 @@ export interface StoredMessage {
   provider?: string | null;
   thoughts?: string | null;
   usage?: StoredUsage | null;
+  /** The turn's foreground tool calls, in arrival order; null when none. */
+  toolCalls?: StoredToolCall[] | null;
 }
 
 /** Full thread snapshot (`thread_store::StoredThread`). */
