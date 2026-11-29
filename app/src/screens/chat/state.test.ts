@@ -1926,3 +1926,168 @@ describe('Tool-call persistence in the snapshot', () => {
     expect(store.get(state.threadId)?.messages[1].toolCalls).toBeNull();
   });
 });
+
+describe('Late tool events after the request left pending', () => {
+  it('reattaches an end event that arrived after the terminal frame', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-late-end' }).respond('get_cwd', undefined);
+
+    await state.sendUserMessage('run it');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-end', threadId: threadA, phase: 'start', name: 'sleep', args: { s: 7 },
+    });
+    // The terminal frame is processed first (the bridge pumps tool_event and
+    // result through separate tasks, so the end frame can land behind it).
+    mock().emit('backend://result', { requestId: 'r-late-end', threadId: threadA, content: 'done' });
+    await vi.waitFor(() => expect(state.pendingCount).toBe(0));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-end', threadId: threadA, phase: 'end', name: 'sleep', ok: true, resultPreview: 'zzz',
+    });
+
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.toolCalls?.[0]).toMatchObject({ running: false, ok: true, resultPreview: 'zzz' });
+    // The late outcome reaches the snapshot instead of persisting a phantom
+    // running call (which a chat switch would then rehydrate).
+    await state.save();
+    expect(store.get(threadA)?.messages[1].toolCalls?.[0]).toMatchObject({
+      running: false,
+      ok: true,
+      resultPreview: 'zzz',
+    });
+  });
+
+  it('reattaches a whole tool call reordered behind the terminal frame', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-late-call' }).respond('get_cwd', undefined);
+
+    await state.sendUserMessage('two calls');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-call', threadId: threadA, phase: 'start', name: 'read_file', args: { p: 1 },
+    });
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-call', threadId: threadA, phase: 'end', name: 'read_file', ok: true,
+    });
+    mock().emit('backend://result', { requestId: 'r-late-call', threadId: threadA, content: 'done' });
+    await vi.waitFor(() => expect(state.pendingCount).toBe(0));
+    // The second call's frames both arrive behind the result frame: the call
+    // must still render (and persist), not vanish with the next chat switch.
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-call', threadId: threadA, phase: 'start', name: 'grep', args: { q: 'x' },
+    });
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-call', threadId: threadA, phase: 'end', name: 'grep', ok: false, resultPreview: 'boom',
+    });
+
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.toolCalls).toHaveLength(2);
+    expect(assistant?.toolCalls?.[1]).toMatchObject({ name: 'grep', running: false, ok: false });
+    await state.save();
+    expect(store.get(threadA)?.messages[1].toolCalls).toHaveLength(2);
+    // And the round trip through a chat switch keeps both.
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    await state.openThread('thread-b');
+    await state.openThread(threadA);
+    expect(state.messages.find((m) => m.role === 'assistant')?.toolCalls).toHaveLength(2);
+  });
+
+  it('reattaches events of a request superseded by a newer send', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    scriptThreadStore();
+    let sendSeq = 0;
+    mock()
+      .respondWith('send_request', () => ({ requestId: `r-seq-${sendSeq++}` }))
+      .respond('get_cwd', undefined);
+
+    await state.sendUserMessage('first');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-seq-0', threadId: threadA, phase: 'start', name: 'sleep', args: { s: 7 },
+    });
+    // A new send supersedes the first request (its pending entry is dropped).
+    await state.sendUserMessage('second');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    // The superseded turn's closing event arrives after the supersede: the
+    // outcome must reach its message instead of parking forever. (Persisting
+    // the superseded turn itself needs its terminal frame, which the pending
+    // drop also swallows today; that gap is out of scope here.)
+    mock().emit('backend://tool_event', {
+      requestId: 'r-seq-0', threadId: threadA, phase: 'end', name: 'sleep', ok: true, resultPreview: 'zzz',
+    });
+
+    const first = state.messages.find((m) => m.role === 'assistant');
+    expect(first?.toolCalls?.[0]).toMatchObject({ running: false, ok: true, resultPreview: 'zzz' });
+    // The second (superseding) turn is untouched.
+    const second = state.messages.filter((m) => m.role === 'assistant')[1];
+    expect(second?.toolCalls ?? []).toHaveLength(0);
+  });
+
+  it('persists a late outcome of a background turn that already saved', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-bg' }).respond('get_cwd', undefined);
+
+    await state.sendUserMessage('long turn');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-bg', threadId: threadA, phase: 'start', name: 'sleep', args: { s: 7 },
+    });
+    // Switch away; the turn settles in the background and is persisted.
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    await state.openThread('thread-b');
+    mock().emit('backend://result', { requestId: 'r-bg', threadId: threadA, content: 'woke' });
+    await vi.waitFor(() => {
+      const stored = store.get(threadA);
+      expect(stored?.messages.some((m) => m.role === 'assistant' && m.content === 'woke')).toBe(true);
+    });
+    // The lagged end frame lands after that save: the stored entry must be
+    // overlaid with the settled outcome.
+    mock().emit('backend://tool_event', {
+      requestId: 'r-bg', threadId: threadA, phase: 'end', name: 'sleep', ok: true, resultPreview: 'zzz',
+    });
+    await vi.waitFor(() => {
+      const storedCall = store.get(threadA)?.messages.find((m) => m.role === 'assistant')?.toolCalls?.[0];
+      expect(storedCall).toMatchObject({ running: false, ok: true, resultPreview: 'zzz' });
+    });
+    // Reopening the thread shows the settled call, not a phantom running one.
+    await state.openThread(threadA);
+    expect(state.messages.find((m) => m.role === 'assistant')?.toolCalls?.[0]).toMatchObject({
+      running: false,
+      ok: true,
+    });
+  });
+
+  it('keeps events of unknown requests parked instead of misattributing them', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-mine' }).respond('get_cwd', undefined);
+
+    await state.sendUserMessage('mine');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    // A subagent-internal request id this shell never submitted: no
+    // correlation exists, so the event must not land on an arbitrary message.
+    mock().emit('backend://tool_event', {
+      requestId: 'sub-internal-1', threadId: threadA, phase: 'start', name: 'sleep', args: {},
+    });
+    const mine = state.messages.find((m) => m.role === 'assistant');
+    expect(mine?.toolCalls ?? []).toHaveLength(0);
+  });
+});

@@ -57,8 +57,9 @@ export interface ChatMessage {
   thoughts?: string;
   /**
    * Foreground tool calls of this turn (`tool_event` start/end), in arrival
-   * order. Turn-scoped live state: never persisted (gated on the bridge's
-   * `toolEvents` opt-in).
+   * order. Persisted with the thread snapshot (gated on the bridge's
+   * `toolEvents` opt-in), so they survive a chat switch, a reopen and an
+   * app restart.
    */
   toolCalls?: ToolCall[];
 }
@@ -212,6 +213,20 @@ export class ChatState {
   private orphanDeltas = new Map<string, string[]>();
   /** Tool events that raced ahead of the `send_request` ack. */
   private orphanToolEvents = new Map<string, ToolEventEvent[]>();
+  /**
+   * Request-to-message correlation that outlives the pending entry. Tool
+   * events can arrive when the request is no longer in `pending`: the
+   * terminal frame was processed first (the bridge pumps `tool_event` and
+   * `result` through separate tasks, so a lagged tool frame lands after
+   * its result), or a newer send superseded the request. Without this map
+   * such an event parks forever: the call never renders (a reordered
+   * `start` erases the bubble) or stays stuck on `running` (a reordered
+   * `end` erases the outcome), and the snapshot persists that wrong state.
+   * Bounded FIFO: the oldest correlation is dropped at the cap.
+   */
+  private requestMessages = new Map<string, string>();
+  /** Correlation cap (requests whose tool events can still be reattached). */
+  private static readonly REQUEST_MESSAGE_LIMIT = 200;
   /**
    * Live turns retained across chat switches, keyed by thread id (see
    * `LiveTurn`). Owned by `retainLiveTurn` / `openThread` /
@@ -572,6 +587,7 @@ export class ChatState {
       prompt: text,
       threadId: this.threadId,
     });
+    this.trackRequestMessage(ack.requestId, assistantRef.id);
     // Deltas that arrived before the ack resolve.
     const early = this.orphanDeltas.get(ack.requestId);
     if (early) {
@@ -866,14 +882,17 @@ export class ChatState {
       const stored = await threads.load(threadId);
       // Opened meanwhile: the regular save owns the snapshot now.
       if (this.threadId === threadId) return;
-      const known = new Set(stored.messages.map((m) => m.id));
-      const merged = [
-        ...stored.messages,
-        ...finished
-          .filter((m) => !known.has(m.id))
-          .map((m) => this.toStoredMessage(m)),
-      ];
-      await threads.save({ ...stored, messages: merged, updatedAt: Date.now() });
+      // The retained copies are the live truth for their turns: overlay them
+      // onto the stored list by id, so a late tool-call outcome that landed
+      // after the previous save replaces the stale stored entry, while new
+      // messages append in arrival order.
+      const merged = new Map(stored.messages.map((m) => [m.id, m]));
+      for (const m of finished) merged.set(m.id, this.toStoredMessage(m));
+      await threads.save({
+        ...stored,
+        messages: [...merged.values()],
+        updatedAt: Date.now(),
+      });
       // A re-switch replaced the stash with a fresh record: leave that one.
       if (this.threadId !== threadId && this.liveTurns.get(threadId) === retained) {
         this.liveTurns.delete(threadId);
@@ -1077,11 +1096,18 @@ export class ChatState {
    * still-running entry with the same name (the main agent loop runs one
    * foreground tool at a time), or records the outcome alone when its start was
    * lost. A tool event can race ahead of the `send_request` ack exactly like a
-   * delta, so it is parked until the request entry appears.
+   * delta, so it is parked until the request entry appears. A tool event can
+   * also arrive after the request left `pending` (a lagged frame behind the
+   * terminal one, or a superseded request): it is then reattached through the
+   * retained request correlation instead of being parked forever.
    */
   private onToolEvent(event: ToolEventEvent): void {
     const found = this.entry(event.requestId);
     if (!found) {
+      // The request already settled (or was superseded): reattach the event
+      // to its turn's message from the retained correlation, draining any
+      // events parked while the lookup failed, in arrival order.
+      if (this.applyLateToolEvent(event)) return;
       // Unknown traffic from another thread is not ours to keep; only the
       // open thread's racing tool events are parked for the ack flush.
       if (event.threadId !== this.threadId) return;
@@ -1091,6 +1117,110 @@ export class ChatState {
       return;
     }
     this.applyToolEvent(found.message, event);
+  }
+
+  /**
+   * Correlate a tool event to its turn's message after the pending entry is
+   * gone (terminal frame processed first, or the request superseded by a
+   * newer send). Returns false when the correlation is unknown: the event is
+   * then parked for the ack flush as before. Events for requests this shell
+   * never submitted (subagent-internal ids) have no correlation and stay
+   * parked; the bridge already drops the unroutable ones.
+   */
+  private applyLateToolEvent(event: ToolEventEvent): boolean {
+    const messageId = this.requestMessages.get(event.requestId);
+    if (messageId === undefined) return false;
+    const retained = this.liveTurns.get(event.threadId);
+    const message =
+      this.messages.find((m) => m.id === messageId) ??
+      retained?.messages.find((m) => m.id === messageId);
+    if (message) {
+      this.drainParkedToolEvents(event.requestId, message, event);
+      if (event.threadId === this.threadId) {
+        // The turn is already snapshotted (its terminal frame was processed):
+        // persist the late outcome instead of waiting for the next turn, or a
+        // chat switch would rehydrate the stale running/stuck state.
+        void this.save();
+      } else if (retained) {
+        // Background turn: re-persist through the load-merge-save round trip.
+        void this.persistBackgroundTurn(event.threadId);
+      }
+      return true;
+    }
+    // The open thread's miss stays parked (the message may still appear).
+    if (event.threadId === this.threadId) return false;
+    // A settled background turn whose in-memory copy is already gone: apply
+    // the late outcome straight onto the stored snapshot.
+    void this.applyLateToolEventStored(event, messageId);
+    return true;
+  }
+
+  /** Replay parked events (arrival order), then the late one, onto a message. */
+  private drainParkedToolEvents(
+    requestId: string,
+    message: ChatMessage,
+    event: ToolEventEvent,
+  ): void {
+    const parked = this.orphanToolEvents.get(requestId);
+    if (parked) {
+      this.orphanToolEvents.delete(requestId);
+      for (const parkedEvent of parked) this.applyToolEvent(message, parkedEvent);
+    }
+    this.applyToolEvent(message, event);
+  }
+
+  /**
+   * Apply a late tool event to an already-persisted message of a background
+   * thread (its in-memory copy was dropped after the last save). A no-op when
+   * the snapshot has no such message or the thread was opened meanwhile.
+   */
+  private async applyLateToolEventStored(event: ToolEventEvent, messageId: string): Promise<void> {
+    try {
+      const stored = await threads.load(event.threadId);
+      if (this.threadId === event.threadId) return;
+      const index = stored.messages.findIndex((m) => m.id === messageId);
+      if (index === -1) return;
+      const raw = stored.messages[index];
+      const message: ChatMessage = {
+        id: raw.id,
+        role: raw.role === 'user' ? 'user' : 'assistant',
+        content: raw.content,
+        createdAt: raw.createdAt ?? 0,
+        model: raw.model ?? undefined,
+        streaming: false,
+        lost: false,
+        toolCalls: raw.toolCalls?.length
+          ? raw.toolCalls.map((call) => ({
+              id: call.id,
+              name: call.name,
+              args: call.args ?? undefined,
+              ok: call.ok ?? undefined,
+              resultPreview: call.resultPreview ?? undefined,
+              running: call.running ?? false,
+            }))
+          : undefined,
+      };
+      this.drainParkedToolEvents(event.requestId, message, event);
+      stored.messages[index] = this.toStoredMessage(message);
+      await threads.save({ ...stored, updatedAt: Date.now() });
+    } catch {
+      // Best effort: the stored snapshot updates on the next save.
+    }
+  }
+
+  /**
+   * Remember which message owns a request's tool events. Refreshing an
+   * existing id re-inserts it (Map iteration order), so the FIFO eviction
+   * drops the least recently used correlation at the cap.
+   */
+  private trackRequestMessage(requestId: string, messageId: string): void {
+    this.requestMessages.delete(requestId);
+    this.requestMessages.set(requestId, messageId);
+    while (this.requestMessages.size > ChatState.REQUEST_MESSAGE_LIMIT) {
+      const oldest = this.requestMessages.keys().next().value;
+      if (oldest === undefined) break;
+      this.requestMessages.delete(oldest);
+    }
   }
 
   private applyToolEvent(message: ChatMessage, event: ToolEventEvent): void {
