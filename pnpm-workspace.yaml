@@ -3,3 +3,11 @@ packages:
 allowBuilds:
   esbuild: true
   "@tauri-apps/cli": true
+
+overrides:
+  katex: 0.19.1
+
+packageExtensions:
+  markdown-it-texmath@*:
+    peerDependencies:
+      katex: "*"
