@@ -403,7 +403,8 @@ export class ChatState {
     }
     this.threadId = stored.id;
     this.threadCreatedAt = stored.createdAt ?? Date.now();
-    this.messages = rehydrated;    this.model = stored.lastModel ?? undefined;
+    this.messages = rehydrated;
+    this.model = stored.lastModel ?? undefined;
     this.cwd = null;
     // An existing thread keeps its stored model (including "none"): the
     // default preselect is a new-chat-only behavior (roadmap item 4).

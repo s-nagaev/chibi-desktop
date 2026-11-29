@@ -112,12 +112,6 @@ describe('MessageBubble grouped tool-call bubble', () => {
     const { message } = stateWithCalls(11);
     instance = mount(MessageBubble, { target: target(), props: { message } });
     flushSync();
-    console.log('BODY LEN', document.body.innerHTML.length);
-    console.log('GROUPS', document.body.querySelectorAll('[data-testid="tool-group"]').length);
-    const g = document.body.querySelector('[data-testid="tool-group"]') as HTMLElement;
-    console.log('CLS', g.querySelector('.tool-group-scroll'));
-    console.log('ATTR', g.firstElementChild?.getAttribute('data-testid'));
-    console.log('QSA', document.body.querySelectorAll('[data-testid="tool-group-scroll"]').length);
     const box = geometry(scroller(), 480);
 
     // A new row grows the group; the pinned view follows it to the bottom.
