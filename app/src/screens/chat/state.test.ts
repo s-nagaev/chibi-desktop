@@ -1702,3 +1702,161 @@ describe('Tool-call visibility (tool_event)', () => {
     await send;
   });
 });
+
+describe('In-flight turns across chat switches', () => {
+  /** A thread_load/thread_save pair backed by a mutable per-id store. */
+  function scriptThreadStore(): { store: Map<string, StoredThread> } {
+    const store = new Map<string, StoredThread>();
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        const stored = store.get(id);
+        if (!stored) throw Object.assign(new Error('not found'), { code: 'not_found' });
+        return structuredClone(stored);
+      })
+      .respondWith('thread_save', (args) => {
+        const thread = (args as { thread: StoredThread }).thread;
+        store.set(thread.id, structuredClone(thread));
+        return {
+          id: thread.id,
+          title: thread.title,
+          createdAt: thread.createdAt ?? 0,
+          updatedAt: thread.updatedAt ?? 0,
+          messageCount: thread.messages.length,
+        };
+      });
+    return { store };
+  }
+
+  it('delivers the response of a turn that streamed while its thread was in the background', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'A', createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'hello' }],
+    });
+    store.set('thread-b', {
+      id: 'thread-b', title: 'B', createdAt: 2,
+      messages: [{ id: 'mb-u', role: 'user', content: 'other' }],
+    });
+    mock().respond('send_request', { requestId: 'r-bg' }).respond('get_cwd', undefined);
+
+    const send = state.sendUserMessage('hello');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://delta', { requestId: 'r-bg', threadId: threadA, text: 'Hel' });
+    flushSync();
+
+    // Switch away mid-stream: chat B takes over the view, the turn keeps running.
+    await state.openThread('thread-b');
+    expect(state.threadId).toBe('thread-b');
+    expect(state.inFlight).toBe(false);
+
+    // The stream keeps flowing into the retained turn while B is open.
+    mock().emit('backend://delta', { requestId: 'r-bg', threadId: threadA, text: 'lo' });
+    mock().emit('backend://result', {
+      requestId: 'r-bg',
+      threadId: threadA,
+      content: 'Hello, world.',
+      model: 'glm-5.3-flash',
+    });
+    await send;
+    await vi.waitFor(() => {
+      const savedA = store.get(threadA);
+      expect(savedA?.messages.map((m) => m.content)).toEqual(['hello', 'Hello, world.']);
+    });
+
+    // Back to A: the completed answer is there, no stuck streaming pill.
+    await state.openThread(threadA);
+    expect(state.messages.map((m) => [m.role, m.content, m.streaming])).toEqual([
+      ['user', 'hello', false],
+      ['assistant', 'Hello, world.', false],
+    ]);
+    expect(state.inFlight).toBe(false);
+  });
+
+  it('keeps a running turn alive across the switch and back, deltas and tool calls included', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'A', createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'go' }],
+    });
+    store.set('thread-b', {
+      id: 'thread-b', title: 'B', createdAt: 2, messages: [],
+    });
+    mock().respond('send_request', { requestId: 'r-live' }).respond('get_cwd', undefined);
+
+    const send = state.sendUserMessage('go');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+
+    mock().emit('backend://tool_event', {
+      requestId: 'r-live', threadId: threadA, phase: 'start', name: 'read_file', args: {},
+    });
+    flushSync();
+    await state.openThread('thread-b');
+
+    // Turn events for the background thread still land on the retained turn.
+    mock().emit('backend://tool_event', {
+      requestId: 'r-live', threadId: threadA, phase: 'end', name: 'read_file', ok: true, resultPreview: 'ok',
+    });
+    mock().emit('backend://delta', { requestId: 'r-live', threadId: threadA, text: 'partial' });
+    flushSync();
+
+    await state.openThread(threadA);
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.content).toBe('partial');
+    expect(assistant?.streaming).toBe(true);
+    expect(assistant?.toolCalls).toEqual([
+      expect.objectContaining({ name: 'read_file', running: false, ok: true, resultPreview: 'ok' }),
+    ]);
+    expect(state.inFlight).toBe(true);
+
+    mock().emit('backend://result', { requestId: 'r-live', threadId: threadA, content: 'partial answer' });
+    await send;
+    expect(assistant?.streaming).toBe(false);
+    expect(state.inFlight).toBe(false);
+    await vi.waitFor(() => {
+      expect(store.get(threadA)?.messages.at(-1)?.content).toBe('partial answer');
+    });
+  });
+
+  it('marks a background turn lost on disconnect and persists the partial answer', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'A', createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'hello' }],
+    });
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    mock().respond('send_request', { requestId: 'r-lost' }).respond('get_cwd', undefined);
+
+    const send = state.sendUserMessage('hello');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://delta', { requestId: 'r-lost', threadId: threadA, text: 'par' });
+    flushSync();
+    await state.openThread('thread-b');
+    // The open thread's banner is not hijacked by another thread's loss.
+    expect(state.lostCount).toBe(0);
+
+    mock().emit('backend://connection', { state: 'disconnected', detail: 'pipe broken' });
+    await send;
+    await vi.waitFor(() => {
+      const savedA = store.get(threadA);
+      expect(savedA?.messages).toHaveLength(2);
+      expect(savedA?.messages[1].content).toBe('par');
+    });
+
+    await state.openThread(threadA);
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.content).toBe('par');
+    expect(assistant?.streaming).toBe(false);
+    expect(state.inFlight).toBe(false);
+  });
+});

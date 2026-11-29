@@ -97,6 +97,22 @@ interface PendingEntry {
   requestId: string;
   messageId: string;
   prompt: string;
+  /** The thread the request belongs to; events are routed by it. */
+  threadId: string;
+}
+
+/**
+ * A thread switch must not kill a running turn: the streaming messages are
+ * not in the persisted snapshot (`save` filters them), so the switch stashes
+ * the conversation here, keyed by thread id, and the in-flight request
+ * correlation stays in `pending`, still routed by `PendingEntry.threadId`.
+ * Without this, every delta, tool event and the terminal frame of a
+ * background turn miss their message and the answer never arrives.
+ */
+interface LiveTurn {
+  messages: ChatMessage[];
+  /** A background terminal (or a lost connection) still needs persisting. */
+  needsPersist: boolean;
 }
 
 function newId(): string {
@@ -196,6 +212,12 @@ export class ChatState {
   private orphanDeltas = new Map<string, string[]>();
   /** Tool events that raced ahead of the `send_request` ack. */
   private orphanToolEvents = new Map<string, ToolEventEvent[]>();
+  /**
+   * Live turns retained across chat switches, keyed by thread id (see
+   * `LiveTurn`). Owned by `retainLiveTurn` / `openThread` /
+   * `persistBackgroundTurn`.
+   */
+  private liveTurns = new Map<string, LiveTurn>();
   private unlisten: (() => void)[] = [];
   /** The live `agent_event` subscription, present only while gated on. */
   private agentEventUnlisten: (() => void) | null = null;
@@ -329,6 +351,7 @@ export class ChatState {
   // ------------------------------------------------------------------
 
   newThread(): void {
+    this.retainLiveTurn();
     this.threadId = newId();
     this.threadCreatedAt = Date.now();
     this.messages = [];
@@ -337,7 +360,7 @@ export class ChatState {
     this.titleOverride = null;
     this.groupOverride = null;
     this.lastUsage = null;
-    this.resetRequestState();
+    this.adoptThread();
     // A fresh chat preselects the account default (roadmap item 4) unless the
     // catalog has not arrived yet — `preselectDefault` also runs when it does.
     this.defaultApplied = false;
@@ -345,10 +368,9 @@ export class ChatState {
   }
 
   async openThread(id: string): Promise<void> {
+    this.retainLiveTurn();
     const stored = await threads.load(id);
-    this.threadId = stored.id;
-    this.threadCreatedAt = stored.createdAt ?? Date.now();
-    this.messages = stored.messages.map((m) => ({
+    const rehydrated: ChatMessage[] = stored.messages.map((m) => ({
       id: m.id,
       role: m.role === 'user' ? 'user' : 'assistant',
       content: m.content,
@@ -358,7 +380,20 @@ export class ChatState {
       lost: false,
       thoughts: m.thoughts ?? undefined,
     }));
-    this.model = stored.lastModel ?? undefined;
+    // A turn that ran (or is still running) while this thread was in the
+    // background carries messages the snapshot has never seen: splice them
+    // back in, in arrival order, before the view adopts the list.
+    const retained = this.liveTurns.get(id);
+    if (retained) {
+      const known = new Set(rehydrated.map((m) => m.id));
+      for (const message of retained.messages) {
+        if (!known.has(message.id)) rehydrated.push(message);
+      }
+      this.liveTurns.delete(id);
+    }
+    this.threadId = stored.id;
+    this.threadCreatedAt = stored.createdAt ?? Date.now();
+    this.messages = rehydrated;    this.model = stored.lastModel ?? undefined;
     this.cwd = null;
     // An existing thread keeps its stored model (including "none"): the
     // default preselect is a new-chat-only behavior (roadmap item 4).
@@ -373,7 +408,11 @@ export class ChatState {
           contextWindow: storedUsage.contextWindow ?? undefined,
         }
       : null;
-    this.resetRequestState();
+    this.adoptThread();
+    // A restored background message may have completed after the last
+    // successful save: snapshot it right away instead of waiting for the
+    // next turn.
+    if (retained?.messages.some((m) => !m.streaming)) void this.save();
     // The stored title is the persisted view of the override (the getter
     // prefers it), so restoring it keeps backend renames across restarts.
     // A rename event that has not landed in the store yet is already visible
@@ -492,7 +531,9 @@ export class ChatState {
     const assistantRef = this.messages[this.messages.length - 1];
     this.lostCount = 0;
     this.lostPrompt = null;
-    this.resetRequestState();
+    // A new send supersedes this thread's earlier in-flight requests; other
+    // threads' live turns are untouched.
+    this.dropThreadRequests(this.threadId);
     this.inFlight = true;
     await this.save();
 
@@ -518,6 +559,7 @@ export class ChatState {
       requestId: ack.requestId,
       messageId: assistantRef.id,
       prompt: text,
+      threadId: this.threadId,
     });
     // Deltas that arrived before the ack resolve.
     const early = this.orphanDeltas.get(ack.requestId);
@@ -533,9 +575,9 @@ export class ChatState {
     }
   }
 
-  /** `esc to interrupt`: targeted cancel of the newest in-flight request. */
+  /** `esc to interrupt`: targeted cancel of the newest in-flight request of the open thread. */
   async cancel(): Promise<void> {
-    const entries = [...this.pending.values()];
+    const entries = [...this.pending.values()].filter((e) => e.threadId === this.threadId);
     const last = entries[entries.length - 1];
     if (!last) return;
     try {
@@ -739,9 +781,95 @@ export class ChatState {
   private entry(requestId: string): { entry: PendingEntry; message: ChatMessage } | null {
     const entry = this.pending.get(requestId);
     if (!entry) return null;
-    const message = this.messages.find((m) => m.id === entry.messageId);
+    // The open thread's messages live in the reactive array: resolve through
+    // it so mutations re-render. A background turn's messages are retained in
+    // the live-turn stash; mutating them there is enough (restored on open).
+    const retained = this.liveTurns.get(entry.threadId);
+    const message =
+      this.messages.find((m) => m.id === entry.messageId) ??
+      retained?.messages.find((m) => m.id === entry.messageId);
     if (!message) return null;
     return { entry, message };
+  }
+
+  /**
+   * Keep the outgoing thread's live turn alive across a switch (see
+   * `LiveTurn`). Without a live request, an older stash is either fully
+   * persisted (a successful background save deletes it) or superseded; only a
+   * failed background save (`needsPersist`) is worth keeping.
+   */
+  private retainLiveTurn(): void {
+    const id = this.threadId;
+    if (id === '') return;
+    const live = [...this.pending.values()].some((e) => e.threadId === id);
+    if (live) {
+      this.liveTurns.set(id, { messages: [...this.messages], needsPersist: false });
+      return;
+    }
+    const existing = this.liveTurns.get(id);
+    if (!existing || !existing.needsPersist) this.liveTurns.delete(id);
+  }
+
+  /**
+   * Per-view reset on a thread switch: the subagent panel is turn-scoped to
+   * the open thread, while in-flight turns of other threads keep running
+   * (their pending correlation and retained messages stay). `syncInFlight`
+   * recomputes the flag for the newly open thread.
+   */
+  private adoptThread(): void {
+    this.subagentRows = [];
+    this.subagentTotal = 0;
+    this.subagentStarted = 0;
+    this.subagentDone = 0;
+    this.syncInFlight();
+  }
+
+  /**
+   * Drop one thread's request bookkeeping. A new send in the same thread
+   * supersedes its earlier in-flight requests (the pre-send reset); a thread
+   * switch must NOT (see `retainLiveTurn`).
+   */
+  private dropThreadRequests(threadId: string): void {
+    for (const [requestId, entry] of [...this.pending]) {
+      if (entry.threadId !== threadId) continue;
+      this.pending.delete(requestId);
+      this.orphanDeltas.delete(requestId);
+      this.orphanToolEvents.delete(requestId);
+    }
+    this.syncInFlight();
+  }
+
+  /**
+   * Persist a finished turn of a background (not open) thread: the regular
+   * `save()` snapshots the open thread only, so a turn that completed while
+   * its thread was in the background needs this load-merge-save round trip
+   * (like `renameStored`). The retained messages stay stashed until the save
+   * succeeds, so a failed round trip still restores them on the next open.
+   */
+  private async persistBackgroundTurn(threadId: string): Promise<void> {
+    const retained = this.liveTurns.get(threadId);
+    if (!retained) return;
+    const finished = retained.messages.filter((m) => !m.streaming);
+    if (finished.length === 0) return;
+    try {
+      const stored = await threads.load(threadId);
+      // Opened meanwhile: the regular save owns the snapshot now.
+      if (this.threadId === threadId) return;
+      const known = new Set(stored.messages.map((m) => m.id));
+      const merged = [
+        ...stored.messages,
+        ...finished
+          .filter((m) => !known.has(m.id))
+          .map((m) => this.toStoredMessage(m)),
+      ];
+      await threads.save({ ...stored, messages: merged, updatedAt: Date.now() });
+      // A re-switch replaced the stash with a fresh record: leave that one.
+      if (this.threadId !== threadId && this.liveTurns.get(threadId) === retained) {
+        this.liveTurns.delete(threadId);
+      }
+    } catch {
+      retained.needsPersist = true;
+    }
   }
 
   private onStatus(event: { requestId: string; threadId: string; state: string }): void {
@@ -750,9 +878,11 @@ export class ChatState {
   }
 
   private onDelta(event: { requestId: string; threadId: string; text: string }): void {
-    if (event.threadId !== this.threadId) return;
     const found = this.entry(event.requestId);
     if (!found) {
+      // Unknown traffic from another thread is not ours to keep; only the
+      // open thread's racing deltas are parked for the ack flush.
+      if (event.threadId !== this.threadId) return;
       const stash = this.orphanDeltas.get(event.requestId) ?? [];
       stash.push(event.text);
       this.orphanDeltas.set(event.requestId, stash);
@@ -769,19 +899,26 @@ export class ChatState {
     usage?: UsageWire;
     thoughts?: string;
   }): void {
-    if (event.threadId !== this.threadId) return;
     const found = this.entry(event.requestId);
     if (!found) return;
-    found.message.content = event.content;
-    found.message.model = event.model;
+    const { entry, message } = found;
+    message.content = event.content;
+    message.model = event.model;
     // Terminal-only: thoughts never stream, they arrive whole with the result.
-    found.message.thoughts = event.thoughts;
+    message.thoughts = event.thoughts;
     // The result frame names the model the backend actually ran, which is the
     // id the selector shows: keep the single id space (and `lastModel`) in it.
-    if (event.model !== undefined) this.model = event.model;
-    found.message.streaming = false;
+    // A background turn's model never touches the open thread's selector.
+    if (event.model !== undefined && entry.threadId === this.threadId) this.model = event.model;
+    message.streaming = false;
     this.pending.delete(event.requestId);
     this.syncInFlight();
+    if (entry.threadId !== this.threadId) {
+      // The turn finished while its thread was in the background: persist it
+      // there (the regular save below snapshots the open thread only).
+      void this.persistBackgroundTurn(entry.threadId);
+      return;
+    }
     if (event.usage) this.lastUsage = event.usage;
     // Turn completion (researched backend semantics): the backend seals the
     // request state right before writing the result frame. Activity that
@@ -804,14 +941,18 @@ export class ChatState {
     code: string;
     message: string;
   }): void {
-    if (event.threadId !== this.threadId) return;
     const found = this.entry(event.requestId);
     if (!found) return;
-    found.message.error = { code: event.code, message: event.message };
-    found.message.streaming = false;
+    const { entry, message } = found;
+    message.error = { code: event.code, message: event.message };
+    message.streaming = false;
     this.pending.delete(event.requestId);
     this.syncInFlight();
-    void this.save();
+    if (entry.threadId === this.threadId) {
+      void this.save();
+    } else {
+      void this.persistBackgroundTurn(entry.threadId);
+    }
   }
 
   private onBackgroundMessage(event: {
@@ -928,9 +1069,11 @@ export class ChatState {
    * delta, so it is parked until the request entry appears.
    */
   private onToolEvent(event: ToolEventEvent): void {
-    if (event.threadId !== this.threadId) return;
     const found = this.entry(event.requestId);
     if (!found) {
+      // Unknown traffic from another thread is not ours to keep; only the
+      // open thread's racing tool events are parked for the ack flush.
+      if (event.threadId !== this.threadId) return;
       const stash = this.orphanToolEvents.get(event.requestId) ?? [];
       stash.push(event);
       this.orphanToolEvents.set(event.requestId, stash);
@@ -988,19 +1131,31 @@ export class ChatState {
     if (event.state !== 'disconnected') return;
     const entries = [...this.pending.values()];
     if (entries.length === 0) return;
-    for (const entry of entries) {
-      const message = this.messages.find((m) => m.id === entry.messageId);
-      if (message) {
-        message.lost = true;
-        message.streaming = false;
+    // Every live request is dead: mark its message lost, whether the thread
+    // is open (the banner) or in the background (persisted with the turn).
+    const lostThreads = new Set<string>();
+    let openCount = 0;
+    let openPrompt: string | null = null;
+    for (const pending of entries) {
+      const found = this.entry(pending.requestId);
+      if (found) {
+        found.message.lost = true;
+        found.message.streaming = false;
+      }
+      if (pending.threadId === this.threadId) {
+        openCount++;
+        openPrompt = pending.prompt;
+      } else {
+        lostThreads.add(pending.threadId);
       }
     }
-    this.lostCount = entries.length;
-    this.lostPrompt = entries[entries.length - 1].prompt;
     this.pending.clear();
     this.orphanDeltas.clear();
     this.orphanToolEvents.clear();
+    this.lostCount = openCount;
+    this.lostPrompt = openPrompt;
     this.syncInFlight();
+    for (const threadId of lostThreads) void this.persistBackgroundTurn(threadId);
   }
 
   private onCwdUpdate(event: { threadId?: string; cwd: string }): void {
@@ -1048,19 +1203,8 @@ export class ChatState {
   // Persistence + internals
   // ------------------------------------------------------------------
 
-  private resetRequestState(): void {
-    this.pending.clear();
-    this.orphanDeltas.clear();
-    this.orphanToolEvents.clear();
-    this.inFlight = false;
-    this.subagentRows = [];
-    this.subagentTotal = 0;
-    this.subagentStarted = 0;
-    this.subagentDone = 0;
-  }
-
   private syncInFlight(): void {
-    this.inFlight = this.pending.size > 0;
+    this.inFlight = [...this.pending.values()].some((e) => e.threadId === this.threadId);
   }
 
   private newThreadIfNeeded(): void {
