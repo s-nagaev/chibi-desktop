@@ -230,9 +230,13 @@
     }
   }
 
-  function meta(thread: ThreadMeta): string {
-    const model = thread.lastModel ? ` \u00b7 ${thread.lastModel}` : '';
-    return `${thread.messageCount} messages${model}`;
+  /**
+   * Compact count label for the row badge: the raw number, capped at "99+"
+   * so the pill's width stays bounded. The full wording stays on the badge's
+   * accessible label.
+   */
+  function countLabel(count: number): string {
+    return count > 99 ? '99+' : String(count);
   }
 
   // --- Resizable width -------------------------------------------------------
@@ -536,7 +540,13 @@
             <span class="t-title">{effectiveTitle(thread)}</span>
           {/if}
           <span class="t-meta">
-            {meta(thread)}
+            <span
+              class="t-count"
+              title="{thread.messageCount} unread messages"
+              aria-label="{thread.messageCount} unread messages"
+              data-testid="thread-count"
+            >{countLabel(thread.messageCount)}</span>
+            {#if thread.lastModel}<span class="t-model">{thread.lastModel}</span>{/if}
             {#if status !== null}<span class="t-work" data-testid="thread-working-status"
                 >{status === 'streaming' ? 'streaming' : 'working'}</span
               >{/if}
@@ -1108,13 +1118,51 @@
     padding-right: 24px;
   }
 
+  /* The meta lane shares the same reserve: the model ellipsizes before the
+     row's flags instead of running under them. */
+  .thread.has-flags .t-meta {
+    padding-right: 24px;
+  }
+
+  /* The meta lane: count pill, then model, then the working status. The lane
+     shrinks as a whole (min-width 0) so a long model name ellipsizes instead
+     of pushing the row wide; the pill keeps its own fixed size. */
+  .t-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+  }
+
+  .t-model {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .t-count {
+    flex: none;
+    min-width: 16px;
+    padding: 0 5px;
+    border-radius: var(--r-full);
+    background: var(--bg-panel);
+    color: var(--text-secondary);
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    line-height: 15px;
+    text-align: center;
+  }
+
   .t-work {
+    flex: none;
     color: var(--accent-text);
     font-weight: 500;
   }
 
   .t-work::before {
-    content: '· ';
+    content: '\00b7 ';
     color: var(--text-faint);
   }
 

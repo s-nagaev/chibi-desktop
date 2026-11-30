@@ -343,3 +343,36 @@ describe('ThreadSidebar resizable width', () => {
     unmount(second);
   });
 });
+
+describe('ThreadSidebar count badge', () => {
+  function badge(id: string): HTMLElement {
+    const el = row(id).querySelector('[data-testid="thread-count"]');
+    expect(el, `count badge for ${id}`).toBeDefined();
+    return el as HTMLElement;
+  }
+
+  it('renders the message count as a compact numeric pill with the full accessible label', async () => {
+    seed();
+
+    const instance = await mountChat();
+    await republish([meta('t-count', 91)]);
+
+    expect(badge('t-count').textContent).toBe('91');
+    expect(badge('t-count').getAttribute('aria-label')).toBe('91 unread messages');
+    expect(row('t-count').textContent).not.toContain('messages');
+
+    unmount(instance);
+  });
+
+  it('caps the visible label at 99+ above 99 while the accessible label stays exact', async () => {
+    seed();
+
+    const instance = await mountChat();
+    await republish([meta('t-capped', 137)]);
+
+    expect(badge('t-capped').textContent).toBe('99+');
+    expect(badge('t-capped').getAttribute('aria-label')).toBe('137 unread messages');
+
+    unmount(instance);
+  });
+});
