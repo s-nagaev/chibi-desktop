@@ -511,6 +511,7 @@
         class:active={thread.id === chat.threadId}
         class:working={status !== null}
         class:unread={unread}
+        class:has-count={thread.messageCount > 0}
         class:has-flags={status !== null || unread}
       >
         <button
@@ -540,29 +541,37 @@
             <span class="t-title">{effectiveTitle(thread)}</span>
           {/if}
           <span class="t-meta">
-            <span
-              class="t-count"
-              title="{thread.messageCount} unread messages"
-              aria-label="{thread.messageCount} unread messages"
-              data-testid="thread-count"
-            >{countLabel(thread.messageCount)}</span>
             {#if thread.lastModel}<span class="t-model">{thread.lastModel}</span>{/if}
             {#if status !== null}<span class="t-work" data-testid="thread-working-status"
                 >{status === 'streaming' ? 'streaming' : 'working'}</span
               >{/if}
           </span>
         </button>
-        {#if status !== null || unread}
-          <span class="t-flags" aria-hidden="true">
+        {#if thread.messageCount > 0 || status !== null || unread}
+          <span class="t-flags">
+            {#if thread.messageCount > 0}
+              <span
+                class="t-count"
+                title="{thread.messageCount} unread messages"
+                aria-label="{thread.messageCount} unread messages"
+                data-testid="thread-count"
+              >{countLabel(thread.messageCount)}</span>
+            {/if}
             {#if status !== null}
               <span
                 class="t-working"
+                aria-hidden="true"
                 title={status === 'streaming' ? 'Turn in progress' : 'Working in background'}
                 data-testid="thread-working-ring"
               ></span>
             {/if}
             {#if unread}
-              <span class="t-unread" title="Unread content" data-testid="thread-unread-dot"></span>
+              <span
+                class="t-unread"
+                aria-hidden="true"
+                title="Unread content"
+                data-testid="thread-unread-dot"
+              ></span>
             {/if}
           </span>
         {/if}
@@ -1062,7 +1071,8 @@
     background: var(--danger-bg);
   }
 
-  /* Row state markers (working / unread), per the approved ui-mockup. */
+  /* Row state markers (count pill / working / unread), per the approved
+     ui-mockup: one flags row at the right edge, vertically centered. */
   .thread {
     position: relative;
   }
@@ -1118,15 +1128,23 @@
     padding-right: 24px;
   }
 
+  /* The count badge lives in the flags row at the right edge; the widest
+     combo (99+ pill + spinner + dot) reserves room so neither the title nor
+     the meta line slides under the flags on a 268px sidebar. */
+  .thread.has-count .t-title,
+  .thread.has-count .t-meta {
+    padding-right: 58px;
+  }
+
   /* The meta lane shares the same reserve: the model ellipsizes before the
      row's flags instead of running under them. */
   .thread.has-flags .t-meta {
     padding-right: 24px;
   }
 
-  /* The meta lane: count pill, then model, then the working status. The lane
-     shrinks as a whole (min-width 0) so a long model name ellipsizes instead
-     of pushing the row wide; the pill keeps its own fixed size. */
+  /* The meta lane: model, then the working status. The lane shrinks as a
+     whole (min-width 0) so a long model name ellipsizes instead of pushing
+     the row wide. */
   .t-meta {
     display: flex;
     align-items: center;
@@ -1144,15 +1162,18 @@
 
   .t-count {
     flex: none;
-    min-width: 16px;
-    padding: 0 5px;
+    min-width: 20px;
+    padding: 1px 5px;
     border-radius: var(--r-full);
-    background: var(--bg-panel);
-    color: var(--text-secondary);
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    line-height: 15px;
+    background: var(--accent-dim);
+    border: 1px solid var(--accent-ring);
+    color: var(--accent-text);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.4;
     text-align: center;
+    font-variant-numeric: tabular-nums;
+    box-sizing: border-box;
   }
 
   .t-work {

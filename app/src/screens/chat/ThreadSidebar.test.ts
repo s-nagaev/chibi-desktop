@@ -346,7 +346,8 @@ describe('ThreadSidebar resizable width', () => {
 
 describe('ThreadSidebar count badge', () => {
   function badge(id: string): HTMLElement {
-    const el = row(id).querySelector('[data-testid="thread-count"]');
+    // The pill lives in the row's flags lane, a sibling of the open button.
+    const el = rowContainer(id).querySelector('[data-testid="thread-count"]');
     expect(el, `count badge for ${id}`).toBeDefined();
     return el as HTMLElement;
   }
@@ -372,6 +373,38 @@ describe('ThreadSidebar count badge', () => {
 
     expect(badge('t-capped').textContent).toBe('99+');
     expect(badge('t-capped').getAttribute('aria-label')).toBe('137 unread messages');
+
+    unmount(instance);
+  });
+
+  it('hides the pill on a thread without messages', async () => {
+    seed();
+
+    const instance = await mountChat();
+    await republish([meta('t-empty', 0)]);
+
+    expect(rowContainer('t-empty').querySelector('[data-testid="thread-count"]')).toBeNull();
+    expect(rowContainer('t-empty').classList.contains('has-count')).toBe(false);
+
+    unmount(instance);
+  });
+
+  it('keeps the pill in the same right-edge flags row as the unread marker', async () => {
+    seed();
+
+    const instance = await mountChat();
+    // First sighting sets the baseline; the growth flags the row unread.
+    await republish([meta('t-pill', 3)]);
+    await republish([meta('t-pill', 5)]);
+
+    const container = rowContainer('t-pill');
+    expect(container.classList.contains('has-count')).toBe(true);
+    expect(container.classList.contains('has-flags')).toBe(true);
+    const flags = container.querySelector('.t-flags');
+    expect(flags, 'flags row').not.toBeNull();
+    expect(flags?.querySelector('[data-testid="thread-count"]')).toBe(badge('t-pill'));
+    expect(flags?.firstElementChild).toBe(badge('t-pill'));
+    expect(flags?.querySelector('[data-testid="thread-unread-dot"]')).not.toBeNull();
 
     unmount(instance);
   });
