@@ -409,3 +409,95 @@ describe('ThreadSidebar count badge', () => {
     unmount(instance);
   });
 });
+
+describe('ThreadSidebar deletion via the context menu', () => {
+  function contextMenu(rowEl: Element): void {
+    rowEl.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 12, clientY: 30 }),
+    );
+    flushSync();
+  }
+
+  it('renders no delete button on the rows in any state', async () => {
+    seed();
+
+    const instance = await mountChat();
+    await republish([meta('t-no-del', 2), meta('t-still', 1)]);
+
+    expect(document.body.querySelector('[data-testid="thread-delete"]')).toBeNull();
+    expect(document.body.querySelector('.thread-delete')).toBeNull();
+    // Hover styles are gone too: no rule steps the flags aside for a button
+    // that no longer exists.
+    const styles = [...document.styleSheets].flatMap((sheet) => {
+      try {
+        return [...(sheet.cssRules as CSSRuleList)];
+      } catch {
+        return [];
+      }
+    });
+    expect(styles.some((r) => r.cssText.includes('.thread-delete'))).toBe(false);
+
+    unmount(instance);
+  });
+
+  it('deletes a thread from the context menu only after the confirm click', async () => {
+    seed();
+    mock().respond('thread_delete', true);
+    // The invocations log is a file-wide singleton: assert against a baseline.
+    const delBaseline = mock().invocations.filter((i) => i.cmd === 'thread_delete').length;
+
+    const instance = await mountChat();
+    await republish([meta('t-menu-del', 2)]);
+
+    contextMenu(row('t-menu-del'));
+    const menu = document.body.querySelector('[data-testid="thread-context-menu"]');
+    expect(menu).not.toBeNull();
+    (
+      document.body.querySelector('[data-testid="thread-delete-action"]') as HTMLButtonElement
+    ).click();
+    flushSync();
+
+    // The first click only opens the confirmation dialog.
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
+
+    // After the delete the store refreshes thread_list; script it empty so
+    // the sidebar update is observable.
+    mock().respond('thread_list', []);
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      const deletes = mock().invocations.filter((i) => i.cmd === 'thread_delete');
+      expect(deletes.length).toBe(delBaseline + 1);
+      expect((deletes[deletes.length - 1].args as { threadId: string }).threadId).toBe(
+        't-menu-del',
+      );
+      expect(document.body.querySelector('[data-testid="thread-item"]')).toBeNull();
+    });
+
+    unmount(instance);
+  });
+
+  it('cancels the context-menu delete and keeps the thread', async () => {
+    seed();
+    // The invocations log is a file-wide singleton: assert against a baseline.
+    const delBaseline = mock().invocations.filter((i) => i.cmd === 'thread_delete').length;
+
+    const instance = await mountChat();
+    await republish([meta('t-menu-keep', 1)]);
+
+    contextMenu(row('t-menu-keep'));
+    (
+      document.body.querySelector('[data-testid="thread-delete-action"]') as HTMLButtonElement
+    ).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
+
+    (document.body.querySelector('[data-testid="confirm-cancel"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
+    expect(row('t-menu-keep')).toBeDefined();
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
+
+    unmount(instance);
+  });
+});

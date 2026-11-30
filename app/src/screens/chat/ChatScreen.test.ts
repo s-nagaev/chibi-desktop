@@ -791,7 +791,10 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     // After the delete the store refreshes thread_list; script it empty so
     // the sidebar update is observable.
     mock().respond('thread_list', []);
-    (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    (
+      document.body.querySelector('[data-testid="thread-delete-action"]') as HTMLButtonElement
+    ).click();
     flushSync();
     // The first click only opens the confirmation dialog.
     expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(0);
@@ -844,7 +847,10 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
 
     mock().respond('thread_list', []);
     const delBaseline = mock().invocations.filter((i) => i.cmd === 'thread_delete').length;
-    (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    (
+      document.body.querySelector('[data-testid="thread-delete-action"]') as HTMLButtonElement
+    ).click();
     flushSync();
     expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
     (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
@@ -886,7 +892,10 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     });
 
     const openDialog = (): HTMLElement => {
-      (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+      openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+      (
+        document.body.querySelector('[data-testid="thread-delete-action"]') as HTMLButtonElement
+      ).click();
       flushSync();
       return document.body.querySelector('[data-testid="confirm-dialog"]') as HTMLElement;
     };
@@ -963,7 +972,10 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       );
     });
 
-    (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    (
+      document.body.querySelector('[data-testid="thread-delete-action"]') as HTMLButtonElement
+    ).click();
     flushSync();
     expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
 
@@ -1009,17 +1021,23 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       expect(document.body.querySelectorAll('[data-testid="thread-item"]').length).toBe(2);
     });
 
-    // The dialog names the thread whose delete button was clicked.
-    const deletes = document.body.querySelectorAll('[data-testid="thread-delete"]');
-    (deletes[0] as HTMLButtonElement).click();
+    // The dialog names the thread whose context menu delete was picked.
+    const rows = document.body.querySelectorAll('[data-testid="thread-item"]');
+    openContextMenu(rows[0]);
+    (
+      document.body.querySelector('[data-testid="thread-delete-action"]') as HTMLButtonElement
+    ).click();
     flushSync();
     let dialog = document.body.querySelector('[data-testid="confirm-dialog"]');
     expect(dialog?.textContent).toContain('First chat');
     expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
 
-    // Clicking delete on the other row re-targets the dialog; only one
+    // Picking delete on the other row re-targets the dialog; only one
     // dialog exists at a time.
-    (deletes[1] as HTMLButtonElement).click();
+    openContextMenu(document.body.querySelectorAll('[data-testid="thread-item"]')[1]);
+    (
+      document.body.querySelector('[data-testid="thread-delete-action"]') as HTMLButtonElement
+    ).click();
     flushSync();
     dialog = document.body.querySelector('[data-testid="confirm-dialog"]');
     expect(dialog?.textContent).toContain('Second chat');
@@ -1053,7 +1071,10 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       );
     });
 
-    (document.body.querySelector('[data-testid="thread-delete"]') as HTMLButtonElement).click();
+    openContextMenu(document.body.querySelector('[data-testid="thread-item"]') as Element);
+    (
+      document.body.querySelector('[data-testid="thread-delete-action"]') as HTMLButtonElement
+    ).click();
     flushSync();
     expect(mock().invocations.filter((i) => i.cmd === 'thread_delete')).toHaveLength(delBaseline);
 

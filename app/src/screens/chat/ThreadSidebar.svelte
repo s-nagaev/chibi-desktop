@@ -2,9 +2,9 @@
   /**
    * Thread sidebar (mockup `.sidebar`): list from the threads store, day
    * grouping, folder groups with their own context menu (create on the
-   * background, rename and delete on a header), new chat, open, delete (modal
-   * confirm) and rename (context menu + inline edit). The stores own
-   * persistence CRUD; this component only calls them.
+   * background, rename and delete on a header), new chat, open, delete
+   * (context menu + modal confirm) and rename (context menu + inline edit).
+   * The stores own persistence CRUD; this component only calls them.
    */
   import { onMount } from 'svelte';
 
@@ -575,16 +575,6 @@
             {/if}
           </span>
         {/if}
-        <button
-          type="button"
-          class="thread-delete"
-          title="Delete thread"
-          aria-label="Delete thread {thread.title}"
-          onclick={() => askDelete(thread)}
-          data-testid="thread-delete"
-        >
-          <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-        </button>
       </div>
     {/snippet}
 
@@ -699,6 +689,15 @@
         data-testid="thread-fork-action"
       >
         {chat.forking ? 'Forking…' : 'Fork'}
+      </button>
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => menuFor !== null && askDelete(menuFor)}
+        data-testid="thread-delete-action"
+      >
+        Delete thread
       </button>
     {:else}
       {#each partition.folders as folder (folder.name)}
@@ -1052,25 +1051,6 @@
     outline: none;
   }
 
-  .thread-delete {
-    flex: none;
-    padding: 6px;
-    border-radius: var(--r-sm);
-    color: var(--text-faint);
-    line-height: 0;
-    visibility: hidden;
-  }
-
-  .thread:hover .thread-delete,
-  .thread.active .thread-delete {
-    visibility: visible;
-  }
-
-  .thread-delete:hover {
-    color: var(--danger);
-    background: var(--danger-bg);
-  }
-
   /* Row state markers (count pill / working / unread), per the approved
      ui-mockup: one flags row at the right edge, vertically centered. */
   .thread {
@@ -1086,13 +1066,6 @@
     align-items: center;
     gap: 5px;
     pointer-events: none;
-  }
-
-  /* The delete button shares the right edge; step the flags aside while it
-     shows (hover or active row) so the two never overlap. */
-  .thread:hover .t-flags,
-  .thread.active .t-flags {
-    right: 32px;
   }
 
   .t-unread {
