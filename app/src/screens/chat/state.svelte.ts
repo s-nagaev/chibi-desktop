@@ -230,9 +230,18 @@ export class ChatState {
   /**
    * Live turns retained across chat switches, keyed by thread id (see
    * `LiveTurn`). Owned by `retainLiveTurn` / `openThread` /
-   * `persistBackgroundTurn`.
+   * `persistBackgroundTurn`. Plain bookkeeping: the reactive projection the
+   * sidebar reads is `backgroundStreaming`.
    */
   private liveTurns = new Map<string, LiveTurn>();
+  /**
+   * Reactive projection of `liveTurns` for the sidebar's working ring: the
+   * ids of background threads whose retained turn still streams. An array
+   * (not a Map) because rows read membership per id and array reads track
+   * reliably across add and remove. Maintained at the same transitions that
+   * own the stash.
+   */
+  private backgroundStreaming = $state<string[]>([]);
   private unlisten: (() => void)[] = [];
   /** The live `agent_event` subscription, present only while gated on. */
   private agentEventUnlisten: (() => void) | null = null;
@@ -415,6 +424,9 @@ export class ChatState {
         if (!known.has(message.id)) rehydrated.push(message);
       }
       this.liveTurns.delete(id);
+      // The stash is consumed: the thread is open now, its status comes from
+      // the live message list (the streaming flag rides the messages).
+      this.markBackgroundStreaming(id, false);
     }
     this.threadId = stored.id;
     this.threadCreatedAt = stored.createdAt ?? Date.now();
@@ -830,11 +842,15 @@ export class ChatState {
     if (id === '') return;
     const live = [...this.pending.values()].some((e) => e.threadId === id);
     if (live) {
-      this.liveTurns.set(id, { messages: [...this.messages], needsPersist: false });
+      const messages = [...this.messages];
+      this.liveTurns.set(id, { messages, needsPersist: false });
+      this.markBackgroundStreaming(id, messages.some((m) => m.streaming));
       return;
     }
     const existing = this.liveTurns.get(id);
     if (!existing || !existing.needsPersist) this.liveTurns.delete(id);
+    // No live request: whatever the stash held, nothing streams anymore.
+    this.markBackgroundStreaming(id, false);
   }
 
   /**
@@ -946,6 +962,7 @@ export class ChatState {
     if (entry.threadId !== this.threadId) {
       // The turn finished while its thread was in the background: persist it
       // there (the regular save below snapshots the open thread only).
+      this.markBackgroundStreaming(entry.threadId, false);
       void this.persistBackgroundTurn(entry.threadId);
       return;
     }
@@ -981,6 +998,7 @@ export class ChatState {
     if (entry.threadId === this.threadId) {
       void this.save();
     } else {
+      this.markBackgroundStreaming(entry.threadId, false);
       void this.persistBackgroundTurn(entry.threadId);
     }
   }
@@ -1296,7 +1314,11 @@ export class ChatState {
     this.lostCount = openCount;
     this.lostPrompt = openPrompt;
     this.syncInFlight();
-    for (const threadId of lostThreads) void this.persistBackgroundTurn(threadId);
+    for (const threadId of lostThreads) {
+      // Every background request of the thread just died: nothing streams.
+      this.markBackgroundStreaming(threadId, false);
+      void this.persistBackgroundTurn(threadId);
+    }
   }
 
   private onCwdUpdate(event: { threadId?: string; cwd: string }): void {
@@ -1346,6 +1368,28 @@ export class ChatState {
 
   private syncInFlight(): void {
     this.inFlight = [...this.pending.values()].some((e) => e.threadId === this.threadId);
+  }
+
+  /**
+   * Sidebar working status of one thread, derived from the turn state the
+   * request pipeline already maintains (no polling): the open thread is
+   * streaming while a request of its own is in flight, a background thread
+   * is working while its retained live turn still holds a streaming message.
+   * Reads only reactive state, so template callers re-render on transitions.
+   */
+  workingStatus(threadId: string): 'streaming' | 'working' | null {
+    if (threadId === this.threadId) {
+      const live = this.inFlight || this.messages.some((m) => m.streaming);
+      return live ? 'streaming' : null;
+    }
+    return this.backgroundStreaming.includes(threadId) ? 'working' : null;
+  }
+
+  /** Add or remove one thread id on the sidebar's working projection. */
+  private markBackgroundStreaming(threadId: string, streaming: boolean): void {
+    const idx = this.backgroundStreaming.indexOf(threadId);
+    if (streaming && idx === -1) this.backgroundStreaming.push(threadId);
+    if (!streaming && idx !== -1) this.backgroundStreaming.splice(idx, 1);
   }
 
   private newThreadIfNeeded(): void {

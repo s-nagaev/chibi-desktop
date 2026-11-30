@@ -229,6 +229,37 @@
     return `${thread.messageCount} messages${model}`;
   }
 
+  // --- Row state markers (working / unread, per the approved mockup) --------
+
+  /**
+   * Session-scoped last-seen message counts, keyed by thread id. The open
+   * thread stays seen at its live message count; a row's first sighting in
+   * the list is its baseline, so nothing is flagged unread on launch. Not
+   * persisted: unread is a "new content since you looked" hint, a restart
+   * resets it.
+   */
+  let lastSeen = $state<Record<string, number>>({});
+
+  $effect(() => {
+    for (const thread of threads.list) {
+      if (thread.id === chat.threadId) {
+        // The live message list is the truth for the open thread, fresher
+        // than the sidebar projection (which lags until the next save).
+        const live = chat.messages.length;
+        if (lastSeen[thread.id] !== live) lastSeen[thread.id] = live;
+      } else if (lastSeen[thread.id] === undefined) {
+        lastSeen[thread.id] = thread.messageCount;
+      }
+    }
+  });
+
+  /** True when the row shows content the user has not seen yet. */
+  function isUnread(thread: ThreadMeta): boolean {
+    if (thread.id === chat.threadId) return false;
+    const seen = lastSeen[thread.id];
+    return seen !== undefined && thread.messageCount > seen;
+  }
+
   // --- Group management (roadmap item 9 follow-up) --------------------------
 
   /** The thread-list background menu ("New group"), at its own coordinates. */
@@ -417,7 +448,15 @@
 
   <nav class="thread-scroll" data-testid="thread-scroll" oncontextmenu={openBackgroundMenu}>
     {#snippet threadRow(thread: ThreadMeta)}
-      <div class="thread" class:active={thread.id === chat.threadId}>
+      {@const status = chat.workingStatus(thread.id)}
+      {@const unread = isUnread(thread)}
+      <div
+        class="thread"
+        class:active={thread.id === chat.threadId}
+        class:working={status !== null}
+        class:unread={unread}
+        class:has-flags={status !== null || unread}
+      >
         <button
           type="button"
           class="thread-open"
@@ -444,8 +483,27 @@
           {:else}
             <span class="t-title">{effectiveTitle(thread)}</span>
           {/if}
-          <span class="t-meta">{meta(thread)}</span>
+          <span class="t-meta">
+            {meta(thread)}
+            {#if status !== null}<span class="t-work" data-testid="thread-working-status"
+                >{status === 'streaming' ? 'streaming' : 'working'}</span
+              >{/if}
+          </span>
         </button>
+        {#if status !== null || unread}
+          <span class="t-flags" aria-hidden="true">
+            {#if status !== null}
+              <span
+                class="t-working"
+                title={status === 'streaming' ? 'Turn in progress' : 'Working in background'}
+                data-testid="thread-working-ring"
+              ></span>
+            {/if}
+            {#if unread}
+              <span class="t-unread" title="Unread content" data-testid="thread-unread-dot"></span>
+            {/if}
+          </span>
+        {/if}
         <button
           type="button"
           class="thread-delete"
@@ -909,6 +967,72 @@
   .thread-delete:hover {
     color: var(--danger);
     background: var(--danger-bg);
+  }
+
+  /* Row state markers (working / unread), per the approved ui-mockup. */
+  .thread {
+    position: relative;
+  }
+
+  .t-flags {
+    position: absolute;
+    top: 50%;
+    right: 10px;
+    transform: translateY(-50%);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    pointer-events: none;
+  }
+
+  /* The delete button shares the right edge; step the flags aside while it
+     shows (hover or active row) so the two never overlap. */
+  .thread:hover .t-flags,
+  .thread.active .t-flags {
+    right: 32px;
+  }
+
+  .t-unread {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 6px var(--accent-shadow);
+  }
+
+  .thread.unread .t-title {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .t-working {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 2px solid var(--accent-dim);
+    border-top-color: var(--accent);
+    animation: t-spin 0.9s linear infinite;
+  }
+
+  @keyframes t-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  /* Reserve space so ellipsized titles never slide under the flags. */
+  .thread.has-flags .t-title {
+    padding-right: 24px;
+  }
+
+  .t-work {
+    color: var(--accent-text);
+    font-weight: 500;
+  }
+
+  .t-work::before {
+    content: '· ';
+    color: var(--text-faint);
   }
 
   .del-text {

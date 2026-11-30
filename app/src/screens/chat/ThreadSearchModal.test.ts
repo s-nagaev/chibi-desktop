@@ -40,6 +40,10 @@ function makeChat(): ChatState {
     threadId: '',
     title: 'New chat',
     forking: false,
+    // The sidebar's row markers read these; the search modal never touches
+    // them, so inert values keep the stub honest.
+    messages: [],
+    workingStatus: () => null,
     openThread: vi.fn(async () => {}),
     newThread: vi.fn(),
     fork: vi.fn(),

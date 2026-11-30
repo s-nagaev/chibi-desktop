@@ -1,0 +1,249 @@
+/**
+ * Sidebar row state markers (working / unread, per the approved ui-mockup):
+ * a thread with an in-flight turn shows the spinning ring and the dim
+ * streaming/working status, a thread whose persisted message count grew past
+ * the last-seen count shows the unread dot and the bolded title, and both
+ * markers coexist on one row. UI-level over MockTransport, same conventions
+ * as ChatScreen.test.ts: shared Svelte runtime + store singletons, every
+ * test scripts the full seed set it depends on.
+ */
+import { flushSync, mount, unmount } from 'svelte';
+import { describe, expect, it, vi } from 'vitest';
+
+import ChatScreen from '../ChatScreen.svelte';
+import { transport } from '../../transport';
+import { threads } from '../../stores/threads.svelte';
+import type { MockTransport } from '../../transport/mock';
+import type { StoredThread, ThreadMeta } from '../../transport/types';
+
+const mock = () => transport as MockTransport;
+
+function target(): HTMLElement {
+  document.body.innerHTML = '';
+  const div = document.createElement('div');
+  document.body.appendChild(div);
+  return div;
+}
+
+const SEED_SETTINGS = {
+  theme: 'claude',
+  fontSize: 14,
+  fontFamily: 'system',
+  backendBin: null,
+  window: { width: 1280, height: 800, maximized: false },
+};
+
+function meta(id: string, messageCount: number): ThreadMeta {
+  return { id, title: id, createdAt: 0, updatedAt: 0, messageCount };
+}
+
+function stored(id: string, messages: { id: string; content: string }[]): StoredThread {
+  return {
+    id,
+    title: id,
+    createdAt: 0,
+    messages: messages.map((m) => ({ ...m, role: 'user' as const })),
+  };
+}
+
+/**
+ * Mount with an empty sidebar projection: the mount-time auto-resume
+ * (`openMostRecentThread`) must be a no-op, otherwise it races the test's own
+ * thread opens and switches under their feet. The real list is published
+ * right after the mount settles.
+ */
+function seed(): void {
+  mock()
+    .respond('get_connection_state', { state: 'connected', mock: true })
+    .respond('get_ready_info', {
+      protocolVersion: 1,
+      commands: [],
+      models: false,
+      subagents: false,
+      toolEvents: false,
+    })
+    .respond('get_app_settings', SEED_SETTINGS)
+    .respond('thread_list', [])
+    .respond('thread_save', { ...meta('t', 0), title: 't' })
+    .respond('get_cwd', undefined);
+}
+
+async function mountChat(): Promise<ReturnType<typeof mount>> {
+  const instance = mount(ChatScreen, { target: target() });
+  flushSync();
+  // Let the (no-op) startup auto-resume settle before the list lands.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  flushSync();
+  return instance;
+}
+
+function row(id: string): HTMLElement {
+  const item = [...document.body.querySelectorAll('[data-testid="thread-item"]')].find(
+    (n) => n.textContent?.includes(id) ?? false,
+  );
+  expect(item, `row for ${id}`).toBeDefined();
+  return item as HTMLElement;
+}
+
+function rowContainer(id: string): HTMLElement {
+  // The flags live on the row wrapper, a sibling of the open button.
+  return row(id).closest('.thread') as HTMLElement;
+}
+
+async function openThread(id: string, snapshot: StoredThread): Promise<void> {
+  mock().respond('thread_load', snapshot);
+  await vi.waitFor(() => expect(row(id)).toBeDefined());
+  // `openThread` closes with a get_cwd; the increment is the honest "the
+  // switch has settled" signal (the title may already show the id).
+  const opens = mock().invocations.filter((i) => i.cmd === 'get_cwd').length;
+  row(id).click();
+  await vi.waitFor(() => {
+    expect(mock().invocations.filter((i) => i.cmd === 'get_cwd').length).toBeGreaterThan(opens);
+  });
+}
+
+async function send(prompt: string, requestId: string): Promise<void> {
+  const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
+  input.value = prompt;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  flushSync();
+  mock().respond('send_request', { requestId });
+  // Scope the wait to this send: earlier tests may have sent the same prompt.
+  const before = mock().invocations.length;
+  (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+  await vi.waitFor(() => {
+    expect(mock().invocations.slice(before).some((i) => i.cmd === 'send_request')).toBe(true);
+  });
+  // The pending correlation registers when the ack resolves; the streaming
+  // pill is the observable that the turn is fully in flight.
+  await vi.waitFor(() => {
+    expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+  });
+  flushSync();
+}
+
+/** Re-script the sidebar projection and force the refresh the store would do. */
+async function republish(threadList: ThreadMeta[]): Promise<void> {
+  mock().respond('thread_list', threadList);
+  await threads.refresh();
+  flushSync();
+}
+
+describe('ThreadSidebar working/unread markers', () => {
+  it('shows the ring and the streaming status on the open thread while it streams', async () => {
+    seed();
+
+    const instance = await mountChat();
+    await republish([meta('t-stream', 2), meta('t-clean', 1)]);
+    mock().respondWith('thread_load', () => stored('t-stream', [{ id: 'm1', content: 'q' }]));
+
+    await openThread('t-stream', stored('t-stream', [{ id: 'm1', content: 'q' }]));
+    await send('go', 'r-live');
+
+    expect(rowContainer('t-stream').classList.contains('working')).toBe(true);
+    expect(rowContainer('t-stream').querySelector('[data-testid="thread-working-ring"]')).not.toBeNull();
+    expect(row('t-stream').querySelector('[data-testid="thread-working-status"]')?.textContent).toBe('streaming');
+    expect(rowContainer('t-clean').querySelector('[data-testid="thread-working-ring"]')).toBeNull();
+    expect(row('t-clean').querySelector('[data-testid="thread-working-status"]')).toBeNull();
+
+    mock().emit('backend://result', { requestId: 'r-live', threadId: 't-stream', content: 'done' });
+    await vi.waitFor(() => {
+      expect(rowContainer('t-stream').querySelector('[data-testid="thread-working-ring"]')).toBeNull();
+    });
+
+    unmount(instance);
+  });
+
+  it('marks a background thread working while its retained turn streams', async () => {
+    seed();
+
+    const instance = await mountChat();
+    await republish([meta('t-bg', 2), meta('t-idle', 1)]);
+    mock().respondWith('thread_load', (args) => {
+      const id = (args as { threadId: string }).threadId;
+      return id === 't-bg'
+        ? stored('t-bg', [{ id: 'm1', content: 'go' }])
+        : stored('t-idle', [{ id: 'm2', content: 'hi' }]);
+    });
+
+    await openThread('t-bg', stored('t-bg', [{ id: 'm1', content: 'go' }]));
+    await send('run', 'r-bg');
+
+    // Switch away mid-stream: the turn keeps running in the background.
+    await openThread('t-idle', stored('t-idle', [{ id: 'm2', content: 'hi' }]));
+    await vi.waitFor(() => {
+      expect(rowContainer('t-bg').classList.contains('working')).toBe(true);
+    });
+    expect(row('t-bg').querySelector('[data-testid="thread-working-status"]')?.textContent).toBe('working');
+    expect(rowContainer('t-idle').querySelector('[data-testid="thread-working-ring"]')).toBeNull();
+
+    // The background terminal closes the marker out.
+    mock().emit('backend://result', { requestId: 'r-bg', threadId: 't-bg', content: 'answer' });
+    await vi.waitFor(() => {
+      expect(rowContainer('t-bg').querySelector('[data-testid="thread-working-ring"]')).toBeNull();
+    });
+    expect(row('t-bg').querySelector('[data-testid="thread-working-status"]')).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('flags unread rows when the stored message count grows past last seen', async () => {
+    seed();
+
+    const instance = await mountChat();
+    // First sighting is the baseline: nothing is unread on launch.
+    await republish([meta('t-fresh', 3), meta('t-seen', 1)]);
+    expect(rowContainer('t-fresh').classList.contains('unread')).toBe(false);
+    expect(rowContainer('t-fresh').querySelector('[data-testid="thread-unread-dot"]')).toBeNull();
+
+    // New content landed while the thread was in the background.
+    await republish([meta('t-fresh', 5), meta('t-seen', 1)]);
+    expect(rowContainer('t-fresh').classList.contains('unread')).toBe(true);
+    expect(rowContainer('t-fresh').querySelector('[data-testid="thread-unread-dot"]')).not.toBeNull();
+    expect(rowContainer('t-seen').querySelector('[data-testid="thread-unread-dot"]')).toBeNull();
+
+    // Opening the thread reads it: the dot clears.
+    mock().respondWith('thread_load', () =>
+      stored('t-fresh', [
+        { id: 'm1', content: 'a' },
+        { id: 'm2', content: 'b' },
+        { id: 'm3', content: 'c' },
+        { id: 'm4', content: 'd' },
+        { id: 'm5', content: 'e' },
+      ]),
+    );
+    await openThread('t-fresh', stored('t-fresh', [{ id: 'm1', content: 'a' }]));
+    expect(rowContainer('t-fresh').querySelector('[data-testid="thread-unread-dot"]')).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('renders both markers on a thread that is working and unread', async () => {
+    seed();
+
+    const instance = await mountChat();
+    await republish([meta('t-both', 2), meta('t-other', 1)]);
+    mock().respondWith('thread_load', (args) => {
+      const id = (args as { threadId: string }).threadId;
+      return id === 't-both' ? stored('t-both', [{ id: 'm1', content: 'go' }]) : stored('t-other', []);
+    });
+
+    await openThread('t-both', stored('t-both', [{ id: 'm1', content: 'go' }]));
+    await send('run', 'r-both');
+
+    // Switch away mid-stream: the turn keeps running in the background.
+    await openThread('t-other', stored('t-other', []));
+    await vi.waitFor(() => {
+      expect(rowContainer('t-both').classList.contains('working')).toBe(true);
+    });
+    await republish([meta('t-both', 5), meta('t-other', 1)]);
+    const container = rowContainer('t-both');
+    expect(container.classList.contains('working')).toBe(true);
+    expect(container.classList.contains('unread')).toBe(true);
+    expect(container.querySelectorAll('[data-testid="thread-working-ring"]').length).toBe(1);
+    expect(container.querySelectorAll('[data-testid="thread-unread-dot"]').length).toBe(1);
+    expect(row('t-both').querySelector('[data-testid="thread-working-status"]')?.textContent).toBe('working');
+
+    unmount(instance);
+  });
+});
