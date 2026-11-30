@@ -180,7 +180,11 @@
       await threads.save({ ...stored, title });
     } catch {
       // Transport failure keeps the previous title; nothing to undo locally.
+      return;
     }
+    // The backend stores its own name (the first request of a session echoes
+    // it back): a background rename must converge it too, best-effort.
+    void threads.persistBackendRename(id, title);
   }
 
   /** jsdom has no real focus events: focus and select on mount. */

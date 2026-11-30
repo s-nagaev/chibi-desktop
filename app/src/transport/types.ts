@@ -466,6 +466,14 @@ export interface CommandMap {
     { sourceThreadId: string; newThreadId: string; name?: string | null },
     ForkThreadAck,
   ];
+  /**
+   * Persist a user rename to the backend (the hidden `/rename_thread`
+   * command). The outcome arrives as a terminal frame on the renamed
+   * thread's id, correlated to the returned request id; callers
+   * fire-and-forget it (the local rename already landed and stays
+   * authoritative).
+   */
+  rename_thread: [{ threadId: string; name: string }, SendRequestAck];
   cancel_request: [{ requestId: string }, void];
   get_cwd: [{ threadId: string }, void];
   /**

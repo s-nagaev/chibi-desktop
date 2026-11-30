@@ -501,3 +501,88 @@ describe('ThreadSidebar deletion via the context menu', () => {
     unmount(instance);
   });
 });
+
+describe('ThreadSidebar inline rename', () => {
+  function contextMenu(rowEl: Element): void {
+    rowEl.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 12, clientY: 30 }),
+    );
+    flushSync();
+  }
+
+  it('persists a background rename to the store and the backend', async () => {
+    seed();
+    const instance = await mountChat();
+    // Rows identify by title in the DOM helpers, so the titles carry the ids.
+    await republish([meta('t-open', 0), meta('t-bg', 1)]);
+    await openThread('t-open', stored('t-open', [{ id: 'm1', content: 'hi' }]));
+    mock()
+      .respond('thread_load', stored('t-bg', []))
+      .respond('thread_save', {
+        id: 't-bg', title: 'Renamed', createdAt: 1, updatedAt: 1, messageCount: 0,
+      })
+      .respond('rename_thread', { requestId: 'rt-bg' });
+
+    // Context menu on the background row, then Rename, then commit.
+    contextMenu(row('t-bg'));
+    (
+      document.body.querySelector('[data-testid="thread-rename-action"]') as HTMLButtonElement
+    ).click();
+    flushSync();
+    const input = document.body.querySelector(
+      '[data-testid="thread-rename-input"]',
+    ) as HTMLInputElement;
+    input.value = 'Renamed';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'rename_thread')).toBe(true),
+    );
+    const call = mock().invocations.filter((i) => i.cmd === 'rename_thread').pop();
+    expect(call?.args).toEqual({ threadId: 't-bg', name: 'Renamed' });
+
+    unmount(instance);
+  });
+
+  it('sends the backend rename for the open thread through chat.rename', async () => {
+    // The invocation log is a file-wide singleton: assert on deltas.
+    const renamesBefore = mock().invocations.filter((i) => i.cmd === 'rename_thread').length;
+    seed();
+    const instance = await mountChat();
+    await republish([meta('t-open', 0)]);
+    await openThread('t-open', stored('t-open', [{ id: 'm1', content: 'hi' }]));
+    mock()
+      .respond('thread_save', {
+        id: 't-open', title: 'Renamed open', createdAt: 0, updatedAt: 0, messageCount: 1,
+      })
+      .respond('thread_list', [])
+      .respond('rename_thread', { requestId: 'rt-open' });
+
+    contextMenu(row('t-open'));
+    (
+      document.body.querySelector('[data-testid="thread-rename-action"]') as HTMLButtonElement
+    ).click();
+    flushSync();
+    const input = document.body.querySelector(
+      '[data-testid="thread-rename-input"]',
+    ) as HTMLInputElement;
+    input.value = 'Renamed open';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+
+    await vi.waitFor(() =>
+      expect(mock().invocations.filter((i) => i.cmd === 'rename_thread').length).toBe(
+        renamesBefore + 1,
+      ),
+    );
+    const call = mock().invocations.filter((i) => i.cmd === 'rename_thread')[renamesBefore];
+    expect(call?.args).toEqual({ threadId: 't-open', name: 'Renamed open' });
+
+    unmount(instance);
+  });
+});

@@ -638,8 +638,11 @@ export class ChatState {
   /**
    * User-initiated rename of the open thread (sidebar context menu): set the
    * override, patch the sidebar entry in place and persist via the regular
-   * snapshot. Accepted for v1: a later agent-side `backend://thread_renamed`
-   * for the same open thread still overrides this user rename.
+   * snapshot. The name is also pushed to the backend (fire-and-forget,
+   * best-effort): the first request of a session echoes the backend's stored
+   * name, so a rename that only lands locally would be reverted by it.
+   * Accepted for v1: a later agent-side `backend://thread_renamed` for the
+   * same open thread still overrides this user rename.
    */
   async rename(newTitle: string): Promise<void> {
     const title = newTitle.trim();
@@ -647,6 +650,7 @@ export class ChatState {
     this.titleOverride = title;
     threads.applyRename(this.threadId, title);
     await this.save();
+    void threads.persistBackendRename(this.threadId, title);
   }
 
   /**
@@ -711,6 +715,10 @@ export class ChatState {
         return;
       }
       const forkedId = newId();
+      // The fork carries a human-readable name (the same title the local
+      // snapshot gets): the backend registers it at clone time, so the
+      // stored name never degrades to the numeric wire id placeholder.
+      const forkTitle = `Fork of ${stored.title === '' ? 'New chat' : stored.title}`;
       // Subscribe before the invoke (the bridge arms its models wait the
       // same way, bridge.rs:1244): the destination id is minted here, so
       // the terminal frame is correlated by thread id and a frame emitted
@@ -720,6 +728,7 @@ export class ChatState {
         await this.client.invoke('fork_thread', {
           sourceThreadId: source,
           newThreadId: forkedId,
+          name: forkTitle,
         });
       } catch (err) {
         wait.cancel();
@@ -735,7 +744,7 @@ export class ChatState {
         await threads.save({
           ...stored,
           id: forkedId,
-          title: `Fork of ${stored.title === '' ? 'New chat' : stored.title}`,
+          title: forkTitle,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         });

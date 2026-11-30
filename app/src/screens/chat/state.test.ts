@@ -846,12 +846,56 @@ describe('ChatState.rename (user-initiated)', () => {
     expect((save?.args as { thread: StoredThread }).thread.title).toBe('My rename');
   });
 
+  it('sends the backend rename command after the local save', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_save', {
+        id: state.threadId, title: 'Old', createdAt: 0, updatedAt: 0, messageCount: 0,
+      })
+      .respond('thread_list', [])
+      .respond('rename_thread', { requestId: 'rt-1' });
+
+    await state.rename('Durable name');
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'rename_thread')).toBe(true),
+    );
+    const call = mock().invocations.filter((i) => i.cmd === 'rename_thread').pop();
+    expect(call?.args).toEqual({ threadId: state.threadId, name: 'Durable name' });
+  });
+
+  it('keeps the local rename when the backend command fails', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_save', {
+        id: state.threadId, title: 'Old', createdAt: 0, updatedAt: 0, messageCount: 0,
+      })
+      .respond('thread_list', [])
+      .respond(
+        'rename_thread',
+        Object.assign(new Error('not connected'), {
+          code: 'not_connected',
+          message: 'The backend is not connected.',
+        }),
+      );
+
+    // The rename itself must not throw: the backend persistence is
+    // fire-and-forget, the local title is already authoritative.
+    await state.rename('Still mine');
+    expect(state.title).toBe('Still mine');
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'rename_thread')).toBe(true),
+    );
+  });
+
   it('ignores an empty title and saves nothing', async () => {
     const state = seededState();
     const baseline = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    const renamesBefore = mock().invocations.filter((i) => i.cmd === 'rename_thread').length;
     await state.rename('   ');
     expect(state.title).toBe('New chat');
     expect(mock().invocations.filter((i) => i.cmd === 'thread_save').length).toBe(baseline);
+    // The invocation log is a file-wide singleton: assert on deltas.
+    expect(mock().invocations.filter((i) => i.cmd === 'rename_thread').length).toBe(renamesBefore);
   });
 });
 
@@ -1278,8 +1322,11 @@ describe('Thread fork (sidebar, /new_thread_with_current_context)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     const forkArgs = (
       mock().invocations.filter((i) => i.cmd === 'fork_thread').pop()?.args ?? {}
-    ) as { sourceThreadId: string; newThreadId: string };
+    ) as { sourceThreadId: string; newThreadId: string; name?: string };
     expect(forkArgs.sourceThreadId).toBe(sourceId);
+    // The clone registers this name on the backend, so the stored name never
+    // degrades to the numeric wire id placeholder.
+    expect(forkArgs.name).toBe('Fork of Demo');
 
     // The backend's terminal frame travels on the destination thread's id;
     // the regular handlers must ignore it, the fork wait must resolve on it.
@@ -1320,8 +1367,9 @@ describe('Thread fork (sidebar, /new_thread_with_current_context)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     const forkArgs = (
       mock().invocations.filter((i) => i.cmd === 'fork_thread').pop()?.args ?? {}
-    ) as { sourceThreadId: string; newThreadId: string };
+    ) as { sourceThreadId: string; newThreadId: string; name?: string };
     expect(forkArgs.sourceThreadId).toBe('t-other');
+    expect(forkArgs.name).toBe('Fork of Other chat');
 
     mock().emit('backend://result', {
       requestId: 'f-2',

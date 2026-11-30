@@ -44,6 +44,17 @@ class ThreadsStore {
   }
 
   /**
+   * Fire the backend's hidden `/rename_thread` command for a user-initiated
+   * rename (best-effort): the backend stores its own name and the first
+   * request of a new session echoes that stored name back, so a rename that
+   * only lands locally would be reverted. Failures degrade silently: the
+   * local rename already happened, and the next rename converges the name.
+   */
+  async persistBackendRename(threadId: string, title: string): Promise<void> {
+    await transport.invoke('rename_thread', { threadId, name: title }).catch(() => {});
+  }
+
+  /**
    * Persist an agent-side rename of a background (not open) thread: patch the
    * sidebar entry for the instant update, then push the title into the stored
    * snapshot via a load-mutate-save round trip (like `setGroup`), so later
