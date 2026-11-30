@@ -161,7 +161,9 @@ export interface AgentEventEvent {
  * optional `resultPreview`). The backend bounds `args`/`resultPreview` at
  * 2000 characters (`args` may arrive as the explicit `{"_truncated": true}`
  * marker); the bridge forwards them verbatim and strips absent optionals.
- * Non-terminal: it never ends the request lifecycle.
+ * `subagentName` labels a delegation call's subagent row for the subagents
+ * panel (null/absent when the model supplied no name or the backend predates
+ * the field, in which case the panel falls back to the model label).
  */
 export interface ToolEventEvent {
   requestId: string;
@@ -174,6 +176,8 @@ export interface ToolEventEvent {
   ok?: boolean;
   /** Present on `end` only, and only when there is a preview to show. */
   resultPreview?: string;
+  /** The delegation call's human-readable subagent label, when known. */
+  subagentName?: string | null;
 }
 
 export interface CwdUpdateEvent {

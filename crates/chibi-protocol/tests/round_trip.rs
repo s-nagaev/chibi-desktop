@@ -112,6 +112,7 @@ fn server_frames() -> Vec<ServerMessage> {
             args: Some(serde_json::json!({ "file_path": "/tmp/notes.md" })),
             ok: None,
             result_preview: None,
+            subagent_name: None,
         },
         ServerMessage::ToolEvent {
             request_id: "01HXY9K1ABCDEFGH".into(),
@@ -120,6 +121,7 @@ fn server_frames() -> Vec<ServerMessage> {
             args: None,
             ok: Some(true),
             result_preview: Some("# Notes".into()),
+            subagent_name: None,
         },
         ServerMessage::Delta {
             request_id: "01HXY9K1ABCDEFGH".into(),

@@ -651,7 +651,10 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       '2 running',
     );
     expect(document.body.querySelector('[data-testid="subagents-summary"]')?.textContent).toContain(
-      '0 queued',
+      '0 done',
+    );
+    expect(document.body.querySelector('[data-testid="subagents-summary"]')?.textContent).toContain(
+      '0 error',
     );
 
     // Collapse toggle hides the rows.

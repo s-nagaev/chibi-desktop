@@ -84,14 +84,35 @@ export interface SubagentRow {
    * backend that omits the field, in which case the name is the only key.
    */
   id?: string;
+  /**
+   * Primary display line: the delegation call's `subagent_name` when the
+   * backend labeled it, otherwise the delegated model (the honest fallback
+   * the `agent_event` frame always carries).
+   */
   name: string;
-  state: 'running' | 'done';
+  /** The delegated model (the secondary line); null when not enriched. */
+  model: string | null;
+  state: 'running' | 'done' | 'error';
+  /** Short failure reason from the delegation's `end` frame, error rows only. */
+  error?: string;
+  /** When the row last entered `running` (epoch ms); drives the live timer. */
+  startedAt?: number;
 }
 
 export interface SubagentSummary {
   running: number;
   done: number;
-  queued: number;
+  error: number;
+}
+
+/**
+ * Delegation metadata stripped from a `delegate_task` `tool_event` frame: the
+ * optional human-readable subagent label and the delegated model parsed from
+ * the call args (`provider_and_model`, falling back to the legacy pair).
+ */
+interface DelegateMeta {
+  subagentName: string | null;
+  model: string | null;
 }
 
 interface PendingEntry {
@@ -140,6 +161,46 @@ const FORK_TIMEOUT_MESSAGE =
  * corrupts the summary.
  */
 const MAX_SUBAGENT_ROWS = 20;
+
+/** The tool whose calls the subagents panel attributes rows to. */
+const DELEGATE_TOOL = 'delegate_task';
+
+/** `DelegateMeta` for a call the backend sent no parsable metadata for. */
+const UNLABELED_DELEGATION: DelegateMeta = { subagentName: null, model: null };
+
+/**
+ * Parse a delegation call's args: the model from `provider_and_model`
+ * (`"provider/model"`, case preserved as sent) with the legacy
+ * `provider_name`/`model_name` pair as fallback, plus the frame's optional
+ * `subagentName` label. A truncated args marker or absent fields yield nulls
+ * — the row then falls back to the `agent_event` model label.
+ */
+function parseDelegateArgs(args: unknown, subagentName: string | null | undefined): DelegateMeta {
+  let model: string | null = null;
+  if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+    const record = args as Record<string, unknown>;
+    const merged = typeof record.provider_and_model === 'string' ? record.provider_and_model.trim() : '';
+    if (merged !== '') {
+      const slash = merged.indexOf('/');
+      model = slash === -1 ? merged : merged.slice(slash + 1).trim() || merged;
+    } else {
+      const legacy = typeof record.model_name === 'string' ? record.model_name.trim() : '';
+      if (legacy !== '') model = legacy;
+    }
+  }
+  const name = subagentName?.trim() ?? '';
+  return { subagentName: name === '' ? null : name, model };
+}
+
+/** First non-empty line of a failure preview, capped for a row subtitle. */
+function shortErrorReason(preview: string | null | undefined): string | undefined {
+  const line = preview
+    ?.split('\n')
+    .map((l) => l.trim())
+    .find((l) => l !== '');
+  if (line === undefined || line === '') return undefined;
+  return line.length > 120 ? `${line.slice(0, 117)}…` : line;
+}
 
 export class ChatState {
   threadId = $state('');
@@ -192,10 +253,17 @@ export class ChatState {
   // the rows stay empty, so the feature is fully inert.
   subagentsEnabled = $state(false);
   subagentRows = $state<SubagentRow[]>([]);
-  private subagentTotal = 0;
-  private subagentStarted = 0;
   /** Finished subagents of the current turn; survives row eviction. */
   private subagentDone = 0;
+  /** Failed subagents of the current turn; survives row eviction. */
+  private subagentError = 0;
+  /**
+   * Delegation metadata from `delegate_task` `tool_event` start frames,
+   * consumed by the next matching `agent_event` started (the tool frame
+   * precedes the spawn): the FIFO keeps two same-named concurrent delegations
+   * from cross-labeling. Turn-scoped like the rows; bounded at the row cap.
+   */
+  private pendingDelegations: DelegateMeta[] = [];
 
   // Tool-call visibility (§8.2): gated on `capabilities.toolEvents` exactly
   // like the subagent panel, so a backend that never emits `tool_event` keeps
@@ -307,10 +375,10 @@ export class ChatState {
     const running = this.subagentRows.filter((r) => r.state === 'running').length;
     return {
       running,
-      // A counter, not a row filter: the bounded list may evict finished
-      // rows, and the count must still be honest afterwards.
+      // Counters, not row filters: the bounded list may evict finished rows,
+      // and the counts must still be honest afterwards.
       done: this.subagentDone,
-      queued: Math.max(0, this.subagentTotal - this.subagentStarted),
+      error: this.subagentError,
     };
   }
 
@@ -870,9 +938,9 @@ export class ChatState {
    */
   private adoptThread(): void {
     this.subagentRows = [];
-    this.subagentTotal = 0;
-    this.subagentStarted = 0;
     this.subagentDone = 0;
+    this.subagentError = 0;
+    this.pendingDelegations = [];
     this.syncInFlight();
   }
 
@@ -982,11 +1050,11 @@ export class ChatState {
     // result keep reporting (the backend still accepts their events), and
     // its authoritative zero-active finished retires them. The next turn's
     // send (or a thread switch) resets whatever remains.
-    if (this.subagentRows.every((r) => r.state === 'done')) {
+    if (this.subagentRows.every((r) => r.state !== 'running')) {
       this.subagentRows = [];
-      this.subagentTotal = 0;
-      this.subagentStarted = 0;
       this.subagentDone = 0;
+      this.subagentError = 0;
+      this.pendingDelegations = [];
     }
     void this.save();
   }
@@ -1044,9 +1112,7 @@ export class ChatState {
     }
     const name = event.name ?? 'subagent';
     if (event.event === 'started') {
-      this.subagentStarted++;
-      this.subagentTotal = event.total ?? this.subagentTotal;
-      this.startSubagentRow(event.id, name);
+      this.startSubagentRow(event.id, name, this.takeDelegation(name));
       return;
     }
     if (event.event === 'finished') {
@@ -1057,27 +1123,61 @@ export class ChatState {
   }
 
   /**
+   * Consume the oldest pending delegation metadata, preferring an entry whose
+   * parsed model matches the spawning `agent_event` label (the backend names
+   * the label after the delegated model, so a mismatch means the FIFO got
+   * out of order and the oldest entry is the safer pick).
+   */
+  private takeDelegation(model: string): DelegateMeta {
+    if (this.pendingDelegations.length === 0) return UNLABELED_DELEGATION;
+    const index = this.pendingDelegations.findIndex(
+      (m) => m.model !== null && m.model.toLowerCase() === model.toLowerCase(),
+    );
+    const [meta] =
+      index === -1 ? this.pendingDelegations.splice(0, 1) : this.pendingDelegations.splice(index, 1);
+    return meta;
+  }
+
+  /**
    * One row per `started`. With the per-instance `id` (task-2 backends) the
    * row is keyed by it, so two same-named concurrent subagents stay distinct;
    * without one (older backends) the name is the only key available and a
-   * repeat start re-opens that row instead of duplicating it.
+   * repeat start re-opens that row instead of duplicating it. The row's
+   * display name is the delegation's `subagent_name` when the backend labeled
+   * it, otherwise the model label; `meta` also carries the parsed delegated
+   * model for the secondary line. A re-opened row restarts its timer.
    */
-  private startSubagentRow(id: string | undefined, name: string): void {
+  private startSubagentRow(
+    id: string | undefined,
+    name: string,
+    meta: DelegateMeta = UNLABELED_DELEGATION,
+  ): void {
+    const model = meta.model ?? name;
+    const display = meta.subagentName ?? model;
+    const startedAt = Date.now();
     if (id !== undefined) {
       const existing = this.subagentRows.find((r) => r.id === id);
       if (existing) {
+        existing.name = display;
+        existing.model = model;
+        existing.startedAt = existing.state === 'running' ? existing.startedAt : startedAt;
         existing.state = 'running';
-      } else {
-        this.subagentRows.push({ id, name, state: 'running' });
-        this.trimSubagentRows();
+        return;
       }
+      this.subagentRows.push({ id, name: display, model, state: 'running', startedAt });
+      this.trimSubagentRows();
       return;
     }
-    const row = this.subagentRows.find((r) => r.name === name);
+    const row =
+      this.subagentRows.find((r) => r.model === model) ??
+      this.subagentRows.find((r) => r.name === name);
     if (row) {
+      row.name = display;
+      row.model = model;
+      row.startedAt = row.state === 'running' ? row.startedAt : startedAt;
       row.state = 'running';
     } else {
-      this.subagentRows.push({ name, state: 'running' });
+      this.subagentRows.push({ name: display, model, state: 'running', startedAt });
       this.trimSubagentRows();
     }
   }
@@ -1086,23 +1186,32 @@ export class ChatState {
    * Retire a finished row: id-matched first, otherwise the OLDEST still-running
    * row with that name (the name fallback for an older backend whose `finished`
    * frame omits the id). An unmatched finish is still recorded as a done row
-   * rather than dropped.
+   * rather than dropped. An already-failed row keeps its error state (the
+   * delegation's failed `end` frame is the truer outcome than the generic
+   * finished).
    */
   private finishSubagentRow(id: string | undefined, name: string): void {
     let index = -1;
     if (id !== undefined) {
       index = this.subagentRows.findIndex((r) => r.id === id);
     } else {
-      index = this.subagentRows.findIndex((r) => r.name === name && r.state === 'running');
-      if (index === -1) index = this.subagentRows.findIndex((r) => r.name === name);
+      // The display name may have been enriched away from the wire label, so
+      // the model (which keeps the label) is matched first.
+      index = this.subagentRows.findIndex(
+        (r) => (r.model === name || r.name === name) && r.state === 'running',
+      );
+      if (index === -1)
+        index = this.subagentRows.findIndex((r) => r.model === name || r.name === name);
     }
     if (index !== -1) {
       const row = this.subagentRows[index];
-      if (row.state === 'running') this.subagentDone++;
-      row.state = 'done';
+      if (row.state === 'running') {
+        this.subagentDone++;
+        row.state = 'done';
+      }
       return;
     }
-    this.subagentRows.push(id !== undefined ? { id, name, state: 'done' } : { name, state: 'done' });
+    this.subagentRows.push(id !== undefined ? { id, name, model: null, state: 'done' } : { name, model: null, state: 'done' });
     this.subagentDone++;
     this.trimSubagentRows();
   }
@@ -1118,6 +1227,31 @@ export class ChatState {
   }
 
   /**
+   * Delegation lifecycle from `delegate_task` `tool_event` frames: a `start`
+   * parks its metadata for the subagent row the matching `agent_event` will
+   * open; an `end` with `ok: false` fails the OLDEST still-running row (the
+   * delegate calls run concurrently, so the arrival order of the ends maps to
+   * spawn order only as a heuristic). A failed end never arrives alone: the
+   * generic `agent_event` finished is ignored for a row already failed. A
+   * successful end needs no row work (the finished event retires the row).
+   */
+  private onDelegateToolEvent(event: ToolEventEvent): void {
+    if (event.phase === 'start') {
+      this.pendingDelegations.push(parseDelegateArgs(event.args, event.subagentName));
+      while (this.pendingDelegations.length > MAX_SUBAGENT_ROWS) {
+        this.pendingDelegations.shift();
+      }
+      return;
+    }
+    if (event.ok !== false) return;
+    const row = this.subagentRows.find((r) => r.state === 'running');
+    if (!row) return;
+    row.state = 'error';
+    row.error = shortErrorReason(event.resultPreview);
+    this.subagentError++;
+  }
+
+  /**
    * Foreground tool-call lifecycle (`backend://tool_event`): `start` opens a
    * running entry on the request's assistant message, `end` closes the newest
    * still-running entry with the same name (the main agent loop runs one
@@ -1129,6 +1263,12 @@ export class ChatState {
    * retained request correlation instead of being parked forever.
    */
   private onToolEvent(event: ToolEventEvent): void {
+    // Delegation frames double as subagent-panel metadata; only the open
+    // thread's calls feed the panel (background turns of other threads have
+    // no rows to enrich).
+    if (event.name === DELEGATE_TOOL && event.threadId === this.threadId) {
+      this.onDelegateToolEvent(event);
+    }
     const found = this.entry(event.requestId);
     if (!found) {
       // The request already settled (or was superseded): reattach the event

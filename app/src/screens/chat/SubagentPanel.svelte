@@ -1,17 +1,39 @@
 <script lang="ts">
   /**
-   * Subagent status panel (mockup `.subagents`, design-doc §8.1): fed by
-   * `backend://agent_event` only. v1 renders the honest states running/done
-   * plus the queued counter; per-subagent error and Retry are not
-   * representable in protocol v1 and are dropped rather than faked.
+   * Subagent status panel (mockup `.sub-row`, design-doc §8.1): fed by
+   * `backend://agent_event`, enriched by `delegate_task` `tool_event` frames
+   * (the delegation's `subagent_name` label, model and ok flag). Honest
+   * states only: running (spinner + live timer), done and error (pills);
+   * there is no queued state (the backend never queues a delegation) and no
+   * Retry (users never drive subagents directly).
    */
-  import type { ChatState } from './state.svelte';
+  import type { ChatState, SubagentRow } from './state.svelte';
 
   let { chat }: { chat: ChatState } = $props();
 
   let collapsed = $state(false);
 
   const summary = $derived(chat.subagentSummary);
+
+  /** Ticks every second while at least one row is running, for the timers. */
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!chat.subagentRows.some((r) => r.state === 'running')) return;
+    const timer = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+
+  /** m:ss wall-clock time a row has been running. */
+  function elapsed(row: SubagentRow): string {
+    const seconds = Math.max(0, Math.floor((now - (row.startedAt ?? now)) / 1000));
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  }
+
+  /** Secondary line: the failure reason on error rows, the model otherwise. */
+  function subtitle(row: SubagentRow): string | null {
+    if (row.state === 'error' && row.error) return row.error;
+    return row.model !== null && row.model !== row.name ? row.model : null;
+  }
 </script>
 
 {#if chat.subagentRows.length > 0}
@@ -27,21 +49,32 @@
       </span>
       Subagents
       <span class="sub-summary" data-testid="subagents-summary">
-        <b>{summary.running} running</b> &middot; {summary.queued} queued &middot; {summary.done} done
+        <b>{summary.running} running</b> &middot; {summary.done} done &middot; {summary.error} error
       </span>
     </button>
     {#if !collapsed}
       <div class="subagents-body">
         {#each chat.subagentRows as row (row.id ?? row.name)}
-          <div class="sub-row" data-state={row.state} data-testid="sub-row">
+          <div class="sub-row" class:is-done={row.state === 'done'} class:is-error={row.state === 'error'} data-state={row.state} data-testid="sub-row">
             {#if row.state === 'running'}
               <span class="spinner" aria-hidden="true"></span>
+            {:else if row.state === 'error'}
+              <span class="dot dot-err" title="error"></span>
             {:else}
               <span class="dot dot-ok" title="done"></span>
             {/if}
             <span class="sub-name">{row.name}</span>
+            {#if subtitle(row) !== null}
+              <span class="sub-model">{subtitle(row)}</span>
+            {/if}
             <span class="sub-spacer"></span>
-            <span class="sub-state {row.state}">{row.state}</span>
+            {#if row.state === 'running'}
+              <span class="sub-time">{elapsed(row)}</span>
+            {/if}
+            <span class="sub-state {row.state}">
+              {#if row.state === 'running'}<span class="pill-dot" aria-hidden="true"></span>{/if}
+              {row.state}
+            </span>
           </div>
         {/each}
       </div>
@@ -116,7 +149,8 @@
     font-size: var(--fs-xs);
   }
 
-  .sub-row.is-done {
+  .sub-row.is-done,
+  .sub-row.is-error {
     opacity: 0.85;
   }
 
@@ -124,16 +158,33 @@
     font-family: var(--font-mono);
     font-weight: 600;
     color: var(--text-primary);
+    flex: none;
+  }
+
+  .sub-model {
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .sub-spacer {
     flex: 1;
   }
 
+  .sub-time {
+    font-family: var(--font-mono);
+    color: var(--text-faint);
+    flex: none;
+    min-width: 34px;
+    text-align: right;
+  }
+
   .sub-state {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    flex: none;
     padding: 2px 9px;
     border-radius: var(--r-full);
     border: 1px solid var(--border-strong);
@@ -150,6 +201,23 @@
   .sub-state.done {
     color: var(--success);
     border-color: var(--success-border);
+  }
+
+  .sub-state.error {
+    color: var(--danger);
+    border-color: var(--danger-border);
+    background: var(--danger-bg);
+  }
+
+  .pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .dot-err {
+    background: var(--danger);
   }
 
   .spinner {

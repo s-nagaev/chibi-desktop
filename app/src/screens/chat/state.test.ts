@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
-import type { AgentEventEvent, StoredThread, ThreadMeta } from '../../transport/types';
+import type { AgentEventEvent, StoredThread, ThreadMeta, ToolEventEvent } from '../../transport/types';
 import { errors } from '../../stores/errors.svelte';
 import { threads } from '../../stores/threads.svelte';
 import { groupThreadsByAge } from '../../stores/groupThreads';
@@ -194,7 +194,7 @@ describe('Subagent panel state (agent_event only)', () => {
     return { requestId: 'r-9', threadId, event, active, ...extra };
   }
 
-  it('tracks started/finished rows and the queued counter', async () => {
+  it('tracks started/finished rows and the done counter', async () => {
     const state = seededState({ models: false, subagents: true });
     state.attach();
     // The gate arms when the scripted get_ready_info settles.
@@ -204,14 +204,14 @@ describe('Subagent panel state (agent_event only)', () => {
     mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 3, name: 'explore' }));
     mock().emit('backend://agent_event', agentEvent(threadId, 'started', 2, { total: 3, name: 'run-tests' }));
     flushSync();
-    expect(state.subagentSummary).toEqual({ running: 2, done: 0, queued: 1 });
+    expect(state.subagentSummary).toEqual({ running: 2, done: 0, error: 0 });
 
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'explore' }));
-    expect(state.subagentSummary).toEqual({ running: 1, done: 1, queued: 1 });
+    expect(state.subagentSummary).toEqual({ running: 1, done: 1, error: 0 });
 
     // The zero-active finished is the authoritative retire signal.
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0, { name: 'run-tests' }));
-    expect(state.subagentSummary).toEqual({ running: 0, done: 2, queued: 1 });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 2, error: 0 });
   });
 
   it('stays fully inert when the capability is not advertised', () => {
@@ -222,7 +222,7 @@ describe('Subagent panel state (agent_event only)', () => {
     mock().emit('backend://agent_event', agentEvent(state.threadId, 'started', 1, { total: 2, name: 'explore' }));
     flushSync();
     expect(state.subagentRows).toHaveLength(0);
-    expect(state.subagentSummary).toEqual({ running: 0, done: 0, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
   });
 
   it('arms on a ready event that advertises subagents', () => {
@@ -239,7 +239,7 @@ describe('Subagent panel state (agent_event only)', () => {
     expect(state.subagentsEnabled).toBe(true);
     mock().emit('backend://agent_event', agentEvent(state.threadId, 'started', 1, { total: 1, name: 'explore' }));
     flushSync();
-    expect(state.subagentSummary).toEqual({ running: 1, done: 0, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 0 });
   });
 
   it('does not push a phantom row for the nameless zero-active retire', async () => {
@@ -253,8 +253,8 @@ describe('Subagent panel state (agent_event only)', () => {
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0));
     flushSync();
     expect(state.subagentRows).toHaveLength(1);
-    expect(state.subagentRows[0]).toEqual({ name: 'explore', state: 'done' });
-    expect(state.subagentSummary).toEqual({ running: 0, done: 1, queued: 0 });
+    expect(state.subagentRows[0]).toMatchObject({ name: 'explore', model: 'explore', state: 'done' });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 1, error: 0 });
   });
 
   it('clears drained rows when the result frame completes the turn', async () => {
@@ -275,7 +275,7 @@ describe('Subagent panel state (agent_event only)', () => {
     await send;
     flushSync();
     expect(state.subagentRows).toHaveLength(0);
-    expect(state.subagentSummary).toEqual({ running: 0, done: 0, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
   });
 
   it('keeps background rows across the result until the retire signal', async () => {
@@ -299,11 +299,11 @@ describe('Subagent panel state (agent_event only)', () => {
     await send;
     flushSync();
     expect(state.subagentRows).toHaveLength(2);
-    expect(state.subagentRows[1]).toEqual({ name: 'b', state: 'running' });
+    expect(state.subagentRows[1]).toMatchObject({ name: 'b', model: 'b', state: 'running' });
 
     // The backend's nameless zero-active finished retires the background row.
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0));
-    expect(state.subagentSummary).toEqual({ running: 0, done: 2, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 2, error: 0 });
   });
 
   it('evicts the oldest finished rows at the cap and keeps the summary honest', async () => {
@@ -324,7 +324,7 @@ describe('Subagent panel state (agent_event only)', () => {
     flushSync();
     expect(state.subagentRows).toHaveLength(20);
     expect(state.subagentRows[0].name).toBe('s1');
-    expect(state.subagentSummary).toEqual({ running: 15, done: 6, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 15, done: 6, error: 0 });
   });
 
   it('keeps no rows across thread switches and ignores the old thread', async () => {
@@ -364,13 +364,13 @@ describe('Subagent panel state (agent_event only)', () => {
     // The bug: a name-keyed panel collapsed these two into one row.
     expect(state.subagentRows).toHaveLength(2);
     expect(state.subagentRows.map((r) => r.id)).toEqual(['a1', 'a2']);
-    expect(state.subagentSummary).toEqual({ running: 2, done: 0, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 2, done: 0, error: 0 });
 
     // A finish for one instance retires exactly that row, by id.
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'explore', id: 'a1' }));
     flushSync();
     expect(state.subagentRows.map((r) => r.state)).toEqual(['done', 'running']);
-    expect(state.subagentSummary).toEqual({ running: 1, done: 1, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 1, done: 1, error: 0 });
   });
 
   it('retires the oldest running same-named row when an id-less finish arrives', async () => {
@@ -388,7 +388,170 @@ describe('Subagent panel state (agent_event only)', () => {
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'worker' }));
     flushSync();
     expect(state.subagentRows.map((r) => r.state)).toEqual(['done', 'running']);
-    expect(state.subagentSummary).toEqual({ running: 1, done: 1, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 1, done: 1, error: 0 });
+  });
+});
+
+describe('Subagent panel enrichment (delegate tool_event frames)', () => {
+  /** Wire-faithful `agent_event` frame for the open thread. */
+  function agentEvent(
+    threadId: string,
+    event: 'started' | 'finished',
+    active: number,
+    extra: { total?: number; name?: string; id?: string } = {},
+  ): AgentEventEvent {
+    return { requestId: 'r-9', threadId, event, active, ...extra };
+  }
+
+  /** Wire-faithful `tool_event` frame for a delegation call on the open thread. */
+  function delegateEvent(
+    threadId: string,
+    phase: 'start' | 'end',
+    extra: {
+      args?: unknown;
+      ok?: boolean;
+      resultPreview?: string;
+      subagentName?: string | null;
+    } = {},
+  ): ToolEventEvent {
+    return { requestId: 'r-d', threadId, phase, name: 'delegate_task', ...extra };
+  }
+
+  it('labels the row with subagent_name and the parsed model', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    // The delegation start frame precedes the spawn it produces.
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { prompt: 'explore the repo', provider_and_model: 'Melious/glm-5.3-flash' },
+      subagentName: 'explore-transport',
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'glm-5.3-flash' }));
+    flushSync();
+
+    expect(state.subagentRows).toHaveLength(1);
+    expect(state.subagentRows[0]).toMatchObject({
+      name: 'explore-transport',
+      model: 'glm-5.3-flash',
+      state: 'running',
+    });
+  });
+
+  it('falls back to the model label on frames without subagent_name', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { provider_and_model: 'Melious/glm-5.3-flash' },
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'glm-5.3-flash' }));
+    flushSync();
+
+    expect(state.subagentRows[0]).toMatchObject({ name: 'glm-5.3-flash', model: 'glm-5.3-flash' });
+  });
+
+  it('parses the legacy model_name pair and matches the spawn by model', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { prompt: 'x', provider_name: 'Melious', model_name: 'deepseek-v4.1-flash' },
+      subagentName: 'worker',
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'deepseek-v4.1-flash' }));
+    flushSync();
+
+    expect(state.subagentRows[0]).toMatchObject({ name: 'worker', model: 'deepseek-v4.1-flash' });
+  });
+
+  it('keeps the model-label display when the toolEvents gate is off', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'glm-5.3-flash' }));
+    flushSync();
+    expect(state.subagentRows[0]).toMatchObject({ name: 'glm-5.3-flash', model: 'glm-5.3-flash' });
+  });
+
+  it('fails the oldest running row on an ok:false delegation end and keeps the error through the finish', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { provider_and_model: 'Melious/glm-5.3-flash' },
+      subagentName: 'fix-lint',
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'glm-5.3-flash', id: 'w1' }));
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { provider_and_model: 'Melious/glm-5.3-flash' },
+      subagentName: 'run-tests',
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 2, { name: 'glm-5.3-flash', id: 'w2' }));
+    flushSync();
+
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'end', {
+      ok: false,
+      resultPreview: 'clippy -D warnings failed\nexit 1',
+    }));
+    flushSync();
+    expect(state.subagentRows.map((r) => r.state)).toEqual(['error', 'running']);
+    expect(state.subagentRows[0].error).toBe('clippy -D warnings failed');
+    expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 1 });
+
+    // The generic finished event never downgrades a failed row.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'glm-5.3-flash', id: 'w1' }));
+    flushSync();
+    expect(state.subagentRows[0].state).toBe('error');
+    expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 1 });
+  });
+
+  it('clears terminal rows on the result frame including error rows', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    mock()
+      .respond('send_request', { requestId: 'r-err' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const send = state.sendUserMessage('go');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', { args: {} }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'm' }));
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'end', { ok: false, resultPreview: 'boom' }));
+    flushSync();
+    expect(state.subagentRows.map((r) => r.state)).toEqual(['error']);
+
+    mock().emit('backend://result', { requestId: 'r-err', threadId, content: 'done' });
+    await send;
+    flushSync();
+    expect(state.subagentRows).toHaveLength(0);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
+  });
+
+  it('ignores delegation frames of background (not open) threads', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+
+    mock().emit('backend://tool_event', delegateEvent('other-thread', 'start', {
+      args: { provider_and_model: 'Melious/glm-5.3-flash' },
+      subagentName: 'elsewhere',
+    }));
+    flushSync();
+    // The open thread's next spawn consumes nothing: the frame was foreign.
+    mock().emit('backend://agent_event', agentEvent(state.threadId, 'started', 1, { name: 'glm-5.3-flash' }));
+    flushSync();
+    expect(state.subagentRows[0]).toMatchObject({ name: 'glm-5.3-flash', model: 'glm-5.3-flash' });
   });
 });
 

@@ -378,6 +378,12 @@ pub enum ServerMessage {
     /// `result_preview`). Background tool runs and interface-less
     /// (sub-agent-internal) calls emit no frame at all.
     ///
+    /// For a delegation tool call (`delegate_task`) the frame also carries
+    /// the human-readable `subagent_name` label the model supplied (null
+    /// when it did not). Optional: an older backend omits the field and an
+    /// older client ignores it, so the frame stays forward/backward
+    /// compatible.
+    ///
     /// The backend bounds both payloads at 2000 characters: an oversized
     /// `args` mapping is replaced by `{"_truncated": true}` and an oversized
     /// `result_preview` is sliced to its first 2000 characters. This type
@@ -393,6 +399,8 @@ pub enum ServerMessage {
         ok: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result_preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_name: Option<String>,
     },
     /// Live text chunk for a request whose turn is still running (opt-in via
     /// `capabilities.streaming` at handshake). NON-terminal: like
@@ -990,6 +998,7 @@ mod tests {
                 args,
                 ok,
                 result_preview,
+                subagent_name,
             } => {
                 assert_eq!(request_id, "r1");
                 assert_eq!(*phase, ToolEventPhase::Start);
@@ -997,6 +1006,7 @@ mod tests {
                 assert_eq!(args.as_ref().unwrap()["file_path"], "/tmp/notes.md");
                 assert_eq!(*ok, None);
                 assert_eq!(*result_preview, None);
+                assert_eq!(*subagent_name, None, "a non-delegation call is unlabeled");
             }
             other => panic!("expected ToolEvent, got {other:?}"),
         }
@@ -1133,6 +1143,32 @@ mod tests {
         }
     }
 
+    /// `tool_event.subagent_name` (a delegation call's human-readable row
+    /// label) parses when present and stays off the wire when absent, so an
+    /// old backend frame and a new client (and the reverse) stay compatible.
+    #[test]
+    fn tool_event_subagent_name_is_optional_and_round_trips() {
+        let with = r#"{"type":"tool_event","request_id":"r1","phase":"start","name":"delegate_task","args":{},"subagent_name":"explore-transport"}"#;
+        let msg: ServerMessage = serde_json::from_str(with).expect("subagent_name parses");
+        match &msg {
+            ServerMessage::ToolEvent { subagent_name, .. } => {
+                assert_eq!(subagent_name.as_deref(), Some("explore-transport"));
+            }
+            other => panic!("expected ToolEvent, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(&msg).unwrap(),
+            serde_json::from_str::<serde_json::Value>(with).unwrap()
+        );
+
+        let without = r#"{"type":"tool_event","request_id":"r1","phase":"end","name":"delegate_task","ok":true}"#;
+        let msg: ServerMessage = serde_json::from_str(without).expect("legacy frame parses");
+        let back = serde_json::to_value(&msg).unwrap();
+        assert!(
+            back.get("subagent_name").is_none(),
+            "an absent subagent_name must not be invented on the wire: {back}"
+        );
+    }
     /// `request_id`, `phase` and `name` are required on `tool_event`: a frame
     /// missing any of them fails at the type level, and an unknown `phase`
     /// value is rejected (strict enum policy, like every other wire enum).
