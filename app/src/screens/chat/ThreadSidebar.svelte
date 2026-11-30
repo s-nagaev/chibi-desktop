@@ -14,6 +14,12 @@
   import { groups } from '../../stores/groups.svelte';
   import { threads } from '../../stores/threads.svelte';
   import type { ThreadMeta } from '../../transport/types';
+  import {
+    clampSidebarWidth,
+    loadSidebarWidth,
+    saveSidebarWidth,
+    SIDEBAR_WIDTH_DEFAULT,
+  } from './sidebarWidth';
   import type { ChatState } from './state.svelte';
   import StatusBar from './StatusBar.svelte';
   import ThreadSearchModal from './ThreadSearchModal.svelte';
@@ -229,6 +235,51 @@
     return `${thread.messageCount} messages${model}`;
   }
 
+  // --- Resizable width -------------------------------------------------------
+
+  /**
+   * The sidebar's right edge is a drag handle. The width starts at the
+   * persisted value (or the `--sidebar-w` default), stays inside
+   * [SIDEBAR_WIDTH_MIN, window / 3] and the clamp is recomputed on every
+   * window resize, so an already-dragged width can never outgrow the window.
+   */
+  let sidebarWidth = $state(loadSidebarWidth(window.innerWidth) ?? SIDEBAR_WIDTH_DEFAULT);
+  let dragging = $state(false);
+  let dragStartX = 0;
+  let dragStartWidth = 0;
+
+  function startResize(event: PointerEvent): void {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    dragging = true;
+    dragStartX = event.clientX;
+    dragStartWidth = sidebarWidth;
+    document.body.classList.add('sidebar-resizing');
+  }
+
+  $effect(() => {
+    if (!dragging) return;
+    const move = (event: PointerEvent): void => {
+      sidebarWidth = clampSidebarWidth(dragStartWidth + (event.clientX - dragStartX), window.innerWidth);
+    };
+    const stop = (): void => {
+      dragging = false;
+      document.body.classList.remove('sidebar-resizing');
+      saveSidebarWidth(sidebarWidth);
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', stop);
+    return () => {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', stop);
+    };
+  });
+
+  /** A shrunken window must never leave a wider sidebar behind. */
+  function reclamp(): void {
+    sidebarWidth = clampSidebarWidth(sidebarWidth, window.innerWidth);
+  }
+
   // --- Row state markers (working / unread, per the approved mockup) --------
 
   /**
@@ -406,6 +457,7 @@
 </script>
 
 <svelte:window
+  onresize={reclamp}
   onpointerdown={(event) => {
     const target = event.target as Element | null;
     if (menuFor !== null && !target?.closest('[data-thread-menu]')) {
@@ -428,7 +480,7 @@
   }}
 />
 
-<aside class="sidebar" aria-label="Threads">
+<aside class="sidebar" aria-label="Threads" style="width: {sidebarWidth}px;">
   <div class="sidebar-header">
     <button type="button" class="new-chat" onclick={() => chat.newThread()} data-testid="new-chat">
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
@@ -580,6 +632,16 @@
   </nav>
 
   <StatusBar />
+
+  <div
+    class="resize-handle"
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize sidebar"
+    data-testid="sidebar-resize-handle"
+    onpointerdown={startResize}
+    oncontextmenu={(event) => event.preventDefault()}
+  ></div>
 </aside>
 
 {#if menuFor !== null}
@@ -775,9 +837,30 @@
     flex: none;
     display: flex;
     flex-direction: column;
+    position: relative;
     background: var(--bg-sidebar);
     border-right: 1px solid var(--border);
     min-height: 0;
+  }
+
+  /* Drag handle on the right edge: centered on the border, slightly proud of
+     the sidebar so the col-resize cursor appears before the chat pane. */
+  .resize-handle {
+    position: absolute;
+    top: 0;
+    right: -3px;
+    width: 6px;
+    height: 100%;
+    cursor: col-resize;
+    touch-action: none;
+    z-index: 20;
+  }
+
+  /* While dragging: no text selection racing the pointer, and the col-resize
+     cursor everywhere so it cannot flicker off the 6px handle. */
+  :global(body.sidebar-resizing) {
+    cursor: col-resize;
+    user-select: none;
   }
 
   .sidebar-header {

@@ -8,7 +8,7 @@
  * test scripts the full seed set it depends on.
  */
 import { flushSync, mount, unmount } from 'svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
 import { transport } from '../../transport';
@@ -245,5 +245,101 @@ describe('ThreadSidebar working/unread markers', () => {
     expect(row('t-both').querySelector('[data-testid="thread-working-status"]')?.textContent).toBe('working');
 
     unmount(instance);
+  });
+});
+
+describe('ThreadSidebar resizable width', () => {
+  const DEFAULT_INNER_WIDTH = 1024;
+
+  function setWindowWidth(width: number): void {
+    Object.defineProperty(window, 'innerWidth', {
+      value: width,
+      configurable: true,
+      writable: true,
+    });
+  }
+
+  function sidebar(): HTMLElement {
+    return document.body.querySelector('aside.sidebar') as HTMLElement;
+  }
+
+  function handle(): HTMLElement {
+    return document.body.querySelector('[data-testid="sidebar-resize-handle"]') as HTMLElement;
+  }
+
+  /**
+   * Pointer drag on a fresh (default-width) sidebar that ends at the given
+   * width: pointerdown starts at client X 0, pointermove lands at the delta.
+   */
+  function dragToWidth(width: number): void {
+    handle().dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: 0, bubbles: true }));
+    flushSync();
+    document.dispatchEvent(new MouseEvent('pointermove', { clientX: width - 268, bubbles: true }));
+    flushSync();
+    document.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    flushSync();
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    setWindowWidth(DEFAULT_INNER_WIDTH);
+  });
+
+  afterEach(() => {
+    setWindowWidth(DEFAULT_INNER_WIDTH);
+  });
+
+  it('starts at the 268px default when nothing is stored', async () => {
+    seed();
+
+    const instance = await mountChat();
+
+    expect(sidebar().style.width).toBe('268px');
+
+    unmount(instance);
+  });
+
+  it('clamps a drag at one third of the window width', async () => {
+    seed();
+    setWindowWidth(900);
+
+    const instance = await mountChat();
+    dragToWidth(3000);
+
+    expect(sidebar().style.width).toBe('300px');
+
+    unmount(instance);
+  });
+
+  it('re-clamps the dragged width when the window shrinks', async () => {
+    seed();
+    setWindowWidth(1500);
+
+    const instance = await mountChat();
+    dragToWidth(2000);
+    expect(sidebar().style.width).toBe('500px');
+
+    setWindowWidth(900);
+    window.dispatchEvent(new Event('resize'));
+    flushSync();
+    expect(sidebar().style.width).toBe('300px');
+
+    unmount(instance);
+  });
+
+  it('persists the dragged width and restores it on the next mount', async () => {
+    seed();
+    setWindowWidth(1200);
+
+    const first = await mountChat();
+    dragToWidth(350);
+    expect(localStorage.getItem('chibi-sidebar-width')).toBe('350');
+    unmount(first);
+
+    seed();
+    const second = await mountChat();
+    expect(sidebar().style.width).toBe('350px');
+
+    unmount(second);
   });
 });
