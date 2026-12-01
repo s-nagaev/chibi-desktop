@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  EVENT_ATTACHMENT,
   EVENT_INSTALL_PROGRESS,
   EVENT_MODELS,
   EVENT_TOOL_EVENT,
   type AgentEventEvent,
+  type AttachmentEvent,
   type CommandMap,
   type EventPayloadMap,
   type InstallProgressEvent,
@@ -168,3 +170,80 @@ describe('ready and agent_event opt-ins', () => {
     expect(legacyEvent.id).toBeUndefined();
   });
 });
+
+describe('media attachment surfaces', () => {
+  it('accepts the live and background attachment payloads the bridge emits', () => {
+    // Live push: request-scoped, thread-annotated, camelCase.
+    const live: EventPayloadMap[typeof EVENT_ATTACHMENT] = {
+      requestId: 'r1',
+      threadId: 'thread-1',
+      kind: 'image',
+      mimeType: 'image/png',
+      filename: 'cover.png',
+      size: 123456,
+      source: 'file',
+      payload: '/Users/dev/chibi-bot/data/media/1/42/uuid.png',
+    };
+    const entry: EventPayloadMap[typeof EVENT_ATTACHMENT] = live;
+    expect(entry).toBe(live);
+    expect(live.kind).toBe('image');
+
+    // Background push (scheduled turn): requestId absent, caption present.
+    const background: AttachmentEvent = {
+      threadId: 'thread-1',
+      kind: 'audio',
+      mimeType: 'audio/mpeg',
+      filename: 'song.mp3',
+      size: 654321,
+      source: 'url',
+      payload: 'https://example.com/song.mp3',
+      caption: 'Made for you',
+    };
+    expect(background.requestId).toBeUndefined();
+    expect(background.caption).toBe('Made for you');
+  });
+
+  it('exposes the media gate and the get_attachments history answer', () => {
+    // `media` is a server-side advertisement: absent means off (older bridge).
+    const legacyBridge: ReadyInfo = { protocolVersion: 1, commands: [], models: true };
+    const mediaBridge: ReadyInfo = {
+      protocolVersion: 1,
+      commands: [],
+      models: true,
+      media: true,
+    };
+    expect(legacyBridge.media).toBeUndefined();
+    expect(mediaBridge.media).toBe(true);
+
+    // History entry: one flat AttachmentWire per persisted attachment, with
+    // the owning message id and role (the get_attachments command answer).
+    const history: CommandMap['get_attachments'][1] = [
+      {
+        threadId: 'thread-1',
+        messageId: 'msg-1',
+        role: 'assistant',
+        kind: 'image',
+        mimeType: 'image/png',
+        filename: 'cover.png',
+        size: 123456,
+        source: 'file',
+        payload: '/data/media/1/42/uuid.png',
+      },
+      {
+        threadId: 'thread-1',
+        messageId: 'msg-2',
+        role: 'user',
+        kind: 'file',
+        mimeType: 'application/pdf',
+        filename: 'report.pdf',
+        size: 4096,
+        source: 'file',
+        payload: '/data/uploads/1/42/uuid',
+        caption: 'the report',
+      },
+    ];
+    expect(history[0].role).toBe('assistant');
+    expect(history[1].caption).toBe('the report');
+  });
+});
+

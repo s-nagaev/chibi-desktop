@@ -80,6 +80,9 @@ pub const EVENT_CWD_UPDATE: &str = "backend://cwd_update";
 pub const EVENT_THREAD_RENAMED: &str = "backend://thread_renamed";
 /// Structured model catalog (answer to a `models` request).
 pub const EVENT_MODELS: &str = "backend://models";
+/// Live-push media attachment (interactive `request_id` or background
+/// `request_id: null` shape, routed per thread).
+pub const EVENT_ATTACHMENT: &str = "backend://attachment";
 /// Connection state machine + stalled advisory.
 pub const EVENT_CONNECTION: &str = "backend://connection";
 
@@ -274,6 +277,14 @@ pub struct ReadyInfo {
     /// bridge-side opt-in (an older backend ignores the flag and emits
     /// nothing); the frontend gates the tool-call UI on it.
     pub tool_events: bool,
+    /// Media feature pair (`backend://attachment` live pushes and the
+    /// `get_attachments` history command). Unlike the flags above this is a
+    /// SERVER-side advertisement: the backend's ready frame carries
+    /// `capabilities.media` and an older backend omits it (parses as
+    /// `false`), so the frontend gates the composer's upload affordance on
+    /// it instead of sending `get_attachments` frames the backend would
+    /// reject with `unknown_message`.
+    pub media: bool,
 }
 
 /// One entry of the model catalog, in the frontend's camelCase wire shape.
@@ -326,6 +337,61 @@ impl From<chibi_client::request_pipeline::ModelsResultUpdate> for ModelsCatalog 
                 provider: default.provider,
                 model: default.model,
             }),
+        }
+    }
+}
+
+/// One media attachment in the frontend's camelCase wire shape: the body of
+/// a `backend://attachment` event and one entry of the `get_attachments`
+/// answer. Mirrors `chibi_protocol::Attachment` (the backend's wire shape is
+/// snake_case; the bridge normalizes, like every other payload).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentWire {
+    /// Owning request id; `null` for scheduled/background turns (absent on
+    /// the event payload via `no_nulls`).
+    pub request_id: Option<String>,
+    /// Local thread UUID the media belongs to (annotated by the pump).
+    pub thread_id: Option<String>,
+    /// Backend message id the metadata is persisted on (`null` on live v1
+    /// pushes, present on history entries).
+    pub message_id: Option<String>,
+    /// Role of the owning message (history entries only).
+    pub role: Option<String>,
+    /// Presentation kind: image, video, audio or file.
+    pub kind: String,
+    pub mime_type: String,
+    pub filename: String,
+    pub size: u64,
+    /// `file` (local storage path) or `url`.
+    pub source: String,
+    /// Path-or-url the bytes load from.
+    pub payload: String,
+    pub caption: Option<String>,
+}
+
+impl From<chibi_protocol::Attachment> for AttachmentWire {
+    fn from(a: chibi_protocol::Attachment) -> Self {
+        Self {
+            request_id: a.request_id,
+            thread_id: None,
+            message_id: a.message_id,
+            role: a.role,
+            kind: match a.kind {
+                chibi_protocol::AttachmentKind::Image => "image".to_owned(),
+                chibi_protocol::AttachmentKind::Video => "video".to_owned(),
+                chibi_protocol::AttachmentKind::Audio => "audio".to_owned(),
+                chibi_protocol::AttachmentKind::File => "file".to_owned(),
+            },
+            mime_type: a.mime_type,
+            filename: a.filename,
+            size: a.size,
+            source: match a.source {
+                chibi_protocol::AttachmentSource::File => "file".to_owned(),
+                chibi_protocol::AttachmentSource::Url => "url".to_owned(),
+            },
+            payload: a.payload,
+            caption: a.caption,
         }
     }
 }
@@ -519,6 +585,53 @@ const MODELS_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// `capabilities.models`: the frame is deliberately NOT sent.
 const MODELS_UNSUPPORTED: &str = "backend does not advertise the models capability";
 
+/// How long `get_attachments` waits for its `attachments_result`. Single
+/// frame from an already-connected backend, same reasoning as
+/// [`MODELS_ANSWER_TIMEOUT`].
+const ATTACHMENTS_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Failure reported when the session's backend never advertised
+/// `capabilities.media`.
+const MEDIA_UNSUPPORTED: &str = "backend does not advertise the media capability";
+
+/// Wait for the `attachments_result` correlated to `request_id` on the
+/// attachments-result broadcast, bounded by `timeout` (same contract as
+/// [`await_models_answer`]).
+async fn await_attachments_answer(
+    rx: &mut broadcast::Receiver<chibi_client::request_pipeline::AttachmentsResultUpdate>,
+    request_id: &str,
+    thread_id: &str,
+    timeout: Duration,
+) -> Result<Vec<AttachmentWire>, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(update)) if update.request_id == request_id => {
+                return Ok(update
+                    .attachments
+                    .into_iter()
+                    .map(|a| {
+                        let mut wire = AttachmentWire::from(a);
+                        wire.thread_id = Some(thread_id.to_owned());
+                        wire
+                    })
+                    .collect());
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                return Err("attachments answer channel closed".to_owned());
+            }
+            Err(_elapsed) => {
+                return Err(format!(
+                    "timed out after {} ms waiting for the attachments answer",
+                    timeout.as_millis()
+                ));
+            }
+        }
+    }
+}
+
 /// Event payload of one model catalog: `models` in listing order, `default`
 /// for a fresh thread (`null`/absent when no chat provider is configured).
 fn models_payload(catalog: &ModelsCatalog) -> Value {
@@ -616,6 +729,10 @@ enum BridgeCommand {
     ListModels {
         thread_id: Option<String>,
         reply: oneshot::Sender<Result<ModelsCatalog, String>>,
+    },
+    GetAttachments {
+        thread_id: String,
+        reply: oneshot::Sender<Result<Vec<AttachmentWire>, String>>,
     },
     Shutdown {
         reply: oneshot::Sender<Result<(), String>>,
@@ -727,6 +844,22 @@ impl Bridge {
     pub async fn list_models(&self, thread_id: Option<&str>) -> Result<ModelsCatalog, String> {
         let thread_id = thread_id.map(str::to_owned);
         self.roundtrip(|reply| BridgeCommand::ListModels { thread_id, reply })
+            .await
+    }
+
+    /// Persisted attachment history of one thread (the media feature's
+    /// single recovery path): the `get_attachments` answer, correlated by
+    /// the minted request id, returned directly to the caller.
+    ///
+    /// Capability-gated like [`Bridge::list_models`]: a session whose ready
+    /// frame did not advertise `capabilities.media` fails here instead of
+    /// putting a `get_attachments` frame on the wire. This is the call the
+    /// frontend makes on `thread_load` and after every reconnect; live
+    /// `backend://attachment` pushes are best-effort only, and
+    /// background/scheduled media has no terminal frame to drain at all.
+    pub async fn get_attachments(&self, thread_id: &str) -> Result<Vec<AttachmentWire>, String> {
+        let thread_id = thread_id.to_owned();
+        self.roundtrip(|reply| BridgeCommand::GetAttachments { thread_id, reply })
             .await
     }
 
@@ -856,6 +989,7 @@ impl Actor {
                     "models": info.models,
                     "subagents": info.subagents,
                     "toolEvents": info.tool_events,
+                    "media": info.media,
                 })),
             );
         }
@@ -910,6 +1044,7 @@ impl Actor {
                     models: pipeline.models_capability(),
                     subagents: true,
                     tool_events: true,
+                    media: pipeline.media_capability(),
                 };
                 let cmd_tx = self.self_tx.clone();
                 self.session_seq += 1;
@@ -1042,6 +1177,11 @@ impl Actor {
             // Mirror the live tool-event opt-in so the tool-call UI gate is
             // exercised in `--mock` mode too.
             tool_events: true,
+            // The mock session answers `get_attachments` with an empty
+            // history and emits no attachment events, so it advertises the
+            // capability the live path reads from the ready frame: the
+            // media-affordance gate behaves identically in `--mock` mode.
+            media: true,
         }));
         self.set_connection(connection::CONNECTED, None);
     }
@@ -1296,6 +1436,56 @@ impl Actor {
         let _ = reply.send(result);
     }
 
+    /// `get_attachments` (media history recovery): capability-gated.
+    ///
+    /// Live: a session whose ready frame did not advertise
+    /// `capabilities.media` is refused locally (the backend answers unknown
+    /// message types with an error frame). Otherwise the `get_attachments`
+    /// frame goes out and this waits, bounded by [`ATTACHMENTS_ANSWER_TIMEOUT`],
+    /// for the `attachments_result` correlated to the minted request id.
+    ///
+    /// Mock: no process exists, so the answer is an empty history (the mock
+    /// session records no attachments).
+    async fn handle_get_attachments(
+        &mut self,
+        thread_id: String,
+        reply: oneshot::Sender<Result<Vec<AttachmentWire>, String>>,
+    ) {
+        let result = match self.mode {
+            BridgeMode::Mock => Ok(Vec::new()),
+            BridgeMode::Live => match self.live.as_ref() {
+                Some(session) => {
+                    if !session.pipeline.media_capability() {
+                        Err(MEDIA_UNSUPPORTED.to_owned())
+                    } else {
+                        // Subscribe BEFORE sending (subscribe-before-send
+                        // rule of the session pumps, same as list_models).
+                        let mut rx = session.pipeline.subscribe_attachments_results();
+                        let request_id = uuid::Uuid::new_v4().to_string();
+                        match session
+                            .pipeline
+                            .request_attachments(request_id.clone(), wire_thread_id(&thread_id))
+                            .await
+                        {
+                            Ok(()) => {
+                                await_attachments_answer(
+                                    &mut rx,
+                                    &request_id,
+                                    &thread_id,
+                                    ATTACHMENTS_ANSWER_TIMEOUT,
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                }
+                None => Err("backend not connected".to_owned()),
+            },
+        };
+        let _ = reply.send(result);
+    }
+
     async fn handle_shutdown(&mut self, reply: oneshot::Sender<Result<(), String>>) {
         // A deliberate shutdown ends the story: no auto-retry may follow.
         self.cancel_auto_retry();
@@ -1409,6 +1599,9 @@ async fn run_actor(mut actor: Actor) {
             BridgeCommand::ListModels { thread_id, reply } => {
                 actor.handle_list_models(thread_id, reply).await;
             }
+            BridgeCommand::GetAttachments { thread_id, reply } => {
+                actor.handle_get_attachments(thread_id, reply).await;
+            }
             BridgeCommand::Shutdown { reply } => {
                 actor.handle_shutdown(reply).await;
             }
@@ -1475,6 +1668,11 @@ fn spawn_live_pumps(
             tables.clone(),
         ),
         models_pump(pipeline.subscribe_models(), sink.clone()),
+        attachment_pump(
+            pipeline.subscribe_attachments(),
+            sink.clone(),
+            tables.clone(),
+        ),
         global_error_pump(pipeline.subscribe_global_errors(), sink),
         disconnect_pump(pipeline.subscribe_disconnects(), cmd_tx, session),
     ]
@@ -1748,6 +1946,60 @@ fn models_pump(
                 Ok(update) => {
                     let catalog = ModelsCatalog::from(update);
                     sink.emit(EVENT_MODELS, models_payload(&catalog));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Live-push media attachments (`attachment` frames): the desktop's
+/// correlation rule mirrors the tool-event one for interactive turns and the
+/// background-message one for scheduled/background turns.
+///
+/// * `request_id` present: the frame belongs to a running request; the
+///   submit-time table annotates the thread UUID (unknown ids are dropped
+///   with a diagnostics trace, exactly like `tool_event`).
+/// * `request_id` null: the media came from a background or scheduled turn;
+///   the frame correlates by the wire thread id alone. An unresolvable wire
+///   id (stale thread, session that never minted it) is dropped with a
+///   diagnostics trace: the media is recoverable through `get_attachments`,
+///   so a `threadId: null` attachment that the webview cannot park is never
+///   forwarded (the thread_renamed-pump policy, not message_pump's).
+fn attachment_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::AttachmentUpdate>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(attachment) => {
+                    let thread_id = match &attachment.request_id {
+                        Some(request_id) => {
+                            tables.note_activity(request_id);
+                            tables.thread_of(request_id)
+                        }
+                        None => tables.thread_by_wire(attachment.thread_id),
+                    };
+                    let Some(thread_id) = thread_id else {
+                        chibi_client::diag::append_client_event(format!(
+                            "attachment for unroutable {} on wire thread {} dropped",
+                            attachment
+                                .request_id
+                                .as_deref()
+                                .unwrap_or("background turn"),
+                            attachment.thread_id
+                        ));
+                        continue;
+                    };
+                    let mut wire = AttachmentWire::from(attachment);
+                    wire.thread_id = Some(thread_id);
+                    sink.emit(
+                        EVENT_ATTACHMENT,
+                        no_nulls(serde_json::to_value(wire).expect("AttachmentWire serializes")),
+                    );
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return,
@@ -2321,11 +2573,13 @@ mod tests {
             models: true,
             subagents: true,
             tool_events: true,
+            media: true,
         }));
         let payload = sink.payloads(EVENT_READY).pop().expect("ready emitted");
         assert_eq!(payload["models"], json!(true));
         assert_eq!(payload["subagents"], json!(true));
         assert_eq!(payload["toolEvents"], json!(true));
+        assert_eq!(payload["media"], json!(true));
         assert_eq!(payload["protocolVersion"], json!(1));
 
         actor.publish_ready(Some(ReadyInfo {
@@ -2335,6 +2589,7 @@ mod tests {
             models: false,
             subagents: false,
             tool_events: false,
+            media: false,
         }));
         let payload = sink.payloads(EVENT_READY).pop().expect("ready emitted");
         assert_eq!(
@@ -2675,6 +2930,101 @@ mod tests {
             events[1].get("args").is_none(),
             "args are absent on the end frame: {events:?}"
         );
+    }
+
+    /// The attachment pump routes both correlation shapes: a request-scoped
+    /// frame annotates the thread UUID from the request table (camelCase
+    /// payload, `requestId` present), a background frame (`requestId` null)
+    /// correlates by the wire thread id, and unroutable frames of either
+    /// shape are dropped with a diagnostics trace (the media stays
+    /// recoverable through `get_attachments`).
+    #[tokio::test]
+    async fn attachment_pump_routes_request_and_background_shapes() {
+        use chibi_protocol::{Attachment, AttachmentKind, AttachmentSource};
+
+        let (tx, _rx) = broadcast::channel::<chibi_client::request_pipeline::AttachmentUpdate>(8);
+        let sink = RecordingSink::new();
+        let tables = Arc::new(Tables::default());
+        let known = "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071";
+        tables.register("r1", known);
+        // The reverse table: a wire id the session minted at submit time.
+        const WIRE_KNOWN: i64 = 424242;
+        tables
+            .wire
+            .lock()
+            .unwrap()
+            .insert(WIRE_KNOWN, known.to_owned());
+
+        let handle = attachment_pump(tx.subscribe(), Arc::new(sink.clone()), tables);
+
+        let live = Attachment {
+            request_id: Some("r1".to_owned()),
+            thread_id: 1,
+            message_id: None,
+            role: None,
+            kind: AttachmentKind::Image,
+            mime_type: "image/png".to_owned(),
+            filename: "cover.png".to_owned(),
+            size: 123456,
+            source: AttachmentSource::File,
+            payload: "/data/media/1/1/u.png".to_owned(),
+            caption: None,
+        };
+        let background = Attachment {
+            request_id: None,
+            thread_id: WIRE_KNOWN,
+            message_id: None,
+            role: None,
+            kind: AttachmentKind::Audio,
+            mime_type: "audio/mpeg".to_owned(),
+            filename: "song.mp3".to_owned(),
+            size: 654321,
+            source: AttachmentSource::Url,
+            payload: "https://example.com/song.mp3".to_owned(),
+            caption: Some("Made for you".to_owned()),
+        };
+        let unroutable_live = Attachment {
+            request_id: Some("bridge-never-saw-it".to_owned()),
+            ..live.clone()
+        };
+        let unroutable_background = Attachment {
+            thread_id: 999_999,
+            ..background.clone()
+        };
+
+        tx.send(live).expect("routable live frame is delivered");
+        tx.send(background)
+            .expect("routable background frame is delivered");
+        tx.send(unroutable_live)
+            .expect("unroutable live frame is consumed");
+        tx.send(unroutable_background)
+            .expect("unroutable background frame is consumed");
+        drop(tx);
+        handle
+            .await
+            .expect("the pump exits when the channel closes");
+
+        let events = sink.payloads(EVENT_ATTACHMENT);
+        assert_eq!(
+            events.len(),
+            2,
+            "unroutable frames are dropped, never forwarded: {events:?}"
+        );
+        assert_eq!(events[0]["requestId"], json!("r1"));
+        assert_eq!(events[0]["threadId"], json!(known));
+        assert_eq!(events[0]["kind"], json!("image"));
+        assert_eq!(events[0]["mimeType"], json!("image/png"));
+        assert_eq!(events[0]["payload"], json!("/data/media/1/1/u.png"));
+        assert!(
+            events[0].get("caption").is_none() && events[0].get("messageId").is_none(),
+            "null optionals stay off the payload: {:?}",
+            events[0]
+        );
+        // Background shape: correlated by the wire id, requestId omitted.
+        assert_eq!(events[1].get("requestId"), None);
+        assert_eq!(events[1]["threadId"], json!(known));
+        assert_eq!(events[1]["kind"], json!("audio"));
+        assert_eq!(events[1]["caption"], json!("Made for you"));
     }
 
     /// The agent pump forwards the backend's per-instance `id` and omits it

@@ -24,6 +24,7 @@ export const EVENT_TOOL_EVENT = 'backend://tool_event';
 export const EVENT_CWD_UPDATE = 'backend://cwd_update';
 export const EVENT_THREAD_RENAMED = 'backend://thread_renamed';
 export const EVENT_MODELS = 'backend://models';
+export const EVENT_ATTACHMENT = 'backend://attachment';
 export const EVENT_INSTALL_PROGRESS = 'backend://install_progress';
 
 export type BackendEventName =
@@ -40,6 +41,7 @@ export type BackendEventName =
   | typeof EVENT_CWD_UPDATE
   | typeof EVENT_THREAD_RENAMED
   | typeof EVENT_MODELS
+  | typeof EVENT_ATTACHMENT
   | typeof EVENT_INSTALL_PROGRESS;
 
 /** `backend://connection` payload (`ConnectionState` + the stalled advisory extras). */
@@ -87,6 +89,15 @@ export interface ReadyInfo {
    * older bridge; absent means off, keeping the tool-call UI fully inert.
    */
   toolEvents?: boolean;
+  /**
+   * Media feature pair (`backend://attachment` live pushes and the
+   * `get_attachments` history command). Unlike `subagents`/`toolEvents` this
+   * is a server-side advertisement: the backend's ready frame carries
+   * `capabilities.media` and an older backend omits it (absent means off),
+   * so the UI must gate the upload affordance on it instead of sending
+   * `get_attachments` frames the backend would reject.
+   */
+  media?: boolean;
 }
 
 export type StatusEvent = { requestId: string; threadId: string; state: 'queued' | 'running' };
@@ -195,6 +206,36 @@ export interface ThreadRenamedEvent {
   threadId: string;
   name: string;
 }
+
+/** One media attachment (`AttachmentWire` in bridge.rs). */
+export interface AttachmentWire {
+  /** Owning request id; absent for scheduled/background turns. */
+  requestId?: string;
+  /** Local thread uuid the media belongs to (annotated by the bridge). */
+  threadId?: string | null;
+  /** Backend message id the metadata is persisted on (history entries only). */
+  messageId?: string | null;
+  /** Role of the owning message (history entries only). */
+  role?: string | null;
+  /** Presentation kind: image, video, audio or file. */
+  kind: 'image' | 'video' | 'audio' | 'file';
+  mimeType: string;
+  filename: string;
+  size: number;
+  /** `file` (backend storage path) or `url`. */
+  source: 'file' | 'url';
+  /** Path-or-url the bytes load from. */
+  payload: string;
+  caption?: string | null;
+}
+
+/**
+ * Live-push media attachment (`backend://attachment`), gated on the backend's
+ * `media` capability. Request-scoped for interactive turns (`requestId`
+ * present, routed like a tool event); plain thread-scoped updates for
+ * scheduled/background turns (`requestId` absent, correlated by `threadId`).
+ */
+export type AttachmentEvent = AttachmentWire;
 
 /** One entry of the model catalog (`ModelWire` in bridge.rs). */
 export interface ModelEntry {
@@ -486,6 +527,33 @@ export interface CommandMap {
    * does not advertise `models` fails instead of answering a catalog.
    */
   list_models: [{ threadId?: string | null }, ModelsCatalog];
+  /**
+   * Persisted attachment history of one thread (the media feature's single
+   * recovery path; called on thread_load and after every reconnect).
+   * Capability-gated: a backend whose ready frame does not advertise
+   * `media` fails instead of answering a history.
+   */
+  get_attachments: [{ threadId: string }, AttachmentWire[]];
+  /**
+   * Copy one stored attachment to a user-chosen destination (the save flow
+   * of file/media bubbles). The source is validated against the backend
+   * attachment storage; the answer names the saved path.
+   */
+  download_attachment: [
+    { sourcePath: string; destinationPath: string },
+    { savedPath: string },
+  ];
+  /**
+   * Native multi-select file picker for the composer's upload affordance.
+   * Cancel answers an empty list, never an error.
+   */
+  pick_upload_files: [{ title?: string | null }, string[]];
+  /**
+   * Displayable `asset://` URI for one stored attachment, so the webview can
+   * load local media from the backend storage. Paths outside the backend
+   * attachment storage fail with `invalid_value`.
+   */
+  attachment_asset_uri: [{ path: string }, string];
   shutdown_backend: [undefined, void];
   reconnect: [undefined, void];
   get_connection_state: [undefined, ConnectionEvent];
@@ -567,6 +635,7 @@ export type EventPayloadMap = {
   [EVENT_CWD_UPDATE]: CwdUpdateEvent;
   [EVENT_THREAD_RENAMED]: ThreadRenamedEvent;
   [EVENT_MODELS]: ModelsCatalog;
+  [EVENT_ATTACHMENT]: AttachmentEvent;
   [EVENT_INSTALL_PROGRESS]: InstallProgressEvent;
 };
 

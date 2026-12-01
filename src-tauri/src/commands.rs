@@ -28,7 +28,8 @@ use tokio::sync::Mutex;
 
 use crate::app_settings::{self, AppSettings};
 use crate::bridge::{
-    Bridge, ConnectionState, EditorContext, ModelsCatalog, ReadyInfo, SendRequestSpec,
+    AttachmentWire, Bridge, ConnectionState, EditorContext, ModelsCatalog, ReadyInfo,
+    SendRequestSpec,
 };
 use crate::install::{InstallManager, InstallPlan, rung_from_id};
 use crate::thread_store::{self, StoreError, StoredThread, ThreadHit, ThreadMeta};
@@ -1035,6 +1036,184 @@ pub fn group_delete(state: State<'_, AppState>, name: String) -> Result<Vec<Stri
     state.group_delete(&name)
 }
 
+// ---------------------------------------------------------------------------
+// Media attachments (media capability: history, download, picker, asset URI)
+// ---------------------------------------------------------------------------
+
+/// Root the backend stores agent media and user uploads under:
+/// `~/chibi-bot/data/{media,uploads}/<storage_id>/<thread_id>/`. The backend
+/// hardcodes the `~/chibi-bot` base (no XDG), same convention as its dotenv
+/// settings file this app edits.
+pub fn backend_attachment_root() -> Result<PathBuf, CmdError> {
+    Ok(backend_settings::settings_base_dir()?.join("data"))
+}
+
+/// Canonicalize one client-supplied attachment path and assert it lives
+/// inside the backend data root. Every attachment path that reaches the
+/// webview (or leaves the storage as a download) is untrusted input: a
+/// symlink inside the storage must not smuggle a path outside it, so the
+/// canonical form is checked, not the literal one.
+pub(crate) fn validate_attachment_path(path: &Path) -> Result<PathBuf, CmdError> {
+    let root = backend_attachment_root()?;
+    let canonical_root = root.canonicalize().map_err(|e| {
+        CmdError::new(
+            codes::IO,
+            format!("attachment storage root is not available: {e}"),
+        )
+    })?;
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| CmdError::new(codes::NOT_FOUND, format!("attachment not found: {e}")))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            "attachment path is outside the backend attachment storage",
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Persisted attachment history of one thread: the `get_attachments` answer
+/// (one camelCase entry per persisted attachment, `threadId` annotated by the
+/// bridge). Called on `thread_load` and after every reconnect; live
+/// `backend://attachment` events are best-effort pushes only, and
+/// background/scheduled media has no terminal frame to drain at all, so this
+/// command is the single history-recovery path. Capability-gated: a backend
+/// whose ready frame did not advertise `media` fails with a plain error
+/// (the UI hides the affordance on `get_ready_info().media === false`).
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_attachments(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<Vec<AttachmentWire>, CmdError> {
+    state
+        .bridge
+        .get_attachments(&thread_id)
+        .await
+        .map_err(|e| CmdError::from_bridge(&state, e))
+}
+
+/// The `download_attachment` answer: where the stored file was saved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedAttachment {
+    pub saved_path: String,
+}
+
+/// Copy one stored attachment to a user-chosen destination (the save flow of
+/// the file/agent-media bubbles). The source is validated against the
+/// backend attachment storage (canonicalize + prefix assert); the
+/// destination is whatever the user's save dialog picked and is created
+/// (parents included) if missing.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn download_attachment(
+    source_path: String,
+    destination_path: String,
+) -> Result<DownloadedAttachment, CmdError> {
+    let source = validate_attachment_path(Path::new(&source_path))?;
+    copy_attachment(&source, Path::new(&destination_path)).await
+}
+
+/// The copy behind `download_attachment`, separated so the storage
+/// validation stays testable without a Tauri runtime.
+pub(crate) async fn copy_attachment(
+    source: &Path,
+    destination: &Path,
+) -> Result<DownloadedAttachment, CmdError> {
+    if !source.is_file() {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            "attachment source is not a regular file",
+        ));
+    }
+    let destination = destination.to_path_buf();
+    let source = source.to_path_buf();
+    // Filesystem work stays off the async executor (the shell runs tokio).
+    let saved = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source, &destination)?;
+        Ok(destination)
+    })
+    .await
+    .map_err(|e| CmdError::new(codes::FAILED, format!("download task failed: {e}")))?
+    .map_err(|e| CmdError::new(codes::IO, format!("download failed: {e}")))?;
+    Ok(DownloadedAttachment {
+        saved_path: saved.display().to_string(),
+    })
+}
+
+/// Native file picker for the composer's upload affordance: `invoke(
+/// "pick_upload_files", { title? })` opens the platform multi-select dialog
+/// and answers the absolute paths the webview then copies into the uploads
+/// directory (the desktop owns the copy, the backend owns validation).
+/// Cancel answers an empty list, never an error.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn pick_upload_files(
+    app: tauri::AppHandle,
+    title: Option<String>,
+) -> Result<Vec<String>, CmdError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+    let mut builder = app.dialog().file();
+    if let Some(title) = title {
+        builder = builder.set_title(title);
+    }
+    builder.pick_files(move |files| {
+        let paths = files
+            .map(|picked| picked.iter().map(|file| file.to_string()).collect())
+            .unwrap_or_default();
+        let _ = tx.send(paths);
+    });
+    rx.await
+        .map_err(|_| CmdError::new(codes::FAILED, "file picker was dropped"))
+}
+
+/// `encodeURIComponent`-equivalent byte encoding, so the asset URI the shell
+/// builds is exactly the one the webview's `convertFileSrc` would build
+/// (everything outside the unreserved-plus-sub-delims set is percent-escaped).
+fn uri_component(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Displayable `asset://` URI for one stored attachment, so the webview can
+/// load local media from the backend storage without ever touching the
+/// filesystem itself. The path is validated against the backend attachment
+/// storage first; the Tauri asset protocol scope (tauri.conf.json) is the
+/// second, independent gate the webview fetch itself passes through.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn attachment_asset_uri(path: String) -> Result<String, CmdError> {
+    let validated = validate_attachment_path(Path::new(&path))?;
+    Ok(asset_uri(&validated.display().to_string()))
+}
+
+/// The URI builder behind `attachment_asset_uri`, separated for tests (same
+/// shape as the webview's `convertFileSrc`: `asset://localhost/<encoded>`,
+/// `http://asset.localhost/<encoded>` on Windows).
+pub(crate) fn asset_uri(path: &str) -> String {
+    let encoded = uri_component(path);
+    if cfg!(windows) {
+        format!("http://asset.localhost/{encoded}")
+    } else {
+        format!("asset://localhost/{encoded}")
+    }
+}
+
 /// Crate version, for the sidebar's About/footer row.
 #[tauri::command]
 pub fn app_version() -> String {
@@ -1321,5 +1500,108 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, codes::NOT_CONNECTED);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // Media attachments (get_attachments / download / asset URI)
+    // -----------------------------------------------------------------------
+
+    /// `get_attachments` in mock mode answers an empty history (the mock
+    /// session records no attachments) instead of failing, so the UI gate
+    /// behaves identically in `--mock` development mode.
+    #[tokio::test]
+    async fn get_attachments_answers_an_empty_history_in_mock_mode() {
+        let (state, root) = test_state("attachments-mock").await;
+        let history = state
+            .bridge
+            .get_attachments("11111111-2222-4333-8444-555555555555")
+            .await
+            .expect("mock history");
+        assert!(history.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Storage validation precondition: the canonical form of the storage
+    /// root contains a stored file's canonical form, and a file outside the
+    /// storage never prefix-matches. This pins the contract
+    /// `validate_attachment_path` enforces (the helper itself reads the
+    /// hardcoded `~/chibi-bot` base, which a test cannot redirect).
+    #[test]
+    fn attachment_path_prefix_contract_holds_for_canonical_paths() {
+        let real_root =
+            std::env::temp_dir().join(format!("chibi-att-root-{}", uuid::Uuid::new_v4()));
+        let media = real_root.join("media").join("1").join("42");
+        std::fs::create_dir_all(&media).unwrap();
+        let file = media.join("uuid.png");
+        std::fs::write(&file, b"png").unwrap();
+
+        let outside = std::env::temp_dir().join(format!("chibi-att-out-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+
+        let canonical_root = real_root.canonicalize().unwrap();
+        let canonical_file = file.canonicalize().unwrap();
+        assert!(canonical_file.starts_with(&canonical_root));
+        assert!(
+            !secret.canonicalize().unwrap().starts_with(&canonical_root),
+            "the outside file must not prefix-match (test precondition)"
+        );
+
+        std::fs::remove_dir_all(&real_root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// The copy behind `download_attachment`: creates the destination's
+    /// parents, copies the bytes, and answers the saved path.
+    #[tokio::test]
+    async fn copy_attachment_copies_bytes_and_creates_parents() {
+        let root = std::env::temp_dir().join(format!("chibi-att-copy-{}", uuid::Uuid::new_v4()));
+        let source = root.join("media").join("1").join("42").join("uuid.png");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"png-bytes").unwrap();
+
+        let destination = root.join("downloads").join("cover.png");
+        let saved = copy_attachment(&source, &destination)
+            .await
+            .expect("copy succeeds");
+        assert_eq!(saved.saved_path, destination.display().to_string());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"png-bytes");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A non-regular-file source (missing path) fails the download with the
+    /// typed `invalid_value` error instead of a raw io error.
+    #[tokio::test]
+    async fn copy_attachment_rejects_a_missing_source() {
+        let root = std::env::temp_dir().join(format!("chibi-att-miss-{}", uuid::Uuid::new_v4()));
+        let err = copy_attachment(&root.join("gone.png"), &root.join("out.png"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The asset URI is the webview's `convertFileSrc` shape: percent-encoded
+    /// path behind `asset://localhost/` (and reserved characters survive a
+    /// round trip through the encoding).
+    #[test]
+    fn asset_uri_matches_the_convert_file_src_shape() {
+        // The webview's convertFileSrc percent-encodes the WHOLE path
+        // (separators included) behind `asset://localhost/`.
+        assert_eq!(
+            asset_uri("/Users/dev/chibi-bot/data/media/1/42/u.png"),
+            "asset://localhost/%2FUsers%2Fdev%2Fchibi-bot%2Fdata%2Fmedia%2F1%2F42%2Fu.png"
+        );
+        // Spaces and non-ASCII are escaped like encodeURIComponent.
+        assert_eq!(
+            asset_uri("/data/a b/世界.png"),
+            "asset://localhost/%2Fdata%2Fa%20b%2F%E4%B8%96%E7%95%8C.png"
+        );
+        // Unreserved special characters pass through untouched.
+        assert_eq!(
+            asset_uri("/data/file-name_v2.0(1)!.png"),
+            "asset://localhost/%2Fdata%2Ffile-name_v2.0(1)!.png"
+        );
     }
 }

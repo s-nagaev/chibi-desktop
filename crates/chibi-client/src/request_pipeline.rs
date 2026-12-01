@@ -211,6 +211,28 @@ pub struct ModelsResultUpdate {
     pub default: Option<DefaultModel>,
 }
 
+/// Live-push media attachment delivered from an `attachment` frame
+/// (opt-in via `capabilities.media` at handshake). The full wire body is
+/// carried as-is ([`chibi_protocol::Attachment`]): for an interactive turn
+/// `request_id` names the running request (routed like `tool_event`), for a
+/// scheduled/background turn it is `None` and the frame correlates by
+/// `thread_id` alone. NON-terminal by construction: it must never touch any
+/// request's lifecycle.
+pub type AttachmentUpdate = chibi_protocol::Attachment;
+
+/// Answer to one `get_attachments` request, delivered from an
+/// `attachments_result` frame. Request-scoped by correlation only: the
+/// `get_attachments` request registers NO pending entry (nothing about it is
+/// terminal for a chat request), so the frame can never resolve or consume a
+/// request's final-outcome receiver. One entry per persisted attachment of
+/// the thread, each carrying the owning `message_id` and `role`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentsResultUpdate {
+    pub request_id: String,
+    pub thread_id: i64,
+    pub attachments: Vec<chibi_protocol::Attachment>,
+}
+
 /// Live streaming text chunk delivered out-of-band from a `delta` frame
 /// (opt-in via `capabilities.streaming` at handshake). Request-scoped like
 /// [`AgentEventUpdate`]: it correlates to the request that is still
@@ -266,6 +288,10 @@ pub struct RequestArgs {
     /// (the default) leaves the frame exactly as it was before the field
     /// existed: it is omitted on the wire.
     pub(crate) model: Option<String>,
+    /// User uploads registered for this turn (media capability). Empty (the
+    /// default) leaves the frame exactly as it was before the field existed:
+    /// `attachments` is omitted on the wire.
+    pub(crate) attachments: Vec<chibi_protocol::RequestAttachment>,
 }
 
 impl RequestArgs {
@@ -281,6 +307,7 @@ impl RequestArgs {
             cursor_position: None,
             language_id: None,
             model: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -308,6 +335,15 @@ impl RequestArgs {
     /// thread is already configured with".
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    /// Register one user upload for this turn (media capability): the file
+    /// must already sit in the backend uploads directory; the backend
+    /// validates the path on receipt. Repeatable; an empty list omits the
+    /// wire field entirely.
+    pub fn attachment(mut self, attachment: chibi_protocol::RequestAttachment) -> Self {
+        self.attachments.push(attachment);
         self
     }
 }
@@ -344,6 +380,15 @@ enum Command {
     Models {
         request_id: String,
         thread_id: Option<i64>,
+        reply: oneshot::Sender<Result<(), BackendError>>,
+    },
+    /// Fire-and-forget `get_attachments`: ask the backend for one thread's
+    /// persisted attachment history. The answer (`attachments_result`)
+    /// arrives on the attachments-result broadcast, correlated by
+    /// `request_id`; never as this call's return value.
+    GetAttachments {
+        request_id: String,
+        thread_id: i64,
         reply: oneshot::Sender<Result<(), BackendError>>,
     },
     /// Graceful shutdown of backend + actor.
@@ -452,6 +497,8 @@ pub struct RequestPipeline {
     thread_renamed_tx: broadcast::Sender<ThreadRenamedUpdate>,
     delta_tx: broadcast::Sender<DeltaUpdate>,
     models_tx: broadcast::Sender<ModelsResultUpdate>,
+    attachment_tx: broadcast::Sender<AttachmentUpdate>,
+    attachments_result_tx: broadcast::Sender<AttachmentsResultUpdate>,
     global_tx: broadcast::Sender<GlobalErrorUpdate>,
     /// Link-lost fan-out (desktop bridge, design-doc section 9.4): the
     /// reason string of the reader's `Died` event. A deliberate shutdown
@@ -606,6 +653,8 @@ impl RequestPipeline {
         let (thread_renamed_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (delta_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (models_tx, _) = broadcast::channel(status_channel_capacity.max(1));
+        let (attachment_tx, _) = broadcast::channel(status_channel_capacity.max(1));
+        let (attachments_result_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (global_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (disconnect_tx, _) = broadcast::channel(16);
 
@@ -620,6 +669,8 @@ impl RequestPipeline {
             thread_renamed_tx.clone(),
             delta_tx.clone(),
             models_tx.clone(),
+            attachment_tx.clone(),
+            attachments_result_tx.clone(),
             global_tx.clone(),
             disconnect_tx.clone(),
             ActorConfig {
@@ -640,6 +691,8 @@ impl RequestPipeline {
             thread_renamed_tx,
             delta_tx,
             models_tx,
+            attachment_tx,
+            attachments_result_tx,
             global_tx,
             disconnect_tx,
             server_version,
@@ -664,6 +717,17 @@ impl RequestPipeline {
     /// an unconditional `models` request would only produce noise.
     pub fn models_capability(&self) -> bool {
         self.capabilities.as_ref().is_some_and(|caps| caps.models)
+    }
+
+    /// Whether the handshake `ready` frame advertised `capabilities.media`:
+    /// the gate in front of every media frame (`get_attachments` requests,
+    /// and the `attachment` frames the backend only emits to clients that
+    /// opted in). Read this before [`RequestPipeline::request_attachments`]:
+    /// a backend that did not advertise the feature answers the unknown
+    /// message type with an error frame, so an unconditional request would
+    /// only produce noise.
+    pub fn media_capability(&self) -> bool {
+        self.capabilities.as_ref().is_some_and(|caps| caps.media)
     }
 
     /// Submit a request; returns immediately with a one-shot receiver for the
@@ -768,6 +832,33 @@ impl RequestPipeline {
         reply_rx.await.map_err(|_| actor_gone())?
     }
 
+    /// Ask the backend for one thread's persisted attachment history (the
+    /// `get_attachments` frame answered by one `attachments_result`).
+    /// Fire-and-forget at the protocol level: the answer arrives on
+    /// [`RequestPipeline::subscribe_attachments_results`], correlated by
+    /// `request_id`, never as this call's return value.
+    ///
+    /// The caller MUST gate on [`RequestPipeline::media_capability`] first:
+    /// the backend rejects message types it never advertised with an error
+    /// frame, so sending unconditionally turns a missing feature into wire
+    /// noise.
+    pub async fn request_attachments(
+        &self,
+        request_id: impl Into<String>,
+        thread_id: i64,
+    ) -> Result<(), BackendError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::GetAttachments {
+                request_id: request_id.into(),
+                thread_id,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| actor_gone())?;
+        reply_rx.await.map_err(|_| actor_gone())?
+    }
+
     /// Version string the backend's `ready` frame advertised (`None` when
     /// the frame carried no server block). Consumed by the shell bridge for
     /// its ready UI event.
@@ -844,6 +935,27 @@ impl RequestPipeline {
     /// receiver.
     pub fn subscribe_models(&self) -> broadcast::Receiver<ModelsResultUpdate> {
         self.models_tx.subscribe()
+    }
+
+    /// Subscribe to live-push media attachments (`attachment` frames,
+    /// emitted only for clients that declared `capabilities.media`). Same
+    /// broadcast semantics as [`RequestPipeline::subscribe_tool_events`]:
+    /// request-scoped for interactive turns (`request_id` present), plain
+    /// thread-scoped updates for scheduled/background turns (`request_id`
+    /// `None`); either way structurally unable to consume a request's
+    /// final-outcome receiver.
+    pub fn subscribe_attachments(&self) -> broadcast::Receiver<AttachmentUpdate> {
+        self.attachment_tx.subscribe()
+    }
+
+    /// Subscribe to attachment-history answers (`attachments_result` frames,
+    /// emitted only for clients whose backend advertised
+    /// `capabilities.media`). Same broadcast semantics as
+    /// [`RequestPipeline::subscribe_models`]: these answers correlate to the
+    /// standalone `get_attachments` request that asked, so they are
+    /// structurally unable to consume any request's final-outcome receiver.
+    pub fn subscribe_attachments_results(&self) -> broadcast::Receiver<AttachmentsResultUpdate> {
+        self.attachments_result_tx.subscribe()
     }
 
     /// Subscribe to live streaming text chunks (`delta` frames, emitted
@@ -959,6 +1071,8 @@ async fn actor_loop(
     thread_renamed_tx: broadcast::Sender<ThreadRenamedUpdate>,
     delta_tx: broadcast::Sender<DeltaUpdate>,
     models_tx: broadcast::Sender<ModelsResultUpdate>,
+    attachment_tx: broadcast::Sender<AttachmentUpdate>,
+    attachments_result_tx: broadcast::Sender<AttachmentsResultUpdate>,
     global_tx: broadcast::Sender<GlobalErrorUpdate>,
     disconnect_tx: broadcast::Sender<String>,
     config: ActorConfig,
@@ -1001,6 +1115,14 @@ async fn actor_loop(
                         let res = handle_models(&mut state, request_id, thread_id).await;
                         let _ = reply.send(res);
                     }
+                    Command::GetAttachments {
+                        request_id,
+                        thread_id,
+                        reply,
+                    } => {
+                        let res = handle_get_attachments(&mut state, request_id, thread_id).await;
+                        let _ = reply.send(res);
+                    }
                     Command::Shutdown { reply } => {
                         let res = handle_shutdown(&mut state).await;
                         let _ = reply.send(res);
@@ -1026,6 +1148,8 @@ async fn actor_loop(
                         &thread_renamed_tx,
                         &delta_tx,
                         &models_tx,
+                        &attachment_tx,
+                        &attachments_result_tx,
                         &global_tx,
                         msg,
                     )
@@ -1097,6 +1221,11 @@ fn request_message(args: &RequestArgs, workspace_root: &str) -> ClientMessage {
         cursor_position: args.cursor_position.clone(),
         language_id: args.language_id.clone(),
         model: args.model.clone(),
+        attachments: if args.attachments.is_empty() {
+            None
+        } else {
+            Some(args.attachments.clone())
+        },
     }
 }
 
@@ -1146,6 +1275,29 @@ async fn handle_models(
     }
     state
         .send_frame(&ClientMessage::Models {
+            request_id,
+            thread_id,
+        })
+        .await
+}
+
+/// `Command::GetAttachments`: put a `get_attachments` frame on the wire.
+/// Fire-and-forget at the protocol level: the backend answers with an
+/// `attachments_result` frame that fans out on the attachments-result
+/// broadcast and is correlated there by `request_id`, so no pending entry is
+/// registered (a backend without the capability answers a global
+/// `unknown_message` error, which is exactly why callers gate on
+/// [`RequestPipeline::media_capability`] first).
+async fn handle_get_attachments(
+    state: &mut ActorState,
+    request_id: String,
+    thread_id: i64,
+) -> Result<(), BackendError> {
+    if let Some(reason) = &state.broken_reason {
+        return Err(BackendError::Broken(reason.clone()));
+    }
+    state
+        .send_frame(&ClientMessage::GetAttachments {
             request_id,
             thread_id,
         })
@@ -1377,6 +1529,8 @@ async fn dispatch_frame(
     thread_renamed_tx: &broadcast::Sender<ThreadRenamedUpdate>,
     delta_tx: &broadcast::Sender<DeltaUpdate>,
     models_tx: &broadcast::Sender<ModelsResultUpdate>,
+    attachment_tx: &broadcast::Sender<AttachmentUpdate>,
+    attachments_result_tx: &broadcast::Sender<AttachmentsResultUpdate>,
     global_tx: &broadcast::Sender<GlobalErrorUpdate>,
     msg: ServerMessage,
 ) {
@@ -1495,6 +1649,28 @@ async fn dispatch_frame(
                 request_id,
                 models,
                 default,
+            });
+        }
+        // Live-push media attachment: fan out to the attachment channel and
+        // leave every pending entry untouched — the frame is NON-terminal
+        // and thread-scoped (its `request_id`, when present, only routes the
+        // frontend correlation, never the lifecycle).
+        ServerMessage::Attachment { attachment } => {
+            let _ = attachment_tx.send(attachment);
+        }
+        // Attachment-history answer: fan out to the attachments-result
+        // channel and leave every pending entry untouched: the frame answers
+        // a standalone `get_attachments` request (which registers no
+        // correlation entry), never a chat request.
+        ServerMessage::AttachmentsResult {
+            request_id,
+            thread_id,
+            attachments,
+        } => {
+            let _ = attachments_result_tx.send(AttachmentsResultUpdate {
+                request_id,
+                thread_id,
+                attachments,
             });
         }
         ServerMessage::Result {
@@ -1996,6 +2172,8 @@ mod tests {
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -2020,6 +2198,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             frame,
         )
@@ -2061,6 +2241,8 @@ mod tests {
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -2085,6 +2267,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             start,
         )
@@ -2125,6 +2309,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             end,
         )
@@ -2161,6 +2347,8 @@ mod tests {
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let mut state = ActorState {
             stdin: None,
@@ -2183,6 +2371,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             frame,
         )
@@ -2207,6 +2397,8 @@ mod tests {
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -2231,6 +2423,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             frame,
         )
@@ -2272,6 +2466,8 @@ mod tests {
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -2296,6 +2492,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             frame,
         )
@@ -2332,6 +2530,8 @@ mod tests {
         let (thread_renamed_tx, mut thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -2356,6 +2556,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             frame,
         )
@@ -2392,6 +2594,8 @@ mod tests {
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, mut delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -2416,6 +2620,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             frame,
         )
@@ -2454,6 +2660,8 @@ mod tests {
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
         let (global_tx, mut global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -2478,6 +2686,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             frame,
         )
@@ -2560,6 +2770,8 @@ mod tests {
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, mut models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -2584,6 +2796,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             frame,
         )
@@ -2626,6 +2840,8 @@ mod tests {
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, mut models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
         let (global_tx, _global_rx) = broadcast::channel(4);
         let (result_tx, mut result_rx) = oneshot::channel();
         let mut state = ActorState {
@@ -2650,6 +2866,8 @@ mod tests {
             &thread_renamed_tx,
             &delta_tx,
             &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
             &global_tx,
             frame,
         )
@@ -2663,6 +2881,182 @@ mod tests {
         let update = models_rx.try_recv().expect("catalog fanned out");
         assert!(update.models.is_empty());
         assert_eq!(update.default, None, "a null default parses as absent");
+    }
+
+    // -----------------------------------------------------------------------
+    // Opt-in per-request hard deadline (design-doc section 9.1)
+
+    // -----------------------------------------------------------------------
+    // Media: attachment frames and the attachments history pair
+    // -----------------------------------------------------------------------
+
+    /// A live `attachment` frame fans out to the attachment channel and
+    /// leaves the pending entry strictly untouched — both correlation shapes
+    /// (request-scoped interactive push and background push with a null
+    /// `request_id`) are non-terminal by construction.
+    #[tokio::test]
+    async fn attachment_frame_fans_out_without_touching_the_lifecycle() {
+        let (status_tx, _status_rx) = broadcast::channel(4);
+        let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
+        let (background_tx, _background_rx) = broadcast::channel(4);
+        let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, mut attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
+        let (global_tx, _global_rx) = broadcast::channel(4);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        let mut state = ActorState {
+            stdin: None,
+            reaper: None,
+            pending: HashMap::new(),
+            broken_reason: None,
+        };
+        state.pending.insert("r1".to_owned(), result_tx);
+
+        let frame: ServerMessage = serde_json::from_str(
+            r#"{"type":"attachment","request_id":"r1","thread_id":42,"message_id":null,"kind":"image","mime_type":"image/png","filename":"cover.png","size":1,"source":"file","payload":"/data/media/1/42/u.png","caption":null}"#,
+        )
+        .expect("attachment frame parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &delta_tx,
+            &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
+            &global_tx,
+            frame,
+        )
+        .await;
+
+        assert!(
+            state.pending.contains_key("r1"),
+            "an attachment frame must not consume a chat request's pending entry"
+        );
+        assert!(result_rx.try_recv().is_err());
+        let update = attachment_rx.try_recv().expect("attachment fanned out");
+        assert_eq!(update.request_id.as_deref(), Some("r1"));
+        assert_eq!(update.thread_id, 42);
+        assert_eq!(update.kind, chibi_protocol::AttachmentKind::Image);
+
+        // The background shape (null request_id) rides the same channel.
+        let background: ServerMessage = serde_json::from_str(
+            r#"{"type":"attachment","request_id":null,"thread_id":7,"message_id":null,"kind":"audio","mime_type":"audio/mpeg","filename":"song.mp3","size":2,"source":"url","payload":"https://example.com/song.mp3","caption":null}"#,
+        )
+        .expect("background attachment parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &delta_tx,
+            &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
+            &global_tx,
+            background,
+        )
+        .await;
+        let update = attachment_rx.try_recv().expect("background fanned out");
+        assert_eq!(update.request_id, None);
+        assert_eq!(update.thread_id, 7);
+        assert_eq!(update.kind, chibi_protocol::AttachmentKind::Audio);
+    }
+
+    /// An `attachments_result` answer fans out to its own channel correlated
+    /// by request id, and never resolves or consumes a chat request's
+    /// lifecycle (the two id spaces can never collide by construction).
+    #[tokio::test]
+    async fn attachments_result_fans_out_without_touching_the_lifecycle() {
+        let (status_tx, _status_rx) = broadcast::channel(4);
+        let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
+        let (background_tx, _background_rx) = broadcast::channel(4);
+        let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, mut attachments_result_rx) = broadcast::channel(4);
+        let (global_tx, _global_rx) = broadcast::channel(4);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        let mut state = ActorState {
+            stdin: None,
+            reaper: None,
+            pending: HashMap::new(),
+            broken_reason: None,
+        };
+        state.pending.insert("ga1".to_owned(), result_tx);
+
+        let frame: ServerMessage = serde_json::from_str(
+            r#"{"type":"attachments_result","request_id":"ga1","thread_id":42,"attachments":[{"message_id":"m1","role":"assistant","kind":"file","mime_type":"application/pdf","filename":"r.pdf","size":9,"source":"file","payload":"/data/uploads/1/42/u","caption":null}]}"#,
+        )
+        .expect("attachments_result frame parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &delta_tx,
+            &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
+            &global_tx,
+            frame,
+        )
+        .await;
+
+        assert!(
+            state.pending.contains_key("ga1"),
+            "the history answer must not resolve any pending entry"
+        );
+        assert!(result_rx.try_recv().is_err());
+        let update = attachments_result_rx.try_recv().expect("answer fanned out");
+        assert_eq!(update.request_id, "ga1");
+        assert_eq!(update.thread_id, 42);
+        assert_eq!(update.attachments.len(), 1);
+        assert_eq!(update.attachments[0].message_id.as_deref(), Some("m1"));
+        assert_eq!(update.attachments[0].role.as_deref(), Some("assistant"));
+    }
+
+    /// `RequestArgs::attachment` registrations ride the request frame's
+    /// `attachments` field; an empty list omits the field entirely, keeping
+    /// the pre-media wire shape byte-identical.
+    #[test]
+    fn request_attachments_serialize_only_when_registered() {
+        let plain = request_message(&RequestArgs::new("r1", 1, "p"), "/w");
+        let line = serde_json::to_string(&plain).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        assert!(
+            value.get("attachments").is_none(),
+            "an attachment-less request must stay byte-identical to the pre-media shape"
+        );
+
+        let args = RequestArgs::new("r1", 1, "p").attachment(chibi_protocol::RequestAttachment {
+            path: "/data/uploads/1/1/uuid".to_owned(),
+            filename: Some("x.pdf".to_owned()),
+            mime_type: Some("application/pdf".to_owned()),
+            size: Some(123),
+        });
+        let with = request_message(&args, "/w");
+        let line = serde_json::to_string(&with).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(value["attachments"][0]["path"], "/data/uploads/1/1/uuid");
+        assert_eq!(value["attachments"][0]["filename"], "x.pdf");
     }
 
     // -----------------------------------------------------------------------

@@ -90,6 +90,7 @@ pub fn run() {
     let options = parse_launch_args(&args);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let data_dir = backend_store::resolve_root();
             // The backend hardcodes `~/chibi-bot/settings`; when the home
@@ -133,6 +134,10 @@ pub fn run() {
             commands::cancel_request,
             commands::get_cwd,
             commands::list_models,
+            commands::get_attachments,
+            commands::download_attachment,
+            commands::pick_upload_files,
+            commands::attachment_asset_uri,
             commands::shutdown_backend,
             commands::reconnect,
             commands::get_connection_state,
