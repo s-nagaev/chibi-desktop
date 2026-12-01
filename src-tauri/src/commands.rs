@@ -29,7 +29,7 @@ use tokio::sync::Mutex;
 use crate::app_settings::{self, AppSettings};
 use crate::bridge::{
     AttachmentWire, Bridge, ConnectionState, EditorContext, ModelsCatalog, ReadyInfo,
-    SendRequestSpec,
+    RequestAttachmentSpec, SendRequestSpec, wire_thread_id,
 };
 use crate::install::{InstallManager, InstallPlan, rung_from_id};
 use crate::thread_store::{self, StoreError, StoredThread, ThreadHit, ThreadMeta};
@@ -578,6 +578,7 @@ impl AppState {
                 workspace_root: None,
                 editor_context: None,
                 model: None,
+                attachments: None,
             })
             .await
             .map_err(|e| CmdError::from_bridge(self, e))?;
@@ -606,6 +607,7 @@ impl AppState {
                 workspace_root: None,
                 editor_context: None,
                 model: None,
+                attachments: None,
             })
             .await
             .map_err(|e| CmdError::from_bridge(self, e))?;
@@ -705,6 +707,7 @@ pub async fn send_request(
     workspace_root: Option<String>,
     editor_context: Option<EditorContext>,
     model: Option<String>,
+    attachments: Option<Vec<RequestAttachmentSpec>>,
 ) -> Result<SendRequestAck, CmdError> {
     let spec = SendRequestSpec {
         prompt,
@@ -712,6 +715,7 @@ pub async fn send_request(
         workspace_root,
         editor_context,
         model,
+        attachments,
     };
     state
         .bridge
@@ -1220,6 +1224,263 @@ pub fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
+// ---------------------------------------------------------------------------
+// Upload staging (composer media uploads; the desktop owns the copy, the
+// backend owns validation)
+// ---------------------------------------------------------------------------
+
+/// Storage owner id the backend uses for every IDE/desktop session:
+/// `chibi/constants.py` defines `IDE_STORAGE_ID = -(10**16)` and registers
+/// uploads under its string form, so the desktop must copy into the same
+/// `uploads/<storage_id>/<thread_id>/` directory the validator prefix-asserts.
+pub(crate) const IDE_STORAGE_ID: &str = "-10000000000000000";
+
+/// The thread-scoped uploads directory one frontend thread uuid copies into:
+/// `<backend data root>/uploads/<IDE_STORAGE_ID>/<wire thread id>/`. The
+/// backend's `validate_upload` canonicalizes registered paths against exactly
+/// this root (the wire `thread_id` is the same i64 hash the request frame
+/// carries).
+pub(crate) fn uploads_dir(root: &Path, thread_id: &str) -> PathBuf {
+    root.join("uploads")
+        .join(IDE_STORAGE_ID)
+        .join(wire_thread_id(thread_id).to_string())
+}
+
+/// The `stage_upload` / `save_describe_copy` answer: where the staged file
+/// sits and how many bytes it holds (the composer reads `size` for the kind
+/// caps and the request metadata).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedUpload {
+    pub path: String,
+    pub size: u64,
+}
+
+/// Sanitize one filename stem for the staged copy's unique name: strip path
+/// separators and control characters (the backend's `sanitize_filename`
+/// treats the original name as untrusted display metadata; here it only feeds
+/// a filesystem entry the backend renames to a uuid anyway).
+fn sanitized_stem(filename: &str) -> String {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("upload");
+    let cleaned: String = stem
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim().replace(' ', "-");
+    if trimmed.is_empty() {
+        "upload".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// Lowercase, path-safe extension of a filename (`""` when none), mirroring
+/// the backend's `_safe_suffix` shape so the staged name survives validation.
+fn sanitized_extension(filename: &str) -> String {
+    Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| {
+            let cleaned: String = s
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(15)
+                .collect::<String>()
+                .to_lowercase();
+            if cleaned.is_empty() {
+                String::new()
+            } else {
+                format!(".{cleaned}")
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// Unique destination name for one staged file: the sanitized stem plus a
+/// uuid suffix disambiguates two same-named picks in one thread directory
+/// (the backend renames each registered file to its own uuid at validation,
+/// so the name only has to stay unique until then).
+fn staged_filename(filename: &str) -> String {
+    format!(
+        "{}-{}{}",
+        sanitized_stem(filename),
+        &uuid::Uuid::new_v4().simple().to_string()[..8],
+        sanitized_extension(filename)
+    )
+}
+
+/// Copy one picked file into the thread's uploads directory (lazy
+/// `mkdir -p`): `invoke("stage_upload", { sourcePath, threadId })` answers the
+/// staged absolute path and the byte size the composer needs for the kind
+/// caps and the request metadata. The source is the user's own file (native
+/// picker output), the destination lives inside the backend uploads root the
+/// backend validator prefix-asserts.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn stage_upload(
+    source_path: String,
+    thread_id: String,
+) -> Result<StagedUpload, CmdError> {
+    let root = backend_attachment_root()?;
+    stage_upload_file(&root, &thread_id, Path::new(&source_path)).await
+}
+
+/// The copy behind `stage_upload`, separated so the pipeline stays testable
+/// without a Tauri runtime (the root is injectable).
+pub(crate) async fn stage_upload_file(
+    root: &Path,
+    thread_id: &str,
+    source: &Path,
+) -> Result<StagedUpload, CmdError> {
+    if thread_id.trim().is_empty() {
+        return Err(CmdError::new(
+            codes::INVALID_THREAD_ID,
+            "threadId must not be empty",
+        ));
+    }
+    let filename = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| CmdError::new(codes::INVALID_VALUE, "source has no usable filename"))?
+        .to_owned();
+    let destination = uploads_dir(root, thread_id).join(staged_filename(&filename));
+    let source = source.to_path_buf();
+    // Filesystem work stays off the async executor (the shell runs tokio).
+    let staged = tokio::task::spawn_blocking(move || -> std::io::Result<(PathBuf, u64)> {
+        std::fs::create_dir_all(destination.parent().expect("uploads dir has a parent"))?;
+        std::fs::copy(&source, &destination)?;
+        let size = destination.metadata()?.len();
+        Ok((destination, size))
+    })
+    .await
+    .map_err(|e| CmdError::new(codes::FAILED, format!("staging task failed: {e}")))?
+    .map_err(|e| CmdError::new(codes::IO, format!("staging failed: {e}")))?;
+    Ok(StagedUpload {
+        path: staged.0.display().to_string(),
+        size: staged.1,
+    })
+}
+
+/// Write the downscaled describe-copy the webview rendered for an oversized
+/// image into the same uploads directory: `invoke("save_describe_copy",
+/// { threadId, dataBase64, filename })` answers the copy's path and size.
+/// The bytes arrive base64-encoded (the webview cannot write files itself);
+/// the copy keeps the original's filename as metadata (its own extension is
+/// always `.jpeg`, the vision-eligible format the composer renders to).
+#[tauri::command(rename_all = "camelCase")]
+pub async fn save_describe_copy(
+    thread_id: String,
+    data_base64: String,
+    filename: String,
+) -> Result<StagedUpload, CmdError> {
+    let root = backend_attachment_root()?;
+    write_describe_copy_file(&root, &thread_id, &data_base64, &filename).await
+}
+
+/// The write behind `save_describe_copy`, separated for tests (the root is
+/// injectable).
+pub(crate) async fn write_describe_copy_file(
+    root: &Path,
+    thread_id: &str,
+    data_base64: &str,
+    filename: &str,
+) -> Result<StagedUpload, CmdError> {
+    if thread_id.trim().is_empty() {
+        return Err(CmdError::new(
+            codes::INVALID_THREAD_ID,
+            "threadId must not be empty",
+        ));
+    }
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .map_err(|e| {
+            CmdError::new(
+                codes::INVALID_VALUE,
+                format!("describe copy is not base64: {e}"),
+            )
+        })?;
+    if data.is_empty() {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            "describe copy is empty",
+        ));
+    }
+    let mut name = sanitized_stem(filename);
+    name.truncate(64);
+    let destination = uploads_dir(root, thread_id).join(format!(
+        "{name}-{}.jpeg",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    // Filesystem work stays off the async executor (the shell runs tokio).
+    let written = tokio::task::spawn_blocking(move || -> std::io::Result<(PathBuf, u64)> {
+        std::fs::create_dir_all(destination.parent().expect("uploads dir has a parent"))?;
+        std::fs::write(&destination, &data)?;
+        Ok((destination.clone(), data.len() as u64))
+    })
+    .await
+    .map_err(|e| CmdError::new(codes::FAILED, format!("describe-copy task failed: {e}")))?
+    .map_err(|e| CmdError::new(codes::IO, format!("describe copy failed: {e}")))?;
+    Ok(StagedUpload {
+        path: written.0.display().to_string(),
+        size: written.1,
+    })
+}
+
+/// Delete one staged upload the composer no longer needs (chip removed, cap
+/// rejection or a superseded draft): `invoke("discard_upload", { path })`.
+/// The path is validated against the uploads root first — the composer only
+/// ever discards files it staged itself, never arbitrary storage paths.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn discard_upload(path: String) -> Result<(), CmdError> {
+    let root = backend_attachment_root()?;
+    discard_upload_file(&root, Path::new(&path))
+}
+
+/// The delete behind `discard_upload`, separated for tests (the root is
+/// injectable). The path must be a real file inside this root's uploads
+/// storage: the composer only ever discards files it staged itself, never
+/// arbitrary storage paths. A missing file is a no-op: discarding is
+/// cleanup, and a concurrent discard must not surface as an error.
+pub(crate) fn discard_upload_file(root: &Path, path: &Path) -> Result<(), CmdError> {
+    // A missing file is a no-op: discarding is cleanup, and a concurrent
+    // discard (or an already-consumed upload) must not surface as an error.
+    // An arbitrary never-existed path resolves the same way — there is
+    // nothing to delete either way.
+    if !path.exists() {
+        return Ok(());
+    }
+    let canonical_root = root.canonicalize().map_err(|e| {
+        CmdError::new(
+            codes::IO,
+            format!("attachment storage root is not available: {e}"),
+        )
+    })?;
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| CmdError::new(codes::NOT_FOUND, format!("staged upload vanished: {e}")))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            "discard path is outside the backend attachment storage",
+        ));
+    }
+    if !canonical.starts_with(canonical_root.join("uploads").as_path()) {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            "discard path is outside the uploads storage",
+        ));
+    }
+    match std::fs::remove_file(&canonical) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CmdError::new(codes::IO, format!("discard failed: {e}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1603,5 +1864,160 @@ mod tests {
             asset_uri("/data/file-name_v2.0(1)!.png"),
             "asset://localhost/%2Fdata%2Ffile-name_v2.0(1)!.png"
         );
+    }
+    // -----------------------------------------------------------------------
+    // Upload staging (stage_upload / save_describe_copy / discard_upload)
+    // -----------------------------------------------------------------------
+
+    /// `stage_upload` copies a picked file into the thread-scoped uploads
+    /// directory (lazy `mkdir -p`), keeps a safe unique name and answers the
+    /// staged path plus the byte size the kind caps and the request metadata
+    /// need.
+    #[tokio::test]
+    async fn stage_upload_copies_into_the_thread_uploads_dir() {
+        let root = std::env::temp_dir().join(format!("chibi-stage-{}", uuid::Uuid::new_v4()));
+        let source = root.join("picks").join("screenshot.png");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, vec![0u8; 1024]).unwrap();
+
+        let staged = stage_upload_file(&root, "11111111-2222-4333-8444-555555555555", &source)
+            .await
+            .expect("staged");
+        assert_eq!(staged.size, 1024);
+        let expected_dir = uploads_dir(&root, "11111111-2222-4333-8444-555555555555");
+        let path = Path::new(&staged.path);
+        assert_eq!(path.parent().unwrap(), expected_dir);
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(std::fs::read(path).unwrap().len(), 1024);
+
+        // A second pick of the same filename never collides: unique names.
+        let second = stage_upload_file(&root, "11111111-2222-4333-8444-555555555555", &source)
+            .await
+            .expect("staged again");
+        assert_ne!(second.path, staged.path);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The staged directory mirrors the backend's layout:
+    /// `uploads/<IDE_STORAGE_ID>/<wire thread id>/` — the exact prefix
+    /// `validate_upload` asserts (storage id = the string form of
+    /// `IDE_STORAGE_ID`, thread id = the wire hash the request frame carries).
+    #[test]
+    fn uploads_dir_mirrors_the_backend_layout() {
+        let root = Path::new("/data");
+        let dir = uploads_dir(root, "11111111-2222-4333-8444-555555555555");
+        assert_eq!(
+            dir,
+            Path::new("/data/uploads/-10000000000000000")
+                .join(wire_thread_id("11111111-2222-4333-8444-555555555555").to_string())
+        );
+        assert_eq!(IDE_STORAGE_ID, "-10000000000000000");
+    }
+
+    /// An empty thread id fails staging with the typed thread-id error before
+    /// any filesystem work.
+    #[tokio::test]
+    async fn stage_upload_rejects_an_empty_thread_id() {
+        let root = std::env::temp_dir().join(format!("chibi-stage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let err = stage_upload_file(&root, "  ", &root.join("x.png"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_THREAD_ID);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `save_describe_copy` decodes the base64 payload and writes it as a
+    /// `.jpeg` entry into the same uploads directory (the vision-eligible
+    /// format the composer renders to).
+    #[tokio::test]
+    async fn save_describe_copy_writes_the_decoded_jpeg() {
+        use base64::Engine as _;
+        let root = std::env::temp_dir().join(format!("chibi-dcopy-{}", uuid::Uuid::new_v4()));
+        let payload = base64::engine::general_purpose::STANDARD.encode(b"jpeg-bytes");
+        let staged = write_describe_copy_file(
+            &root,
+            "11111111-2222-4333-8444-555555555555",
+            &payload,
+            "photo.png",
+        )
+        .await
+        .expect("written");
+        assert_eq!(staged.size, 10);
+        let path = Path::new(&staged.path);
+        assert!(path.starts_with(uploads_dir(&root, "11111111-2222-4333-8444-555555555555")));
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("jpeg"));
+        assert_eq!(std::fs::read(path).unwrap(), b"jpeg-bytes");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A non-base64 payload fails with the typed `invalid_value` error, and an
+    /// empty decoded payload is rejected too (a zero-byte describe copy would
+    /// only trip the backend's vision check).
+    #[tokio::test]
+    async fn save_describe_copy_rejects_bad_payloads() {
+        let root = std::env::temp_dir().join(format!("chibi-dcopy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let err = write_describe_copy_file(&root, "t1", "!!!not base64!!!", "photo.png")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        let empty = write_describe_copy_file(&root, "t1", "", "photo.png")
+            .await
+            .unwrap_err();
+        assert_eq!(empty.code, codes::INVALID_VALUE);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `discard_upload` deletes a staged file inside the uploads storage and
+    /// treats an already-gone file as success (concurrent discards are
+    /// cleanup, not errors).
+    #[tokio::test]
+    async fn discard_upload_removes_a_staged_file_and_tolerates_a_repeat() {
+        let root = std::env::temp_dir().join(format!("chibi-discard-{}", uuid::Uuid::new_v4()));
+        let source = root.join("picks").join("clip.mov");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"mov").unwrap();
+        let staged = stage_upload_file(&root, "thread-1", &source)
+            .await
+            .expect("staged");
+
+        discard_upload_file(&root, Path::new(&staged.path)).expect("discarded");
+        assert!(!Path::new(&staged.path).exists());
+        // A second discard is a no-op, not an error.
+        discard_upload_file(&root, Path::new(&staged.path)).expect("idempotent");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A discard outside the uploads storage (media, or outside the root
+    /// entirely) fails with the typed `invalid_value` error: the composer
+    /// never deletes files it did not stage itself.
+    #[test]
+    fn discard_upload_rejects_paths_outside_the_uploads_storage() {
+        let root = std::env::temp_dir().join(format!("chibi-discard-{}", uuid::Uuid::new_v4()));
+        let media = root.join("media").join("1").join("42");
+        std::fs::create_dir_all(&media).unwrap();
+        let media_file = media.join("agent.png");
+        std::fs::write(&media_file, b"png").unwrap();
+        let outside =
+            std::env::temp_dir().join(format!("chibi-discard-out-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, b"secret").unwrap();
+
+        assert_eq!(
+            discard_upload_file(&root, &media_file).unwrap_err().code,
+            codes::INVALID_VALUE
+        );
+        assert!(media_file.exists(), "the media file must survive");
+        assert_eq!(
+            discard_upload_file(&root, &outside_file).unwrap_err().code,
+            codes::INVALID_VALUE
+        );
+        assert!(outside_file.exists(), "the outside file must survive");
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 }

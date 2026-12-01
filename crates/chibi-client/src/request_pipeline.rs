@@ -3051,6 +3051,7 @@ mod tests {
             filename: Some("x.pdf".to_owned()),
             mime_type: Some("application/pdf".to_owned()),
             size: Some(123),
+            describe_copy: None,
         });
         let with = request_message(&args, "/w");
         let line = serde_json::to_string(&with).expect("serializes");

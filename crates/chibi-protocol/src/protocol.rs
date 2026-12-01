@@ -322,6 +322,14 @@ pub struct RequestAttachment {
     /// File size in bytes, as the desktop measured it at copy time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// Marks this entry as the downscaled describe-copy of a larger image
+    /// (media vision feature): the desktop also uploads a ≤10 MB jpeg copy
+    /// next to an oversized original, flagged with this field, so the
+    /// backend's vision path describes the copy while the original keeps
+    /// preview/lightbox. Omitted (absent = false) on ordinary uploads; a
+    /// backend that predates the flag ignores the unknown per-item field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub describe_copy: Option<bool>,
 }
 
 /// Messages the IDE writes to the backend's stdin.
@@ -1850,6 +1858,7 @@ mod tests {
                 filename: Some("x.pdf".to_owned()),
                 mime_type: Some("application/pdf".to_owned()),
                 size: Some(123),
+                describe_copy: None,
             }]),
         };
         let line = serde_json::to_string(&msg).expect("serializes");
@@ -1858,6 +1867,46 @@ mod tests {
         assert_eq!(value["attachments"][0]["filename"], "x.pdf");
         assert_eq!(value["attachments"][0]["mime_type"], "application/pdf");
         assert_eq!(value["attachments"][0]["size"], 123);
+        assert!(
+            value["attachments"][0].get("describe_copy").is_none(),
+            "an absent describe_copy flag must stay off the wire"
+        );
+    }
+
+    /// A request attachment may carry the `describe_copy` flag (media vision
+    /// feature): it serializes as a snake_case boolean and parses back, while
+    /// an ordinary upload without the flag stays byte-identical.
+    #[test]
+    fn request_attachment_describe_copy_flag_round_trips() {
+        let msg = ClientMessage::Request {
+            request_id: "r1".to_owned(),
+            thread_id: 1,
+            prompt: "p".to_owned(),
+            workspace_root: "/w".to_owned(),
+            active_file: None,
+            selection: None,
+            cursor_position: None,
+            language_id: None,
+            model: None,
+            attachments: Some(vec![RequestAttachment {
+                path: "/data/uploads/1/1/uuid.jpeg".to_owned(),
+                filename: Some("photo.png".to_owned()),
+                mime_type: Some("image/jpeg".to_owned()),
+                size: Some(4_000_000),
+                describe_copy: Some(true),
+            }]),
+        };
+        let line = serde_json::to_string(&msg).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(value["attachments"][0]["describe_copy"], true);
+        match serde_json::from_str::<ClientMessage>(&line).expect("parses back") {
+            ClientMessage::Request { attachments, .. } => {
+                let entry = &attachments.expect("attachments")[0];
+                assert_eq!(entry.describe_copy, Some(true));
+                assert_eq!(entry.path, "/data/uploads/1/1/uuid.jpeg");
+            }
+            other => panic!("expected Request, got {other:?}"),
+        }
     }
 
     /// `request.model` is optional: it stays off the wire when absent and

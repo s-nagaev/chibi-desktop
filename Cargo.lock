@@ -332,6 +332,7 @@ dependencies = [
 name = "chibi-desktop"
 version = "1.0.0"
 dependencies = [
+ "base64 0.23.1",
  "chibi-client",
  "chibi-protocol",
  "serde",

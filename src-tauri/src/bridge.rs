@@ -218,6 +218,46 @@ pub struct SendRequestSpec {
     /// model in place; the field is then omitted from the request frame.
     #[serde(default)]
     pub model: Option<String>,
+    /// User uploads registered for this turn (media capability): the files
+    /// must already sit in the backend uploads directory (the composer's
+    /// `stage_upload` copied them); the backend validates every path on
+    /// receipt. Omitted when empty, keeping the pre-media wire shape.
+    #[serde(default)]
+    pub attachments: Option<Vec<RequestAttachmentSpec>>,
+}
+
+/// Frontend's camelCase shape of one registered upload (`SendRequestSpec`
+/// `attachments` entry); mirrored one-to-one onto the protocol's
+/// `RequestAttachment` (snake_case) when the request frame is built.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestAttachmentSpec {
+    /// Absolute path of the copied upload inside the backend uploads dir.
+    pub path: String,
+    /// Original filename, kept as metadata only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    /// Known MIME type hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// File size in bytes, as the desktop measured it at copy time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Marks a downscaled describe-copy of an oversized image (media vision).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub describe_copy: Option<bool>,
+}
+
+impl From<RequestAttachmentSpec> for chibi_protocol::RequestAttachment {
+    fn from(spec: RequestAttachmentSpec) -> Self {
+        Self {
+            path: spec.path,
+            filename: spec.filename,
+            mime_type: spec.mime_type,
+            size: spec.size,
+            describe_copy: spec.describe_copy,
+        }
+    }
 }
 
 /// Optional editor context attached to a request (validated client-side;
@@ -714,7 +754,9 @@ pub struct Bridge {
 /// link-lost notice from the live disconnect pump).
 enum BridgeCommand {
     Send {
-        spec: SendRequestSpec,
+        /// Boxed: `SendRequestSpec` grew an attachments list and the command
+        /// enum must not balloon the small control variants with it.
+        spec: Box<SendRequestSpec>,
         /// Opt-in per-request hard deadline (section 9.1); `None` = no deadline.
         deadline: Option<Duration>,
         reply: oneshot::Sender<Result<String, String>>,
@@ -811,7 +853,7 @@ impl Bridge {
         deadline: Option<Duration>,
     ) -> Result<String, String> {
         self.roundtrip(|reply| BridgeCommand::Send {
-            spec,
+            spec: Box::new(spec),
             deadline,
             reply,
         })
@@ -1208,6 +1250,7 @@ impl Actor {
             workspace_root,
             editor_context,
             model,
+            attachments,
         } = spec;
         if prompt.trim().is_empty() {
             let _ = reply.send(Err("prompt must not be empty".to_owned()));
@@ -1256,6 +1299,9 @@ impl Actor {
                         RequestArgs::new(request_id.clone(), wire_thread_id(&thread_id), prompt);
                     if let Some(selected) = model {
                         args = args.model(selected);
+                    }
+                    for spec in attachments.into_iter().flatten() {
+                        args = args.attachment(chibi_protocol::RequestAttachment::from(spec));
                     }
                     if let Some(ctx) = editor_context {
                         if let Some(file) = ctx.active_file {
@@ -1589,7 +1635,7 @@ async fn run_actor(mut actor: Actor) {
                 deadline,
                 reply,
             } => {
-                actor.handle_send(spec, deadline, reply).await;
+                actor.handle_send(*spec, deadline, reply).await;
             }
             BridgeCommand::Cancel { request_id, reply } => {
                 actor.handle_cancel(request_id, reply).await;
@@ -2429,6 +2475,54 @@ mod tests {
             minimal.model.is_none(),
             "no model selection means the thread's own model"
         );
+        assert!(
+            minimal.attachments.is_none(),
+            "no attachments keeps the pre-media invoke shape"
+        );
+    }
+
+    /// The composer's staged uploads ride the same flat invoke shape as an
+    /// optional `attachments` list: camelCase per-entry keys, the
+    /// `describeCopy` flag included, and the minimal shape omits the field.
+    #[test]
+    fn send_request_spec_accepts_attachments_with_the_describe_copy_flag() {
+        let spec: SendRequestSpec = serde_json::from_value(json!({
+            "prompt": "see the screenshot",
+            "threadId": "t",
+            "attachments": [
+                {
+                    "path": "/Users/dev/chibi-bot/data/uploads/-10000000000000000/42/photo-abc.png",
+                    "filename": "photo.png",
+                    "mimeType": "image/png",
+                    "size": 15_728_640
+                },
+                {
+                    "path": "/Users/dev/chibi-bot/data/uploads/-10000000000000000/42/photo-def.jpeg",
+                    "filename": "photo.png",
+                    "mimeType": "image/jpeg",
+                    "size": 4_000_000,
+                    "describeCopy": true
+                }
+            ]
+        }))
+        .expect("invoke shape with attachments deserializes");
+        let entries = spec.attachments.expect("attachments");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0].path,
+            "/Users/dev/chibi-bot/data/uploads/-10000000000000000/42/photo-abc.png"
+        );
+        assert_eq!(entries[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(entries[0].size, Some(15_728_640));
+        assert_eq!(entries[0].describe_copy, None);
+        assert_eq!(entries[1].describe_copy, Some(true));
+
+        // The registration maps onto the protocol's snake_case wire entry.
+        let wire = chibi_protocol::RequestAttachment::from(entries[1].clone());
+        let line = serde_json::to_string(&wire).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(value["describe_copy"], true);
+        assert_eq!(value["mime_type"], "image/jpeg");
     }
 
     /// The model selector's value is part of the same flat invoke shape, and
