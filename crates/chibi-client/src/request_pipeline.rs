@@ -147,7 +147,9 @@ pub struct AgentEventUpdate {
 /// request's final-outcome receiver. `args` (start only), `ok` (end only) and
 /// `result_preview` (end only) are carried verbatim; the backend already
 /// capped `args`/`result_preview` at 2000 chars (`args` may be the explicit
-/// `{"_truncated": true}` marker).
+/// `{"_truncated": true}` marker). `subagent_name` labels a delegation tool
+/// call's subagent row for the UI; absent (`None`) on frames from a backend
+/// that predates the field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolEventUpdate {
     pub request_id: String,
@@ -156,6 +158,7 @@ pub struct ToolEventUpdate {
     pub args: Option<serde_json::Value>,
     pub ok: Option<bool>,
     pub result_preview: Option<String>,
+    pub subagent_name: Option<String>,
 }
 
 /// Out-of-band continuation answer delivered from a `message` frame (opt-in
@@ -1420,6 +1423,7 @@ async fn dispatch_frame(
             args,
             ok,
             result_preview,
+            subagent_name,
         } => {
             let _ = tool_tx.send(ToolEventUpdate {
                 request_id,
@@ -1428,6 +1432,7 @@ async fn dispatch_frame(
                 args,
                 ok,
                 result_preview,
+                subagent_name,
             });
         }
         // Out-of-band continuation answer: fan out to the background-message
@@ -2102,6 +2107,7 @@ mod tests {
                 args: Some(serde_json::json!({ "file_path": "/tmp/notes.md" })),
                 ok: None,
                 result_preview: None,
+                subagent_name: None,
             }
         );
 
@@ -2137,6 +2143,7 @@ mod tests {
                 args: None,
                 ok: Some(true),
                 result_preview: Some("done".to_owned()),
+                subagent_name: None,
             }
         );
     }

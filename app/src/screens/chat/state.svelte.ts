@@ -57,8 +57,9 @@ export interface ChatMessage {
   thoughts?: string;
   /**
    * Foreground tool calls of this turn (`tool_event` start/end), in arrival
-   * order. Turn-scoped live state: never persisted (gated on the bridge's
-   * `toolEvents` opt-in).
+   * order. Persisted with the thread snapshot (gated on the bridge's
+   * `toolEvents` opt-in), so they survive a chat switch, a reopen and an
+   * app restart.
    */
   toolCalls?: ToolCall[];
 }
@@ -83,20 +84,78 @@ export interface SubagentRow {
    * backend that omits the field, in which case the name is the only key.
    */
   id?: string;
+  /**
+   * Primary display line: the delegation call's `subagent_name` when the
+   * backend labeled it, otherwise the delegated model (the honest fallback
+   * the `agent_event` frame always carries).
+   */
   name: string;
-  state: 'running' | 'done';
+  /** The delegated model (the secondary line); null when not enriched. */
+  model: string | null;
+  state: 'running' | 'done' | 'error';
+  /** Short failure reason from the delegation's `end` frame, error rows only. */
+  error?: string;
+  /** When the row last entered `running` (epoch ms); drives the live timer. */
+  startedAt?: number;
 }
 
 export interface SubagentSummary {
   running: number;
   done: number;
-  queued: number;
+  error: number;
+}
+
+/**
+ * One thread's subagent panel record: the rows plus the turn-scoped counters
+ * and the pending delegation FIFO. The open thread's record lives in the
+ * reactive `subagentPanel`; a background thread's is stashed in
+ * `liveSubagentPanels` while its activity is still live (see
+ * `retainLiveTurn`), so in-flight rows survive chat switches in both
+ * directions.
+ */
+interface SubagentPanelState {
+  rows: SubagentRow[];
+  /** Finished subagents of the turn; survives row eviction. */
+  done: number;
+  /** Failed subagents of the turn; survives row eviction. */
+  error: number;
+  pendingDelegations: DelegateMeta[];
+}
+
+function freshSubagentPanel(): SubagentPanelState {
+  return { rows: [], done: 0, error: 0, pendingDelegations: [] };
+}
+
+/**
+ * Delegation metadata stripped from a `delegate_task` `tool_event` frame: the
+ * optional human-readable subagent label and the delegated model parsed from
+ * the call args (`provider_and_model`, falling back to the legacy pair).
+ */
+interface DelegateMeta {
+  subagentName: string | null;
+  model: string | null;
 }
 
 interface PendingEntry {
   requestId: string;
   messageId: string;
   prompt: string;
+  /** The thread the request belongs to; events are routed by it. */
+  threadId: string;
+}
+
+/**
+ * A thread switch must not kill a running turn: the streaming messages are
+ * not in the persisted snapshot (`save` filters them), so the switch stashes
+ * the conversation here, keyed by thread id, and the in-flight request
+ * correlation stays in `pending`, still routed by `PendingEntry.threadId`.
+ * Without this, every delta, tool event and the terminal frame of a
+ * background turn miss their message and the answer never arrives.
+ */
+interface LiveTurn {
+  messages: ChatMessage[];
+  /** A background terminal (or a lost connection) still needs persisting. */
+  needsPersist: boolean;
 }
 
 function newId(): string {
@@ -123,6 +182,46 @@ const FORK_TIMEOUT_MESSAGE =
  * corrupts the summary.
  */
 const MAX_SUBAGENT_ROWS = 20;
+
+/** The tool whose calls the subagents panel attributes rows to. */
+const DELEGATE_TOOL = 'delegate_task';
+
+/** `DelegateMeta` for a call the backend sent no parsable metadata for. */
+const UNLABELED_DELEGATION: DelegateMeta = { subagentName: null, model: null };
+
+/**
+ * Parse a delegation call's args: the model from `provider_and_model`
+ * (`"provider/model"`, case preserved as sent) with the legacy
+ * `provider_name`/`model_name` pair as fallback, plus the frame's optional
+ * `subagentName` label. A truncated args marker or absent fields yield nulls
+ * — the row then falls back to the `agent_event` model label.
+ */
+function parseDelegateArgs(args: unknown, subagentName: string | null | undefined): DelegateMeta {
+  let model: string | null = null;
+  if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+    const record = args as Record<string, unknown>;
+    const merged = typeof record.provider_and_model === 'string' ? record.provider_and_model.trim() : '';
+    if (merged !== '') {
+      const slash = merged.indexOf('/');
+      model = slash === -1 ? merged : merged.slice(slash + 1).trim() || merged;
+    } else {
+      const legacy = typeof record.model_name === 'string' ? record.model_name.trim() : '';
+      if (legacy !== '') model = legacy;
+    }
+  }
+  const name = subagentName?.trim() ?? '';
+  return { subagentName: name === '' ? null : name, model };
+}
+
+/** First non-empty line of a failure preview, capped for a row subtitle. */
+function shortErrorReason(preview: string | null | undefined): string | undefined {
+  const line = preview
+    ?.split('\n')
+    .map((l) => l.trim())
+    .find((l) => l !== '');
+  if (line === undefined || line === '') return undefined;
+  return line.length > 120 ? `${line.slice(0, 117)}…` : line;
+}
 
 export class ChatState {
   threadId = $state('');
@@ -174,11 +273,13 @@ export class ChatState {
   // the ready info): when the gate is off the listener is never attached and
   // the rows stay empty, so the feature is fully inert.
   subagentsEnabled = $state(false);
-  subagentRows = $state<SubagentRow[]>([]);
-  private subagentTotal = 0;
-  private subagentStarted = 0;
-  /** Finished subagents of the current turn; survives row eviction. */
-  private subagentDone = 0;
+  /**
+   * The open thread's panel record (see `SubagentPanelState`). Turn-scoped:
+   * a switch away stashes it in `liveSubagentPanels` while the activity is
+   * still live, and `adoptThread` restores the stash on the way back, so
+   * in-flight rows survive chat switches exactly like the retained live turn.
+   */
+  private subagentPanel = $state<SubagentPanelState>(freshSubagentPanel());
 
   // Tool-call visibility (§8.2): gated on `capabilities.toolEvents` exactly
   // like the subagent panel, so a backend that never emits `tool_event` keeps
@@ -196,6 +297,46 @@ export class ChatState {
   private orphanDeltas = new Map<string, string[]>();
   /** Tool events that raced ahead of the `send_request` ack. */
   private orphanToolEvents = new Map<string, ToolEventEvent[]>();
+  /**
+   * Request-to-message correlation that outlives the pending entry. Tool
+   * events can arrive when the request is no longer in `pending`: the
+   * terminal frame was processed first (the bridge pumps `tool_event` and
+   * `result` through separate tasks, so a lagged tool frame lands after
+   * its result), or a newer send superseded the request. Without this map
+   * such an event parks forever: the call never renders (a reordered
+   * `start` erases the bubble) or stays stuck on `running` (a reordered
+   * `end` erases the outcome), and the snapshot persists that wrong state.
+   * Bounded FIFO: the oldest correlation is dropped at the cap.
+   */
+  private requestMessages = new Map<string, string>();
+  /** Correlation cap (requests whose tool events can still be reattached). */
+  private static readonly REQUEST_MESSAGE_LIMIT = 200;
+  /**
+   * Live turns retained across chat switches, keyed by thread id (see
+   * `LiveTurn`). Owned by `retainLiveTurn` / `openThread` /
+   * `persistBackgroundTurn`. Plain bookkeeping: the reactive projection the
+   * sidebar reads is `backgroundStreaming`.
+   */
+  private liveTurns = new Map<string, LiveTurn>();
+  /**
+   * Subagent panel records stashed by `retainLiveTurn`, keyed by thread id:
+   * a background thread's rows keep receiving `agent_event` and delegation
+   * frames (routed through `resolveSubagentPanel`) and are restored by
+   * `adoptThread` when the thread reopens. `maybeDropBackgroundPanel`
+   * retires a stash once nothing about it is live anymore; finished rows of
+   * a settled turn come from the thread history instead. Reactive: the
+   * sidebar's `workingStatus` reads the stashes to keep a "working" ring on
+   * a thread whose only activity is still-running background subagents.
+   */
+  private liveSubagentPanels = $state(new Map<string, SubagentPanelState>());
+  /**
+   * Reactive projection of `liveTurns` for the sidebar's working ring: the
+   * ids of background threads whose retained turn still streams. An array
+   * (not a Map) because rows read membership per id and array reads track
+   * reliably across add and remove. Maintained at the same transitions that
+   * own the stash.
+   */
+  private backgroundStreaming = $state<string[]>([]);
   private unlisten: (() => void)[] = [];
   /** The live `agent_event` subscription, present only while gated on. */
   private agentEventUnlisten: (() => void) | null = null;
@@ -257,14 +398,19 @@ export class ChatState {
     return this.pending.size;
   }
 
+  /** The open thread's panel rows (read-only view for components and tests). */
+  get subagentRows(): SubagentRow[] {
+    return this.subagentPanel.rows;
+  }
+
   get subagentSummary(): SubagentSummary {
-    const running = this.subagentRows.filter((r) => r.state === 'running').length;
+    const running = this.subagentPanel.rows.filter((r) => r.state === 'running').length;
     return {
       running,
-      // A counter, not a row filter: the bounded list may evict finished
-      // rows, and the count must still be honest afterwards.
-      done: this.subagentDone,
-      queued: Math.max(0, this.subagentTotal - this.subagentStarted),
+      // Counters, not row filters: the bounded list may evict finished rows,
+      // and the counts must still be honest afterwards.
+      done: this.subagentPanel.done,
+      error: this.subagentPanel.error,
     };
   }
 
@@ -329,6 +475,7 @@ export class ChatState {
   // ------------------------------------------------------------------
 
   newThread(): void {
+    this.retainLiveTurn();
     this.threadId = newId();
     this.threadCreatedAt = Date.now();
     this.messages = [];
@@ -337,7 +484,7 @@ export class ChatState {
     this.titleOverride = null;
     this.groupOverride = null;
     this.lastUsage = null;
-    this.resetRequestState();
+    this.adoptThread();
     // A fresh chat preselects the account default (roadmap item 4) unless the
     // catalog has not arrived yet — `preselectDefault` also runs when it does.
     this.defaultApplied = false;
@@ -345,10 +492,9 @@ export class ChatState {
   }
 
   async openThread(id: string): Promise<void> {
+    this.retainLiveTurn();
     const stored = await threads.load(id);
-    this.threadId = stored.id;
-    this.threadCreatedAt = stored.createdAt ?? Date.now();
-    this.messages = stored.messages.map((m) => ({
+    const rehydrated: ChatMessage[] = stored.messages.map((m) => ({
       id: m.id,
       role: m.role === 'user' ? 'user' : 'assistant',
       content: m.content,
@@ -357,7 +503,34 @@ export class ChatState {
       streaming: false,
       lost: false,
       thoughts: m.thoughts ?? undefined,
+      toolCalls: m.toolCalls?.length
+        ? m.toolCalls.map((call) => ({
+            id: call.id,
+            name: call.name,
+            args: call.args ?? undefined,
+            ok: call.ok ?? undefined,
+            resultPreview: call.resultPreview ?? undefined,
+            running: call.running ?? false,
+          }))
+        : undefined,
     }));
+    // A turn that ran (or is still running) while this thread was in the
+    // background carries messages the snapshot has never seen: splice them
+    // back in, in arrival order, before the view adopts the list.
+    const retained = this.liveTurns.get(id);
+    if (retained) {
+      const known = new Set(rehydrated.map((m) => m.id));
+      for (const message of retained.messages) {
+        if (!known.has(message.id)) rehydrated.push(message);
+      }
+      this.liveTurns.delete(id);
+      // The stash is consumed: the thread is open now, its status comes from
+      // the live message list (the streaming flag rides the messages).
+      this.markBackgroundStreaming(id, false);
+    }
+    this.threadId = stored.id;
+    this.threadCreatedAt = stored.createdAt ?? Date.now();
+    this.messages = rehydrated;
     this.model = stored.lastModel ?? undefined;
     this.cwd = null;
     // An existing thread keeps its stored model (including "none"): the
@@ -373,7 +546,11 @@ export class ChatState {
           contextWindow: storedUsage.contextWindow ?? undefined,
         }
       : null;
-    this.resetRequestState();
+    this.adoptThread();
+    // A restored background message may have completed after the last
+    // successful save: snapshot it right away instead of waiting for the
+    // next turn.
+    if (retained?.messages.some((m) => !m.streaming)) void this.save();
     // The stored title is the persisted view of the override (the getter
     // prefers it), so restoring it keeps backend renames across restarts.
     // A rename event that has not landed in the store yet is already visible
@@ -492,7 +669,9 @@ export class ChatState {
     const assistantRef = this.messages[this.messages.length - 1];
     this.lostCount = 0;
     this.lostPrompt = null;
-    this.resetRequestState();
+    // A new send supersedes this thread's earlier in-flight requests; other
+    // threads' live turns are untouched.
+    this.dropThreadRequests(this.threadId);
     this.inFlight = true;
     await this.save();
 
@@ -518,7 +697,9 @@ export class ChatState {
       requestId: ack.requestId,
       messageId: assistantRef.id,
       prompt: text,
+      threadId: this.threadId,
     });
+    this.trackRequestMessage(ack.requestId, assistantRef.id);
     // Deltas that arrived before the ack resolve.
     const early = this.orphanDeltas.get(ack.requestId);
     if (early) {
@@ -533,9 +714,9 @@ export class ChatState {
     }
   }
 
-  /** `esc to interrupt`: targeted cancel of the newest in-flight request. */
+  /** `esc to interrupt`: targeted cancel of the newest in-flight request of the open thread. */
   async cancel(): Promise<void> {
-    const entries = [...this.pending.values()];
+    const entries = [...this.pending.values()].filter((e) => e.threadId === this.threadId);
     const last = entries[entries.length - 1];
     if (!last) return;
     try {
@@ -557,8 +738,11 @@ export class ChatState {
   /**
    * User-initiated rename of the open thread (sidebar context menu): set the
    * override, patch the sidebar entry in place and persist via the regular
-   * snapshot. Accepted for v1: a later agent-side `backend://thread_renamed`
-   * for the same open thread still overrides this user rename.
+   * snapshot. The name is also pushed to the backend (fire-and-forget,
+   * best-effort): the first request of a session echoes the backend's stored
+   * name, so a rename that only lands locally would be reverted by it.
+   * Accepted for v1: a later agent-side `backend://thread_renamed` for the
+   * same open thread still overrides this user rename.
    */
   async rename(newTitle: string): Promise<void> {
     const title = newTitle.trim();
@@ -566,6 +750,7 @@ export class ChatState {
     this.titleOverride = title;
     threads.applyRename(this.threadId, title);
     await this.save();
+    void threads.persistBackendRename(this.threadId, title);
   }
 
   /**
@@ -630,6 +815,10 @@ export class ChatState {
         return;
       }
       const forkedId = newId();
+      // The fork carries a human-readable name (the same title the local
+      // snapshot gets): the backend registers it at clone time, so the
+      // stored name never degrades to the numeric wire id placeholder.
+      const forkTitle = `Fork of ${stored.title === '' ? 'New chat' : stored.title}`;
       // Subscribe before the invoke (the bridge arms its models wait the
       // same way, bridge.rs:1244): the destination id is minted here, so
       // the terminal frame is correlated by thread id and a frame emitted
@@ -639,6 +828,7 @@ export class ChatState {
         await this.client.invoke('fork_thread', {
           sourceThreadId: source,
           newThreadId: forkedId,
+          name: forkTitle,
         });
       } catch (err) {
         wait.cancel();
@@ -654,7 +844,7 @@ export class ChatState {
         await threads.save({
           ...stored,
           id: forkedId,
-          title: `Fork of ${stored.title === '' ? 'New chat' : stored.title}`,
+          title: forkTitle,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         });
@@ -739,9 +929,159 @@ export class ChatState {
   private entry(requestId: string): { entry: PendingEntry; message: ChatMessage } | null {
     const entry = this.pending.get(requestId);
     if (!entry) return null;
-    const message = this.messages.find((m) => m.id === entry.messageId);
+    // The open thread's messages live in the reactive array: resolve through
+    // it so mutations re-render. A background turn's messages are retained in
+    // the live-turn stash; mutating them there is enough (restored on open).
+    const retained = this.liveTurns.get(entry.threadId);
+    const message =
+      this.messages.find((m) => m.id === entry.messageId) ??
+      retained?.messages.find((m) => m.id === entry.messageId);
     if (!message) return null;
     return { entry, message };
+  }
+
+  /**
+   * Keep the outgoing thread's live turn alive across a switch (see
+   * `LiveTurn`). Without a live request, an older stash is either fully
+   * persisted (a successful background save deletes it) or superseded; only a
+   * failed background save (`needsPersist`) is worth keeping.
+   */
+  private retainLiveTurn(): void {
+    const id = this.threadId;
+    if (id === '') return;
+    const live = [...this.pending.values()].some((e) => e.threadId === id);
+    // Stash the subagent panel with the turn: the rows are turn-scoped, and
+    // background `agent_event` and delegation frames keep updating the
+    // stashed copy until the thread reopens (`adoptThread`) or the activity
+    // retires (`maybeDropBackgroundPanel`).
+    const panel = this.subagentPanel;
+    const panelLive =
+      panel.rows.some((r) => r.state === 'running') || panel.pendingDelegations.length > 0;
+    if (live || panelLive) {
+      this.liveSubagentPanels.set(id, {
+        rows: [...panel.rows],
+        done: panel.done,
+        error: panel.error,
+        pendingDelegations: [...panel.pendingDelegations],
+      });
+    } else {
+      this.liveSubagentPanels.delete(id);
+    }
+    if (live) {
+      const messages = [...this.messages];
+      this.liveTurns.set(id, { messages, needsPersist: false });
+      this.markBackgroundStreaming(id, messages.some((m) => m.streaming));
+      return;
+    }
+    const existing = this.liveTurns.get(id);
+    if (!existing || !existing.needsPersist) this.liveTurns.delete(id);
+    // No live request: whatever the stash held, nothing streams anymore.
+    this.markBackgroundStreaming(id, false);
+  }
+
+  /**
+   * Per-view reset on a thread switch: restore the incoming thread's stashed
+   * subagent panel if its activity is still live, otherwise start from an
+   * empty panel (finished subagents render from the thread history).
+   * In-flight turns of other threads keep running (their pending correlation
+   * and retained messages stay); `syncInFlight` recomputes the flag for the
+   * newly open thread.
+   */
+  private adoptThread(): void {
+    const stashed = this.liveSubagentPanels.get(this.threadId);
+    this.subagentPanel = stashed ?? freshSubagentPanel();
+    this.liveSubagentPanels.delete(this.threadId);
+    this.syncInFlight();
+  }
+
+  /**
+   * The panel record a frame belongs to: the open thread's reactive record,
+   * or the background thread's stash (created on demand, so a subagent that
+   * spawns or finishes while its thread is in the background still has rows
+   * to show when the thread reopens).
+   */
+  private resolveSubagentPanel(threadId: string): SubagentPanelState {
+    if (threadId === this.threadId) return this.subagentPanel;
+    let panel = this.liveSubagentPanels.get(threadId);
+    if (!panel) {
+      panel = freshSubagentPanel();
+      this.liveSubagentPanels.set(threadId, panel);
+    }
+    return panel;
+  }
+
+  /**
+   * Retire a background thread's stash once nothing about it is live anymore:
+   * no rows, no parked delegation metadata, no pending request and no running
+   * row. Finished rows of a settled turn render from the thread history, so
+   * keeping their stash would only resurrect stale pills on the next open.
+   */
+  private maybeDropBackgroundPanel(threadId: string): void {
+    if (threadId === this.threadId) return;
+    const panel = this.liveSubagentPanels.get(threadId);
+    if (!panel) return;
+    if (panel.rows.length === 0 && panel.pendingDelegations.length === 0) {
+      this.liveSubagentPanels.delete(threadId);
+      return;
+    }
+    const live = [...this.pending.values()].some((e) => e.threadId === threadId);
+    const running = panel.rows.some((r) => r.state === 'running');
+    if (!live && !running) this.liveSubagentPanels.delete(threadId);
+  }
+
+  /**
+   * Drop one thread's request bookkeeping. A new send in the same thread
+   * supersedes its earlier in-flight requests (the pre-send reset); a thread
+   * switch must NOT (see `retainLiveTurn`).
+   */
+  private dropThreadRequests(threadId: string): void {
+    for (const [requestId, entry] of [...this.pending]) {
+      if (entry.threadId !== threadId) continue;
+      this.pending.delete(requestId);
+      this.orphanDeltas.delete(requestId);
+      this.orphanToolEvents.delete(requestId);
+    }
+    this.syncInFlight();
+  }
+
+  /**
+   * Persist a finished turn of a background (not open) thread: the regular
+   * `save()` snapshots the open thread only, so a turn that completed while
+   * its thread was in the background needs this load-merge-save round trip
+   * (like `renameStored`). The retained messages stay stashed until the save
+   * succeeds, so a failed round trip still restores them on the next open.
+   */
+  private async persistBackgroundTurn(threadId: string): Promise<void> {
+    const retained = this.liveTurns.get(threadId);
+    if (!retained) return;
+    const finished = retained.messages.filter((m) => !m.streaming);
+    if (finished.length === 0) return;
+    try {
+      const stored = await threads.load(threadId);
+      // Opened meanwhile: the regular save owns the snapshot now.
+      if (this.threadId === threadId) return;
+      // The retained copies are the live truth for their turns: overlay them
+      // onto the stored list by id, so a late tool-call outcome that landed
+      // after the previous save replaces the stale stored entry, while new
+      // messages append in arrival order.
+      const merged = new Map(stored.messages.map((m) => [m.id, m]));
+      for (const m of finished) merged.set(m.id, this.toStoredMessage(m));
+      await threads.save({
+        ...stored,
+        messages: [...merged.values()],
+        updatedAt: Date.now(),
+      });
+      // A re-switch replaced the stash with a fresh record: leave that one.
+      // A still-pending request of the thread keeps the stash too: its deltas
+      // resolve through the retained messages, and the terminal frame
+      // persists the rest (a dropped stash here would strand them).
+      const stillLive = [...this.pending.values()].some((e) => e.threadId === threadId);
+      if (!stillLive && this.threadId !== threadId && this.liveTurns.get(threadId) === retained) {
+        this.liveTurns.delete(threadId);
+      }
+    } catch {
+      retained.needsPersist = true;
+    }
   }
 
   private onStatus(event: { requestId: string; threadId: string; state: string }): void {
@@ -750,9 +1090,11 @@ export class ChatState {
   }
 
   private onDelta(event: { requestId: string; threadId: string; text: string }): void {
-    if (event.threadId !== this.threadId) return;
     const found = this.entry(event.requestId);
     if (!found) {
+      // Unknown traffic from another thread is not ours to keep; only the
+      // open thread's racing deltas are parked for the ack flush.
+      if (event.threadId !== this.threadId) return;
       const stash = this.orphanDeltas.get(event.requestId) ?? [];
       stash.push(event.text);
       this.orphanDeltas.set(event.requestId, stash);
@@ -769,19 +1111,33 @@ export class ChatState {
     usage?: UsageWire;
     thoughts?: string;
   }): void {
-    if (event.threadId !== this.threadId) return;
     const found = this.entry(event.requestId);
     if (!found) return;
-    found.message.content = event.content;
-    found.message.model = event.model;
+    const { entry, message } = found;
+    message.content = event.content;
+    message.model = event.model;
     // Terminal-only: thoughts never stream, they arrive whole with the result.
-    found.message.thoughts = event.thoughts;
+    message.thoughts = event.thoughts;
     // The result frame names the model the backend actually ran, which is the
     // id the selector shows: keep the single id space (and `lastModel`) in it.
-    if (event.model !== undefined) this.model = event.model;
-    found.message.streaming = false;
+    // A background turn's model never touches the open thread's selector.
+    if (event.model !== undefined && entry.threadId === this.threadId) this.model = event.model;
+    message.streaming = false;
     this.pending.delete(event.requestId);
     this.syncInFlight();
+    if (entry.threadId !== this.threadId) {
+      // The turn finished while its thread was in the background: persist it
+      // there (the regular save below snapshots the open thread only). Its
+      // panel stash goes too, unless subagents still report (their events
+      // keep updating the stashed rows until the zero-active retire).
+      this.markBackgroundStreaming(entry.threadId, false);
+      const panel = this.liveSubagentPanels.get(entry.threadId);
+      if (panel && panel.rows.every((r) => r.state !== 'running')) {
+        this.liveSubagentPanels.delete(entry.threadId);
+      }
+      void this.persistBackgroundTurn(entry.threadId);
+      return;
+    }
     if (event.usage) this.lastUsage = event.usage;
     // Turn completion (researched backend semantics): the backend seals the
     // request state right before writing the result frame. Activity that
@@ -789,11 +1145,8 @@ export class ChatState {
     // result keep reporting (the backend still accepts their events), and
     // its authoritative zero-active finished retires them. The next turn's
     // send (or a thread switch) resets whatever remains.
-    if (this.subagentRows.every((r) => r.state === 'done')) {
-      this.subagentRows = [];
-      this.subagentTotal = 0;
-      this.subagentStarted = 0;
-      this.subagentDone = 0;
+    if (this.subagentPanel.rows.every((r) => r.state !== 'running')) {
+      this.subagentPanel = freshSubagentPanel();
     }
     void this.save();
   }
@@ -804,14 +1157,19 @@ export class ChatState {
     code: string;
     message: string;
   }): void {
-    if (event.threadId !== this.threadId) return;
     const found = this.entry(event.requestId);
     if (!found) return;
-    found.message.error = { code: event.code, message: event.message };
-    found.message.streaming = false;
+    const { entry, message } = found;
+    message.error = { code: event.code, message: event.message };
+    message.streaming = false;
     this.pending.delete(event.requestId);
     this.syncInFlight();
-    void this.save();
+    if (entry.threadId === this.threadId) {
+      void this.save();
+    } else {
+      this.markBackgroundStreaming(entry.threadId, false);
+      void this.persistBackgroundTurn(entry.threadId);
+    }
   }
 
   private onBackgroundMessage(event: {
@@ -820,7 +1178,32 @@ export class ChatState {
     model?: string;
     thoughts?: string;
   }): void {
-    if (event.threadId !== undefined && event.threadId !== this.threadId) return;
+    if (event.threadId !== undefined && event.threadId !== this.threadId) {
+      // A background continuation completed while its thread was not focused:
+      // park the answer on that thread's live turn and persist it there (Bug
+      // C). Without this the frame is dropped outright: the answer never
+      // renders on switch-back and the sidebar never flags the row unread
+      // (the unread marker rides the same save-grows-messageCount mechanism
+      // as normal messages).
+      const message: ChatMessage = {
+        id: newId(),
+        role: 'assistant',
+        content: event.content,
+        createdAt: Date.now(),
+        model: event.model,
+        streaming: false,
+        lost: false,
+        thoughts: event.thoughts,
+      };
+      const retained = this.liveTurns.get(event.threadId);
+      if (retained) {
+        retained.messages.push(message);
+      } else {
+        this.liveTurns.set(event.threadId, { messages: [message], needsPersist: false });
+      }
+      void this.persistBackgroundTurn(event.threadId);
+      return;
+    }
     this.messages.push({
       id: newId(),
       role: 'assistant',
@@ -835,52 +1218,91 @@ export class ChatState {
   }
 
   private onAgentEvent(event: AgentEventEvent): void {
-    if (event.threadId !== this.threadId) return;
+    // Frames are routed by thread, not gated on the open one: a background
+    // thread's events update its stashed panel (see `resolveSubagentPanel`),
+    // which is what keeps in-flight rows alive across a chat switch.
+    const panel = this.resolveSubagentPanel(event.threadId);
     // The backend's force-emitted zero-active `finished` (name omitted) is
     // the authoritative retire signal: it closes out a turn's background
     // subagent activity after the result frame sealed the request (the
     // Python stdio runner emits it with name=None, force=True).
     if (event.name === undefined && event.active === 0) {
-      this.retireAllRunningRows();
+      this.retireAllRunningRows(panel);
+      this.maybeDropBackgroundPanel(event.threadId);
       return;
     }
     const name = event.name ?? 'subagent';
     if (event.event === 'started') {
-      this.subagentStarted++;
-      this.subagentTotal = event.total ?? this.subagentTotal;
-      this.startSubagentRow(event.id, name);
+      this.startSubagentRow(panel, event.id, name, this.takeDelegation(panel, name));
       return;
     }
     if (event.event === 'finished') {
-      this.finishSubagentRow(event.id, name);
+      this.finishSubagentRow(panel, event.id, name);
       // A zero-active finished retires every row still running.
-      if (event.active === 0) this.retireAllRunningRows();
+      if (event.active === 0) this.retireAllRunningRows(panel);
+      this.maybeDropBackgroundPanel(event.threadId);
     }
+  }
+
+  /**
+   * Consume the oldest pending delegation metadata, preferring an entry whose
+   * parsed model matches the spawning `agent_event` label (the backend names
+   * the label after the delegated model, so a mismatch means the FIFO got
+   * out of order and the oldest entry is the safer pick).
+   */
+  private takeDelegation(panel: SubagentPanelState, model: string): DelegateMeta {
+    if (panel.pendingDelegations.length === 0) return UNLABELED_DELEGATION;
+    const index = panel.pendingDelegations.findIndex(
+      (m) => m.model !== null && m.model.toLowerCase() === model.toLowerCase(),
+    );
+    const [meta] =
+      index === -1
+        ? panel.pendingDelegations.splice(0, 1)
+        : panel.pendingDelegations.splice(index, 1);
+    return meta;
   }
 
   /**
    * One row per `started`. With the per-instance `id` (task-2 backends) the
    * row is keyed by it, so two same-named concurrent subagents stay distinct;
    * without one (older backends) the name is the only key available and a
-   * repeat start re-opens that row instead of duplicating it.
+   * repeat start re-opens that row instead of duplicating it. The row's
+   * display name is the delegation's `subagent_name` when the backend labeled
+   * it, otherwise the model label; `meta` also carries the parsed delegated
+   * model for the secondary line. A re-opened row restarts its timer.
    */
-  private startSubagentRow(id: string | undefined, name: string): void {
+  private startSubagentRow(
+    panel: SubagentPanelState,
+    id: string | undefined,
+    name: string,
+    meta: DelegateMeta = UNLABELED_DELEGATION,
+  ): void {
+    const model = meta.model ?? name;
+    const display = meta.subagentName ?? model;
+    const startedAt = Date.now();
     if (id !== undefined) {
-      const existing = this.subagentRows.find((r) => r.id === id);
+      const existing = panel.rows.find((r) => r.id === id);
       if (existing) {
+        existing.name = display;
+        existing.model = model;
+        existing.startedAt = existing.state === 'running' ? existing.startedAt : startedAt;
         existing.state = 'running';
-      } else {
-        this.subagentRows.push({ id, name, state: 'running' });
-        this.trimSubagentRows();
+        return;
       }
+      panel.rows.push({ id, name: display, model, state: 'running', startedAt });
+      this.trimSubagentRows(panel);
       return;
     }
-    const row = this.subagentRows.find((r) => r.name === name);
+    const row =
+      panel.rows.find((r) => r.model === model) ?? panel.rows.find((r) => r.name === name);
     if (row) {
+      row.name = display;
+      row.model = model;
+      row.startedAt = row.state === 'running' ? row.startedAt : startedAt;
       row.state = 'running';
     } else {
-      this.subagentRows.push({ name, state: 'running' });
-      this.trimSubagentRows();
+      panel.rows.push({ name: display, model, state: 'running', startedAt });
+      this.trimSubagentRows(panel);
     }
   }
 
@@ -888,35 +1310,70 @@ export class ChatState {
    * Retire a finished row: id-matched first, otherwise the OLDEST still-running
    * row with that name (the name fallback for an older backend whose `finished`
    * frame omits the id). An unmatched finish is still recorded as a done row
-   * rather than dropped.
+   * rather than dropped. An already-failed row keeps its error state (the
+   * delegation's failed `end` frame is the truer outcome than the generic
+   * finished).
    */
-  private finishSubagentRow(id: string | undefined, name: string): void {
+  private finishSubagentRow(panel: SubagentPanelState, id: string | undefined, name: string): void {
     let index = -1;
     if (id !== undefined) {
-      index = this.subagentRows.findIndex((r) => r.id === id);
+      index = panel.rows.findIndex((r) => r.id === id);
     } else {
-      index = this.subagentRows.findIndex((r) => r.name === name && r.state === 'running');
-      if (index === -1) index = this.subagentRows.findIndex((r) => r.name === name);
+      // The display name may have been enriched away from the wire label, so
+      // the model (which keeps the label) is matched first.
+      index = panel.rows.findIndex(
+        (r) => (r.model === name || r.name === name) && r.state === 'running',
+      );
+      if (index === -1) index = panel.rows.findIndex((r) => r.model === name || r.name === name);
     }
     if (index !== -1) {
-      const row = this.subagentRows[index];
-      if (row.state === 'running') this.subagentDone++;
-      row.state = 'done';
+      const row = panel.rows[index];
+      if (row.state === 'running') {
+        panel.done++;
+        row.state = 'done';
+      }
       return;
     }
-    this.subagentRows.push(id !== undefined ? { id, name, state: 'done' } : { name, state: 'done' });
-    this.subagentDone++;
-    this.trimSubagentRows();
+    panel.rows.push(
+      id !== undefined ? { id, name, model: null, state: 'done' } : { name, model: null, state: 'done' },
+    );
+    panel.done++;
+    this.trimSubagentRows(panel);
   }
 
   /** The authoritative zero-active retire: every running row becomes done. */
-  private retireAllRunningRows(): void {
-    for (const row of this.subagentRows) {
+  private retireAllRunningRows(panel: SubagentPanelState): void {
+    for (const row of panel.rows) {
       if (row.state === 'running') {
         row.state = 'done';
-        this.subagentDone++;
+        panel.done++;
       }
     }
+  }
+
+  /**
+   * Delegation lifecycle from `delegate_task` `tool_event` frames: a `start`
+   * parks its metadata for the subagent row the matching `agent_event` will
+   * open; an `end` with `ok: false` fails the OLDEST still-running row (the
+   * delegate calls run concurrently, so the arrival order of the ends maps to
+   * spawn order only as a heuristic). A failed end never arrives alone: the
+   * generic `agent_event` finished is ignored for a row already failed. A
+   * successful end needs no row work (the finished event retires the row).
+   */
+  private onDelegateToolEvent(panel: SubagentPanelState, event: ToolEventEvent): void {
+    if (event.phase === 'start') {
+      panel.pendingDelegations.push(parseDelegateArgs(event.args, event.subagentName));
+      while (panel.pendingDelegations.length > MAX_SUBAGENT_ROWS) {
+        panel.pendingDelegations.shift();
+      }
+      return;
+    }
+    if (event.ok !== false) return;
+    const row = panel.rows.find((r) => r.state === 'running');
+    if (!row) return;
+    row.state = 'error';
+    row.error = shortErrorReason(event.resultPreview);
+    panel.error++;
   }
 
   /**
@@ -925,18 +1382,138 @@ export class ChatState {
    * still-running entry with the same name (the main agent loop runs one
    * foreground tool at a time), or records the outcome alone when its start was
    * lost. A tool event can race ahead of the `send_request` ack exactly like a
-   * delta, so it is parked until the request entry appears.
+   * delta, so it is parked until the request entry appears. A tool event can
+   * also arrive after the request left `pending` (a lagged frame behind the
+   * terminal one, or a superseded request): it is then reattached through the
+   * retained request correlation instead of being parked forever.
    */
   private onToolEvent(event: ToolEventEvent): void {
-    if (event.threadId !== this.threadId) return;
+    // Delegation frames double as subagent-panel metadata; they are routed by
+    // thread (the open thread's record, or the background thread's stash), so
+    // the panel keeps its enrichment across a chat switch in both directions.
+    if (event.name === DELEGATE_TOOL) {
+      this.onDelegateToolEvent(this.resolveSubagentPanel(event.threadId), event);
+      this.maybeDropBackgroundPanel(event.threadId);
+    }
     const found = this.entry(event.requestId);
     if (!found) {
+      // The request already settled (or was superseded): reattach the event
+      // to its turn's message from the retained correlation, draining any
+      // events parked while the lookup failed, in arrival order.
+      if (this.applyLateToolEvent(event)) return;
+      // Unknown traffic from another thread is not ours to keep; only the
+      // open thread's racing tool events are parked for the ack flush.
+      if (event.threadId !== this.threadId) return;
       const stash = this.orphanToolEvents.get(event.requestId) ?? [];
       stash.push(event);
       this.orphanToolEvents.set(event.requestId, stash);
       return;
     }
     this.applyToolEvent(found.message, event);
+  }
+
+  /**
+   * Correlate a tool event to its turn's message after the pending entry is
+   * gone (terminal frame processed first, or the request superseded by a
+   * newer send). Returns false when the correlation is unknown: the event is
+   * then parked for the ack flush as before. Events for requests this shell
+   * never submitted (subagent-internal ids) have no correlation and stay
+   * parked; the bridge already drops the unroutable ones.
+   */
+  private applyLateToolEvent(event: ToolEventEvent): boolean {
+    const messageId = this.requestMessages.get(event.requestId);
+    if (messageId === undefined) return false;
+    const retained = this.liveTurns.get(event.threadId);
+    const message =
+      this.messages.find((m) => m.id === messageId) ??
+      retained?.messages.find((m) => m.id === messageId);
+    if (message) {
+      this.drainParkedToolEvents(event.requestId, message, event);
+      if (event.threadId === this.threadId) {
+        // The turn is already snapshotted (its terminal frame was processed):
+        // persist the late outcome instead of waiting for the next turn, or a
+        // chat switch would rehydrate the stale running/stuck state.
+        void this.save();
+      } else if (retained) {
+        // Background turn: re-persist through the load-merge-save round trip.
+        void this.persistBackgroundTurn(event.threadId);
+      }
+      return true;
+    }
+    // The open thread's miss stays parked (the message may still appear).
+    if (event.threadId === this.threadId) return false;
+    // A settled background turn whose in-memory copy is already gone: apply
+    // the late outcome straight onto the stored snapshot.
+    void this.applyLateToolEventStored(event, messageId);
+    return true;
+  }
+
+  /** Replay parked events (arrival order), then the late one, onto a message. */
+  private drainParkedToolEvents(
+    requestId: string,
+    message: ChatMessage,
+    event: ToolEventEvent,
+  ): void {
+    const parked = this.orphanToolEvents.get(requestId);
+    if (parked) {
+      this.orphanToolEvents.delete(requestId);
+      for (const parkedEvent of parked) this.applyToolEvent(message, parkedEvent);
+    }
+    this.applyToolEvent(message, event);
+  }
+
+  /**
+   * Apply a late tool event to an already-persisted message of a background
+   * thread (its in-memory copy was dropped after the last save). A no-op when
+   * the snapshot has no such message or the thread was opened meanwhile.
+   */
+  private async applyLateToolEventStored(event: ToolEventEvent, messageId: string): Promise<void> {
+    try {
+      const stored = await threads.load(event.threadId);
+      if (this.threadId === event.threadId) return;
+      const index = stored.messages.findIndex((m) => m.id === messageId);
+      if (index === -1) return;
+      const raw = stored.messages[index];
+      const message: ChatMessage = {
+        id: raw.id,
+        role: raw.role === 'user' ? 'user' : 'assistant',
+        content: raw.content,
+        createdAt: raw.createdAt ?? 0,
+        model: raw.model ?? undefined,
+        streaming: false,
+        lost: false,
+        toolCalls: raw.toolCalls?.length
+          ? raw.toolCalls.map((call) => ({
+              id: call.id,
+              name: call.name,
+              args: call.args ?? undefined,
+              ok: call.ok ?? undefined,
+              resultPreview: call.resultPreview ?? undefined,
+              running: call.running ?? false,
+            }))
+          : undefined,
+      };
+      this.drainParkedToolEvents(event.requestId, message, event);
+      stored.messages[index] = this.toStoredMessage(message);
+      await threads.save({ ...stored, updatedAt: Date.now() });
+    } catch {
+      // Best effort: the stored snapshot updates on the next save.
+    }
+  }
+
+  /**
+   * Remember which message owns a request's tool events. Refreshing an
+   * existing id re-inserts it (Map iteration order), so the FIFO eviction
+   * drops the least recently used correlation at the cap.
+   */
+  private trackRequestMessage(requestId: string, messageId: string): void {
+    this.requestMessages.delete(requestId);
+    this.requestMessages.set(requestId, messageId);
+    while (this.requestMessages.size > ChatState.REQUEST_MESSAGE_LIMIT) {
+      const oldest = this.requestMessages.keys().next().value;
+      if (oldest === undefined) break;
+      this.requestMessages.delete(oldest);
+    }
   }
 
   private applyToolEvent(message: ChatMessage, event: ToolEventEvent): void {
@@ -977,10 +1554,10 @@ export class ChatState {
   }
 
   /** Enforce the bounded list: oldest finished rows go first. */
-  private trimSubagentRows(): void {
-    while (this.subagentRows.length > MAX_SUBAGENT_ROWS) {
-      const doneIdx = this.subagentRows.findIndex((r) => r.state === 'done');
-      this.subagentRows.splice(doneIdx === -1 ? 0 : doneIdx, 1);
+  private trimSubagentRows(panel: SubagentPanelState): void {
+    while (panel.rows.length > MAX_SUBAGENT_ROWS) {
+      const doneIdx = panel.rows.findIndex((r) => r.state === 'done');
+      panel.rows.splice(doneIdx === -1 ? 0 : doneIdx, 1);
     }
   }
 
@@ -988,19 +1565,35 @@ export class ChatState {
     if (event.state !== 'disconnected') return;
     const entries = [...this.pending.values()];
     if (entries.length === 0) return;
-    for (const entry of entries) {
-      const message = this.messages.find((m) => m.id === entry.messageId);
-      if (message) {
-        message.lost = true;
-        message.streaming = false;
+    // Every live request is dead: mark its message lost, whether the thread
+    // is open (the banner) or in the background (persisted with the turn).
+    const lostThreads = new Set<string>();
+    let openCount = 0;
+    let openPrompt: string | null = null;
+    for (const pending of entries) {
+      const found = this.entry(pending.requestId);
+      if (found) {
+        found.message.lost = true;
+        found.message.streaming = false;
+      }
+      if (pending.threadId === this.threadId) {
+        openCount++;
+        openPrompt = pending.prompt;
+      } else {
+        lostThreads.add(pending.threadId);
       }
     }
-    this.lostCount = entries.length;
-    this.lostPrompt = entries[entries.length - 1].prompt;
     this.pending.clear();
     this.orphanDeltas.clear();
     this.orphanToolEvents.clear();
+    this.lostCount = openCount;
+    this.lostPrompt = openPrompt;
     this.syncInFlight();
+    for (const threadId of lostThreads) {
+      // Every background request of the thread just died: nothing streams.
+      this.markBackgroundStreaming(threadId, false);
+      void this.persistBackgroundTurn(threadId);
+    }
   }
 
   private onCwdUpdate(event: { threadId?: string; cwd: string }): void {
@@ -1048,19 +1641,37 @@ export class ChatState {
   // Persistence + internals
   // ------------------------------------------------------------------
 
-  private resetRequestState(): void {
-    this.pending.clear();
-    this.orphanDeltas.clear();
-    this.orphanToolEvents.clear();
-    this.inFlight = false;
-    this.subagentRows = [];
-    this.subagentTotal = 0;
-    this.subagentStarted = 0;
-    this.subagentDone = 0;
+  private syncInFlight(): void {
+    this.inFlight = [...this.pending.values()].some((e) => e.threadId === this.threadId);
   }
 
-  private syncInFlight(): void {
-    this.inFlight = this.pending.size > 0;
+  /**
+   * Sidebar working status of one thread, derived from the turn state the
+   * request pipeline already maintains (no polling): the open thread is
+   * streaming while a request of its own is in flight, a background thread
+   * is working while its retained live turn still holds a streaming message.
+   * Subagents outliving the main turn count as work too (Bug B): running
+   * rows keep the "working" status on the open thread and on a background
+   * thread's stashed panel until the last one retires. Reads only reactive
+   * state, so template callers re-render on transitions.
+   */
+  workingStatus(threadId: string): 'streaming' | 'working' | null {
+    if (threadId === this.threadId) {
+      if (this.inFlight || this.messages.some((m) => m.streaming)) return 'streaming';
+      return this.subagentPanel.rows.some((r) => r.state === 'running') ? 'working' : null;
+    }
+    if (this.backgroundStreaming.includes(threadId)) return 'working';
+    const panel = this.liveSubagentPanels.get(threadId);
+    return panel !== undefined && panel.rows.some((r) => r.state === 'running')
+      ? 'working'
+      : null;
+  }
+
+  /** Add or remove one thread id on the sidebar's working projection. */
+  private markBackgroundStreaming(threadId: string, streaming: boolean): void {
+    const idx = this.backgroundStreaming.indexOf(threadId);
+    if (streaming && idx === -1) this.backgroundStreaming.push(threadId);
+    if (!streaming && idx !== -1) this.backgroundStreaming.splice(idx, 1);
   }
 
   private newThreadIfNeeded(): void {
@@ -1082,6 +1693,20 @@ export class ChatState {
       provider: null,
       thoughts: message.thoughts ?? null,
       usage: null,
+      // The turn's tool calls ride the snapshot (the thread store keeps the
+      // field verbatim in `StoredMessage.extra`), so they survive a chat
+      // switch, a reopen and an app restart instead of living only in the
+      // turn-scoped live state.
+      toolCalls: message.toolCalls?.length
+        ? message.toolCalls.map((call) => ({
+            id: call.id,
+            name: call.name,
+            args: call.args ?? null,
+            ok: call.ok ?? null,
+            resultPreview: call.resultPreview ?? null,
+            running: call.running,
+          }))
+        : null,
     };
   }
 

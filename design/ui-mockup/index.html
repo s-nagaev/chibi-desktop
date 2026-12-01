@@ -283,6 +283,106 @@
   }
   .tool-call .tool-out .ok { color: var(--success); }
 
+  /* model thoughts affordance (visually quieter than the tool calls) */
+  .thoughts {
+    margin: var(--sp-3) 0;
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: transparent;
+    overflow: hidden;
+  }
+  .thoughts summary {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: 6px 12px;
+    cursor: pointer;
+    list-style: none;
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+    user-select: none;
+  }
+  .thoughts summary::-webkit-details-marker { display: none; }
+  .thoughts summary:hover { background: var(--bg-panel); }
+  .thoughts summary .chev { transition: transform 0.15s ease; color: var(--text-faint); line-height: 0; }
+  .thoughts[open] summary .chev { transform: rotate(90deg); }
+  .thoughts .thoughts-label { font-weight: 600; color: var(--text-muted); }
+  .thoughts .thoughts-hint {
+    font-style: italic;
+    color: var(--text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .thoughts .thoughts-body {
+    padding: var(--sp-2) var(--sp-4) var(--sp-3);
+    border-top: 1px solid var(--border);
+    font-size: var(--fs-sm);
+    line-height: 1.6;
+    font-style: italic;
+    color: var(--text-faint);
+    max-height: 160px;
+    overflow-y: auto;
+  }
+  /* running-state status dot (tool call still in flight) */
+  .dot-run { background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
+  .tool-call .tool-out .err { color: var(--danger); }
+  /* ---------- Grouped tool-call bubble ----------
+     All tool calls of one assistant message render inside a single
+     visually-transparent container. The container's height is capped
+     at ~5 rows; extra rows scroll INSIDE the bubble (never the chat).
+     Internal sticky-bottom autoscroll mirrors the chat semantics:
+     scrolling up inside the bubble pauses follow, reaching the bottom
+     resumes it (JS below). */
+  .tool-group {
+    --tc-gap: 6px;
+    /* full row box incl. 1px top+bottom borders */
+    --tc-row: 34px;
+    margin: var(--sp-3) 0;
+    background: transparent;
+    border-radius: var(--r-md);
+  }
+  .tool-group-scroll {
+    display: flex;
+    flex-direction: column;
+    gap: var(--tc-gap);
+    max-height: calc(5 * var(--tc-row) + 4 * var(--tc-gap));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+  .tool-group-scroll::-webkit-scrollbar { width: 6px; }
+  .tool-group-scroll::-webkit-scrollbar-track { background: transparent; }
+  .tool-group-scroll::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: var(--r-full);
+  }
+  .tool-group .tool-call { margin: 0; flex: none; }
+  .tool-group .tool-call > summary {
+    height: 32px;
+    box-sizing: border-box;
+  }
+
+  /* mock control to demonstrate live autoscroll */
+  .tool-demo-btn {
+    margin-top: 6px;
+    padding: 3px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-full);
+    background: transparent;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+    cursor: pointer;
+  }
+  .tool-demo-btn:hover {
+    color: var(--accent-text);
+    border-color: var(--accent-ring);
+    background: var(--accent-dim);
+  }
+
+
   /* ---------- Composer ---------- */
   .composer-wrap {
     flex: none;
@@ -694,25 +794,74 @@
             <span>claude-opus-4-6</span><span class="sep"></span><span>14:29</span>
           </div>
           <div class="bubble md">
-            <p>Yes. The transport logic is already framework-agnostic, so the split is mostly
-            mechanical. I pulled the dependency graph first:</p>
-
-            <details class="tool-call">
+            <details class="thoughts" open>
               <summary>
                 <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-                <span class="tool-name">Bash</span>
-                <span class="tool-args">cargo tree -p chibi-tui --depth 1</span>
-                <span style="margin-left:auto" class="dot dot-ok" title="exit 0"></span>
+                <span class="thoughts-label">Мысли</span>
+                <span class="thoughts-hint">рассуждение модели</span>
               </summary>
-              <div class="tool-out">
-<pre style="background:none;border:none;padding:0;color:inherit">chibi-tui v0.4.1
-├── ratatui v0.29
-├── crossterm v0.28
-├── tokio v1.41 <span class="ok">(features: full)</span>
-├── serde_json v1.0
-└── anyhow v1.0</pre>
+              <div class="thoughts-body">
+                Первым делом надо понять, где живёт fan-out событий: список подписчиков,
+                рассылка дельт и место, где рождаются agent_event-кадры. Если это размазано
+                по request_pipeline, то вынос модуля затронет слишком много кода. Поищу по
+                репозиторию имена полей и структуру потока, прежде чем предлагать раскладку
+                крейтов.
               </div>
             </details>
+
+            <div class="tool-group">
+              <div class="tool-group-scroll">
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Bash</span>
+                    <span class="tool-args">cargo tree -p chibi-tui --depth 1</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="exit 0"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Bash</span>
+                    <span class="tool-args">cargo tree -p chibi-tui -i chibi-protocol</span>
+                    <span style="margin-left:auto" class="dot dot-err" title="exit 101"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Read</span>
+                    <span class="tool-args">src/chibi-tui/backend_client.rs</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="ok"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Grep</span>
+                    <span class="tool-args">"BackendEvent" · src/chibi-tui</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="ok"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Glob</span>
+                    <span class="tool-args">src/chibi-tui/*.rs</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="ok"></span>
+                  </summary>
+                </details>
+              </div>
+            </div>
+
+
+            <p>Yes. The transport logic is already framework-agnostic, so the split is
+            mostly mechanical. The dependency graph came out clean; the reverse lookup only
+            failed because <code>chibi-protocol</code> does not exist yet.</p>
 
             <h3>What moves where</h3>
             <ul>
@@ -770,8 +919,122 @@
             <p>Right — the same rule holds one layer up. The webview receives
             <strong>events, not handles</strong>: deltas arrive pre-coalesced
             (~<code>512 chars / 200 ms</code>), so the renderer only has to append text
-            and throttle repaints. A typical sequence looks like:</p>
-            <p><code>BackendEvent::Status</code> →
+            and throttle repaints. Let me trace where the fan-out lives before the answer
+            lands:</p>
+
+            <div class="tool-group" id="toolGroupStream">
+              <div class="tool-group-scroll">
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Bash</span>
+                    <span class="tool-args">rg -n "agent_event" src/</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="exit 0"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Read</span>
+                    <span class="tool-args">src/chibi-client/backend_event.rs</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="ok"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Grep</span>
+                    <span class="tool-args">"Delta" · src/chibi-client</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="ok"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Bash</span>
+                    <span class="tool-args">cargo build -p chibi-client</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="exit 0"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Read</span>
+                    <span class="tool-args">src/chibi-client/request_pipeline.rs</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="ok"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Grep</span>
+                    <span class="tool-args">"fan_out|subscribers" · src/</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="ok"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Bash</span>
+                    <span class="tool-args">cargo test -p chibi-client</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="exit 0"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Read</span>
+                    <span class="tool-args">src/chibi-client/events.rs</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="ok"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Glob</span>
+                    <span class="tool-args">src/chibi-client/*.rs</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="ok"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call">
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Grep</span>
+                    <span class="tool-args">"request_pipeline" · src/</span>
+                    <span style="margin-left:auto" class="dot dot-ok" title="ok"></span>
+                  </summary>
+                </details>
+
+                <details class="tool-call" open>
+                  <summary>
+                    <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                    <span class="tool-name">Bash</span>
+                    <span class="tool-args">cargo clippy -p chibi-client -- -D warnings</span>
+                    <span style="margin-left:auto" class="dot dot-run" title="running"></span>
+                  </summary>
+                  <div class="tool-out">
+<pre style="background:none;border:none;padding:0;color:inherit">Checking chibi-client v0.4.1
+<span class="ok">running 34 tests…</span></pre>
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            <button class="tool-demo-btn" id="addToolBtn" title="Mock only: appends a tool row to show internal autoscroll">
+              ▶ append tool call (simulate stream)
+            </button>
+
+            <p>A typical sequence looks like:
+            <code>BackendEvent::Status</code> →
             <code>BackendEvent::Delta(_)</code>×N →
             <code>BackendEvent::Result</code>, with the whole stream mockable — the desktop
             app runs against a <code>MockBackend</code> even when no backend is</p>
@@ -1166,6 +1429,56 @@
   });
 
   /* ---------- Subagent status panel (mock data) ---------- */
+  /* ---------- Grouped tool-call bubble: internal sticky-bottom autoscroll ----------
+     Same semantics as the chat sticky bottom, scoped to the bubble:
+     following by default; any scroll-up inside the bubble pauses the
+     follow; scrolling back to the bottom resumes it. */
+  function stickyScroller(scroller) {
+    var st = { follow: true };
+    scroller.addEventListener("scroll", function () {
+      st.follow = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8;
+    });
+    st.pin = function () {
+      if (st.follow) scroller.scrollTop = scroller.scrollHeight;
+    };
+    st.pin();
+    return st;
+  }
+
+  var toolScrollers = [];
+  document.querySelectorAll(".tool-group-scroll").forEach(function (sc) {
+    sc.__sticky = stickyScroller(sc);
+    toolScrollers.push(sc.__sticky);
+  });
+
+  /* mock stream emitter: appends a tool row and keeps the newest visible */
+  var addToolBtn = document.getElementById("addToolBtn");
+  var demoN = 11;
+  addToolBtn.addEventListener("click", function () {
+    demoN++;
+    var group = document.getElementById("toolGroupStream");
+    var scroller = group.querySelector(".tool-group-scroll");
+    var prevRun = group.querySelector(".dot-run");
+    if (prevRun) {
+      prevRun.className = "dot dot-ok";
+      prevRun.title = "exit 0";
+      prevRun.closest(".tool-call").removeAttribute("open");
+    }
+    var row = document.createElement("details");
+    row.className = "tool-call";
+    row.innerHTML =
+      '<summary>' +
+        '<span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>' +
+        '<span class="tool-name">Bash</span>' +
+        '<span class="tool-args">cargo metadata --format-version 1 · step #' + demoN + '</span>' +
+        '<span style="margin-left:auto" class="dot dot-run" title="running"></span>' +
+      '</summary>';
+    scroller.appendChild(row);
+    /* re-pin: while following, the newest row stays visible */
+    scroller.__sticky.pin();
+  });
+
+
   var subPanel = document.getElementById("subagentsPanel");
   var subToggle = document.getElementById("subagentsToggle");
   var subSummary = document.getElementById("subSummary");

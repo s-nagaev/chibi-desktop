@@ -161,7 +161,9 @@ export interface AgentEventEvent {
  * optional `resultPreview`). The backend bounds `args`/`resultPreview` at
  * 2000 characters (`args` may arrive as the explicit `{"_truncated": true}`
  * marker); the bridge forwards them verbatim and strips absent optionals.
- * Non-terminal: it never ends the request lifecycle.
+ * `subagentName` labels a delegation call's subagent row for the subagents
+ * panel (null/absent when the model supplied no name or the backend predates
+ * the field, in which case the panel falls back to the model label).
  */
 export interface ToolEventEvent {
   requestId: string;
@@ -174,6 +176,8 @@ export interface ToolEventEvent {
   ok?: boolean;
   /** Present on `end` only, and only when there is a preview to show. */
   resultPreview?: string;
+  /** The delegation call's human-readable subagent label, when known. */
+  subagentName?: string | null;
 }
 
 export interface CwdUpdateEvent {
@@ -312,7 +316,22 @@ export interface StoredUsage {
   contextWindow?: number | null;
 }
 
-/** One chat bubble (`thread_store::StoredMessage`; `extra` omitted on the wire). */
+/**
+ * Persisted foreground tool call of a turn (`ChatMessage.toolCalls` snapshot
+ * form). The thread store keeps this field verbatim in `StoredMessage.extra`
+ * (additive format: unknown fields are preserved, never dropped), so an older
+ * shell round-trips it without knowing it.
+ */
+export interface StoredToolCall {
+  id: string;
+  name: string;
+  args?: unknown;
+  ok?: boolean | null;
+  resultPreview?: string | null;
+  running?: boolean;
+}
+
+/** One chat bubble (`thread_store::StoredMessage`). */
 export interface StoredMessage {
   id: string;
   role: string;
@@ -322,6 +341,8 @@ export interface StoredMessage {
   provider?: string | null;
   thoughts?: string | null;
   usage?: StoredUsage | null;
+  /** The turn's foreground tool calls, in arrival order; null when none. */
+  toolCalls?: StoredToolCall[] | null;
 }
 
 /** Full thread snapshot (`thread_store::StoredThread`). */
@@ -449,6 +470,14 @@ export interface CommandMap {
     { sourceThreadId: string; newThreadId: string; name?: string | null },
     ForkThreadAck,
   ];
+  /**
+   * Persist a user rename to the backend (the hidden `/rename_thread`
+   * command). The outcome arrives as a terminal frame on the renamed
+   * thread's id, correlated to the returned request id; callers
+   * fire-and-forget it (the local rename already landed and stays
+   * authoritative).
+   */
+  rename_thread: [{ threadId: string; name: string }, SendRequestAck];
   cancel_request: [{ requestId: string }, void];
   get_cwd: [{ threadId: string }, void];
   /**

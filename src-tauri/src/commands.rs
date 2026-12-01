@@ -585,6 +585,31 @@ impl AppState {
             thread_id: new_thread_id.to_owned(),
         })
     }
+
+    /// Persist a user thread rename to the backend: the hidden
+    /// `/rename_thread <name>` command, sent as an ordinary request on the
+    /// renamed thread's own identity. Fire-and-forget on the frontend side:
+    /// the terminal frame only echoes the new name, the local rename has
+    /// already landed and stays authoritative.
+    pub async fn rename_thread(
+        &self,
+        thread_id: &str,
+        name: &str,
+    ) -> Result<SendRequestAck, CmdError> {
+        let prompt = rename_prompt(name)?;
+        let request_id = self
+            .bridge
+            .send_request(SendRequestSpec {
+                prompt,
+                thread_id: thread_id.to_owned(),
+                workspace_root: None,
+                editor_context: None,
+                model: None,
+            })
+            .await
+            .map_err(|e| CmdError::from_bridge(self, e))?;
+        Ok(SendRequestAck { request_id })
+    }
 }
 
 /// Build the backend's hidden fork command line:
@@ -608,6 +633,20 @@ fn fork_prompt(source_thread_id: &str, name: Option<&str>) -> Result<String, Str
         prompt.push_str(name);
     }
     Ok(prompt)
+}
+
+/// Build the backend's hidden rename command line: `/rename_thread <name>`.
+/// An empty name or one containing a newline is rejected here: the backend
+/// refuses both with an `invalid_argument` round trip.
+fn rename_prompt(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("thread name must not be empty".to_owned());
+    }
+    if name.contains('\n') {
+        return Err("thread name must be a single line".to_owned());
+    }
+    Ok(format!("/rename_thread {name}"))
 }
 
 /// Project a parsed document onto the wire snapshot.
@@ -705,6 +744,27 @@ pub async fn fork_thread(
     state
         .fork_thread(&source_thread_id, &new_thread_id, name.as_deref())
         .await
+}
+
+/// Persist a user thread rename to the backend (the hidden `/rename_thread`
+/// command). `invoke("rename_thread", { threadId, name })` sends the command
+/// as an ordinary request on the renamed thread's own identity; the answer is
+/// `{ requestId }` and the outcome arrives as `backend://result` /
+/// `backend://error` correlated to it. The terminal frame only echoes the
+/// name: the local rename already landed, so the frontend fire-and-forgets.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn rename_thread(
+    state: State<'_, AppState>,
+    thread_id: String,
+    name: String,
+) -> Result<SendRequestAck, CmdError> {
+    if thread_id.trim().is_empty() {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            "thread id must not be empty",
+        ));
+    }
+    state.rename_thread(&thread_id, &name).await
 }
 
 /// Cancel one in-flight request (unknown ids fail fast, no wire round trip).
@@ -1213,6 +1273,40 @@ mod tests {
     fn fork_prompt_rejects_an_empty_source() {
         assert!(fork_prompt("", None).is_err());
         assert!(fork_prompt("   ", None).is_err());
+    }
+
+    #[test]
+    fn rename_prompt_builds_the_hidden_command_line() {
+        assert_eq!(
+            rename_prompt("Sprint plan").unwrap(),
+            "/rename_thread Sprint plan"
+        );
+        assert_eq!(
+            rename_prompt("  trimmed  ").unwrap(),
+            "/rename_thread trimmed"
+        );
+    }
+
+    #[test]
+    fn rename_prompt_rejects_empty_and_multiline_names() {
+        assert!(rename_prompt("").is_err());
+        assert!(rename_prompt("   ").is_err());
+        assert!(rename_prompt("two\nlines").is_err());
+    }
+
+    #[tokio::test]
+    async fn rename_thread_fails_cleanly_without_a_connection() {
+        let (state, root) = test_state("rename").await;
+        // The mock bridge is up from launch, so shut it down first: the
+        // rename then lands on the not_connected classification like every
+        // command.
+        state.bridge.shutdown_backend().await.unwrap();
+        let err = state
+            .rename_thread("11111111-2222-4333-8444-555555555555", "Sprint plan")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::NOT_CONNECTED);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]

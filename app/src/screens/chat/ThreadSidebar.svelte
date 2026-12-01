@@ -2,9 +2,9 @@
   /**
    * Thread sidebar (mockup `.sidebar`): list from the threads store, day
    * grouping, folder groups with their own context menu (create on the
-   * background, rename and delete on a header), new chat, open, delete (modal
-   * confirm) and rename (context menu + inline edit). The stores own
-   * persistence CRUD; this component only calls them.
+   * background, rename and delete on a header), new chat, open, delete
+   * (context menu + modal confirm) and rename (context menu + inline edit).
+   * The stores own persistence CRUD; this component only calls them.
    */
   import { onMount } from 'svelte';
 
@@ -14,6 +14,12 @@
   import { groups } from '../../stores/groups.svelte';
   import { threads } from '../../stores/threads.svelte';
   import type { ThreadMeta } from '../../transport/types';
+  import {
+    clampSidebarWidth,
+    loadSidebarWidth,
+    saveSidebarWidth,
+    SIDEBAR_WIDTH_DEFAULT,
+  } from './sidebarWidth';
   import type { ChatState } from './state.svelte';
   import StatusBar from './StatusBar.svelte';
   import ThreadSearchModal from './ThreadSearchModal.svelte';
@@ -174,7 +180,11 @@
       await threads.save({ ...stored, title });
     } catch {
       // Transport failure keeps the previous title; nothing to undo locally.
+      return;
     }
+    // The backend stores its own name (the first request of a session echoes
+    // it back): a background rename must converge it too, best-effort.
+    void threads.persistBackendRename(id, title);
   }
 
   /** jsdom has no real focus events: focus and select on mount. */
@@ -224,9 +234,89 @@
     }
   }
 
-  function meta(thread: ThreadMeta): string {
-    const model = thread.lastModel ? ` \u00b7 ${thread.lastModel}` : '';
-    return `${thread.messageCount} messages${model}`;
+  /**
+   * Compact count label for the row badge: the raw number, capped at "99+"
+   * so the pill's width stays bounded. The full wording stays on the badge's
+   * accessible label.
+   */
+  function countLabel(count: number): string {
+    return count > 99 ? '99+' : String(count);
+  }
+
+  // --- Resizable width -------------------------------------------------------
+
+  /**
+   * The sidebar's right edge is a drag handle. The width starts at the
+   * persisted value (or the `--sidebar-w` default), stays inside
+   * [SIDEBAR_WIDTH_MIN, window / 3] and the clamp is recomputed on every
+   * window resize, so an already-dragged width can never outgrow the window.
+   */
+  let sidebarWidth = $state(loadSidebarWidth(window.innerWidth) ?? SIDEBAR_WIDTH_DEFAULT);
+  let dragging = $state(false);
+  let dragStartX = 0;
+  let dragStartWidth = 0;
+
+  function startResize(event: PointerEvent): void {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    dragging = true;
+    dragStartX = event.clientX;
+    dragStartWidth = sidebarWidth;
+    document.body.classList.add('sidebar-resizing');
+  }
+
+  $effect(() => {
+    if (!dragging) return;
+    const move = (event: PointerEvent): void => {
+      sidebarWidth = clampSidebarWidth(dragStartWidth + (event.clientX - dragStartX), window.innerWidth);
+    };
+    const stop = (): void => {
+      dragging = false;
+      document.body.classList.remove('sidebar-resizing');
+      saveSidebarWidth(sidebarWidth);
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', stop);
+    return () => {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', stop);
+    };
+  });
+
+  /** A shrunken window must never leave a wider sidebar behind. */
+  function reclamp(): void {
+    sidebarWidth = clampSidebarWidth(sidebarWidth, window.innerWidth);
+  }
+
+  // --- Row state markers (working / unread, per the approved mockup) --------
+
+  /**
+   * Session-scoped last-seen message counts, keyed by thread id. The open
+   * thread stays seen at its live message count; a row's first sighting in
+   * the list is its baseline, so nothing is flagged unread on launch. Not
+   * persisted: unread is a "new content since you looked" hint, a restart
+   * resets it.
+   */
+  let lastSeen = $state<Record<string, number>>({});
+
+  $effect(() => {
+    for (const thread of threads.list) {
+      if (thread.id === chat.threadId) {
+        // The live message list is the truth for the open thread, fresher
+        // than the sidebar projection (which lags until the next save).
+        const live = chat.messages.length;
+        if (lastSeen[thread.id] !== live) lastSeen[thread.id] = live;
+      } else if (lastSeen[thread.id] === undefined) {
+        lastSeen[thread.id] = thread.messageCount;
+      }
+    }
+  });
+
+  /** True when the row shows content the user has not seen yet. */
+  function isUnread(thread: ThreadMeta): boolean {
+    if (thread.id === chat.threadId) return false;
+    const seen = lastSeen[thread.id];
+    return seen !== undefined && thread.messageCount > seen;
   }
 
   // --- Group management (roadmap item 9 follow-up) --------------------------
@@ -375,6 +465,7 @@
 </script>
 
 <svelte:window
+  onresize={reclamp}
   onpointerdown={(event) => {
     const target = event.target as Element | null;
     if (menuFor !== null && !target?.closest('[data-thread-menu]')) {
@@ -397,7 +488,7 @@
   }}
 />
 
-<aside class="sidebar" aria-label="Threads">
+<aside class="sidebar" aria-label="Threads" style="width: {sidebarWidth}px;">
   <div class="sidebar-header">
     <button type="button" class="new-chat" onclick={() => chat.newThread()} data-testid="new-chat">
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
@@ -417,7 +508,16 @@
 
   <nav class="thread-scroll" data-testid="thread-scroll" oncontextmenu={openBackgroundMenu}>
     {#snippet threadRow(thread: ThreadMeta)}
-      <div class="thread" class:active={thread.id === chat.threadId}>
+      {@const status = chat.workingStatus(thread.id)}
+      {@const unread = isUnread(thread)}
+      <div
+        class="thread"
+        class:active={thread.id === chat.threadId}
+        class:working={status !== null}
+        class:unread={unread}
+        class:has-count={thread.messageCount > 0}
+        class:has-flags={status !== null || unread}
+      >
         <button
           type="button"
           class="thread-open"
@@ -444,18 +544,41 @@
           {:else}
             <span class="t-title">{effectiveTitle(thread)}</span>
           {/if}
-          <span class="t-meta">{meta(thread)}</span>
+          <span class="t-meta">
+            {#if thread.lastModel}<span class="t-model">{thread.lastModel}</span>{/if}
+            {#if status !== null}<span class="t-work" data-testid="thread-working-status"
+                >{status === 'streaming' ? 'streaming' : 'working'}</span
+              >{/if}
+          </span>
         </button>
-        <button
-          type="button"
-          class="thread-delete"
-          title="Delete thread"
-          aria-label="Delete thread {thread.title}"
-          onclick={() => askDelete(thread)}
-          data-testid="thread-delete"
-        >
-          <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-        </button>
+        {#if thread.messageCount > 0 || status !== null || unread}
+          <span class="t-flags">
+            {#if thread.messageCount > 0}
+              <span
+                class="t-count"
+                title="{thread.messageCount} unread messages"
+                aria-label="{thread.messageCount} unread messages"
+                data-testid="thread-count"
+              >{countLabel(thread.messageCount)}</span>
+            {/if}
+            {#if status !== null}
+              <span
+                class="t-working"
+                aria-hidden="true"
+                title={status === 'streaming' ? 'Turn in progress' : 'Working in background'}
+                data-testid="thread-working-ring"
+              ></span>
+            {/if}
+            {#if unread}
+              <span
+                class="t-unread"
+                aria-hidden="true"
+                title="Unread content"
+                data-testid="thread-unread-dot"
+              ></span>
+            {/if}
+          </span>
+        {/if}
       </div>
     {/snippet}
 
@@ -522,6 +645,16 @@
   </nav>
 
   <StatusBar />
+
+  <div
+    class="resize-handle"
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize sidebar"
+    data-testid="sidebar-resize-handle"
+    onpointerdown={startResize}
+    oncontextmenu={(event) => event.preventDefault()}
+  ></div>
 </aside>
 
 {#if menuFor !== null}
@@ -560,6 +693,15 @@
         data-testid="thread-fork-action"
       >
         {chat.forking ? 'Forking…' : 'Fork'}
+      </button>
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => menuFor !== null && askDelete(menuFor)}
+        data-testid="thread-delete-action"
+      >
+        Delete thread
       </button>
     {:else}
       {#each partition.folders as folder (folder.name)}
@@ -717,9 +859,30 @@
     flex: none;
     display: flex;
     flex-direction: column;
+    position: relative;
     background: var(--bg-sidebar);
     border-right: 1px solid var(--border);
     min-height: 0;
+  }
+
+  /* Drag handle on the right edge: centered on the border, slightly proud of
+     the sidebar so the col-resize cursor appears before the chat pane. */
+  .resize-handle {
+    position: absolute;
+    top: 0;
+    right: -3px;
+    width: 6px;
+    height: 100%;
+    cursor: col-resize;
+    touch-action: none;
+    z-index: 20;
+  }
+
+  /* While dragging: no text selection racing the pointer, and the col-resize
+     cursor everywhere so it cannot flicker off the 6px handle. */
+  :global(body.sidebar-resizing) {
+    cursor: col-resize;
+    user-select: none;
   }
 
   .sidebar-header {
@@ -892,23 +1055,113 @@
     outline: none;
   }
 
-  .thread-delete {
-    flex: none;
-    padding: 6px;
-    border-radius: var(--r-sm);
+  /* Row state markers (count pill / working / unread), per the approved
+     ui-mockup: one flags row at the right edge, vertically centered. */
+  .thread {
+    position: relative;
+  }
+
+  .t-flags {
+    position: absolute;
+    top: 50%;
+    right: 10px;
+    transform: translateY(-50%);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    pointer-events: none;
+  }
+
+  .t-unread {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 6px var(--accent-shadow);
+  }
+
+  .thread.unread .t-title {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .t-working {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 2px solid var(--accent-dim);
+    border-top-color: var(--accent);
+    animation: t-spin 0.9s linear infinite;
+  }
+
+  @keyframes t-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  /* Reserve space so ellipsized titles never slide under the flags. */
+  .thread.has-flags .t-title {
+    padding-right: 24px;
+  }
+
+  /* The count badge lives in the flags row at the right edge; the widest
+     combo (99+ pill + spinner + dot) reserves room so neither the title nor
+     the meta line slides under the flags on a 268px sidebar. */
+  .thread.has-count .t-title,
+  .thread.has-count .t-meta {
+    padding-right: 58px;
+  }
+
+  /* The meta lane shares the same reserve: the model ellipsizes before the
+     row's flags instead of running under them. */
+  .thread.has-flags .t-meta {
+    padding-right: 24px;
+  }
+
+  /* The meta lane: model, then the working status. The lane shrinks as a
+     whole (min-width 0) so a long model name ellipsizes instead of pushing
+     the row wide. */
+  .t-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    font-size: var(--fs-xs);
     color: var(--text-faint);
-    line-height: 0;
-    visibility: hidden;
   }
 
-  .thread:hover .thread-delete,
-  .thread.active .thread-delete {
-    visibility: visible;
+  .t-model {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
 
-  .thread-delete:hover {
-    color: var(--danger);
-    background: var(--danger-bg);
+  .t-count {
+    flex: none;
+    min-width: 20px;
+    padding: 1px 5px;
+    border-radius: var(--r-full);
+    background: var(--accent-dim);
+    border: 1px solid var(--accent-ring);
+    color: var(--accent-text);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.4;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    box-sizing: border-box;
+  }
+
+  .t-work {
+    flex: none;
+    color: var(--accent-text);
+    font-weight: 500;
+  }
+
+  .t-work::before {
+    content: '\00b7 ';
+    color: var(--text-faint);
   }
 
   .del-text {

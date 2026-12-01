@@ -148,6 +148,7 @@ fn tool_events_fixture_decodes_start_end_and_agent_id() {
             args,
             ok,
             result_preview,
+            subagent_name,
         } => {
             assert_eq!(request_id, "01HXY9K7TOOLEVT");
             assert_eq!(phase, ToolEventPhase::Start);
@@ -155,6 +156,7 @@ fn tool_events_fixture_decodes_start_end_and_agent_id() {
             assert_eq!(args.unwrap()["file_path"], "/tmp/notes.md");
             assert_eq!(ok, None);
             assert_eq!(result_preview, None);
+            assert_eq!(subagent_name, None, "the fixture frame is unlabeled");
         }
         other => panic!("expected ToolEvent start, got {other:?}"),
     }

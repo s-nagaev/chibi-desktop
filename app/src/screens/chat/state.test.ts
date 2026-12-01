@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
-import type { AgentEventEvent, StoredThread, ThreadMeta } from '../../transport/types';
+import type { AgentEventEvent, StoredThread, ThreadMeta, ToolEventEvent } from '../../transport/types';
 import { errors } from '../../stores/errors.svelte';
 import { threads } from '../../stores/threads.svelte';
 import { groupThreadsByAge } from '../../stores/groupThreads';
@@ -194,7 +194,7 @@ describe('Subagent panel state (agent_event only)', () => {
     return { requestId: 'r-9', threadId, event, active, ...extra };
   }
 
-  it('tracks started/finished rows and the queued counter', async () => {
+  it('tracks started/finished rows and the done counter', async () => {
     const state = seededState({ models: false, subagents: true });
     state.attach();
     // The gate arms when the scripted get_ready_info settles.
@@ -204,14 +204,14 @@ describe('Subagent panel state (agent_event only)', () => {
     mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 3, name: 'explore' }));
     mock().emit('backend://agent_event', agentEvent(threadId, 'started', 2, { total: 3, name: 'run-tests' }));
     flushSync();
-    expect(state.subagentSummary).toEqual({ running: 2, done: 0, queued: 1 });
+    expect(state.subagentSummary).toEqual({ running: 2, done: 0, error: 0 });
 
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'explore' }));
-    expect(state.subagentSummary).toEqual({ running: 1, done: 1, queued: 1 });
+    expect(state.subagentSummary).toEqual({ running: 1, done: 1, error: 0 });
 
     // The zero-active finished is the authoritative retire signal.
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0, { name: 'run-tests' }));
-    expect(state.subagentSummary).toEqual({ running: 0, done: 2, queued: 1 });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 2, error: 0 });
   });
 
   it('stays fully inert when the capability is not advertised', () => {
@@ -222,7 +222,7 @@ describe('Subagent panel state (agent_event only)', () => {
     mock().emit('backend://agent_event', agentEvent(state.threadId, 'started', 1, { total: 2, name: 'explore' }));
     flushSync();
     expect(state.subagentRows).toHaveLength(0);
-    expect(state.subagentSummary).toEqual({ running: 0, done: 0, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
   });
 
   it('arms on a ready event that advertises subagents', () => {
@@ -239,7 +239,7 @@ describe('Subagent panel state (agent_event only)', () => {
     expect(state.subagentsEnabled).toBe(true);
     mock().emit('backend://agent_event', agentEvent(state.threadId, 'started', 1, { total: 1, name: 'explore' }));
     flushSync();
-    expect(state.subagentSummary).toEqual({ running: 1, done: 0, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 0 });
   });
 
   it('does not push a phantom row for the nameless zero-active retire', async () => {
@@ -253,8 +253,8 @@ describe('Subagent panel state (agent_event only)', () => {
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0));
     flushSync();
     expect(state.subagentRows).toHaveLength(1);
-    expect(state.subagentRows[0]).toEqual({ name: 'explore', state: 'done' });
-    expect(state.subagentSummary).toEqual({ running: 0, done: 1, queued: 0 });
+    expect(state.subagentRows[0]).toMatchObject({ name: 'explore', model: 'explore', state: 'done' });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 1, error: 0 });
   });
 
   it('clears drained rows when the result frame completes the turn', async () => {
@@ -275,7 +275,7 @@ describe('Subagent panel state (agent_event only)', () => {
     await send;
     flushSync();
     expect(state.subagentRows).toHaveLength(0);
-    expect(state.subagentSummary).toEqual({ running: 0, done: 0, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
   });
 
   it('keeps background rows across the result until the retire signal', async () => {
@@ -299,11 +299,11 @@ describe('Subagent panel state (agent_event only)', () => {
     await send;
     flushSync();
     expect(state.subagentRows).toHaveLength(2);
-    expect(state.subagentRows[1]).toEqual({ name: 'b', state: 'running' });
+    expect(state.subagentRows[1]).toMatchObject({ name: 'b', model: 'b', state: 'running' });
 
     // The backend's nameless zero-active finished retires the background row.
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0));
-    expect(state.subagentSummary).toEqual({ running: 0, done: 2, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 2, error: 0 });
   });
 
   it('evicts the oldest finished rows at the cap and keeps the summary honest', async () => {
@@ -324,7 +324,7 @@ describe('Subagent panel state (agent_event only)', () => {
     flushSync();
     expect(state.subagentRows).toHaveLength(20);
     expect(state.subagentRows[0].name).toBe('s1');
-    expect(state.subagentSummary).toEqual({ running: 15, done: 6, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 15, done: 6, error: 0 });
   });
 
   it('keeps no rows across thread switches and ignores the old thread', async () => {
@@ -352,6 +352,88 @@ describe('Subagent panel state (agent_event only)', () => {
     expect(state.subagentRows).toHaveLength(0);
   });
 
+  it('restores in-flight rows when a thread with live subagents reopens', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadA = state.threadId;
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 2, { total: 2, name: 'explore', id: 'a1' }));
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 2, { total: 2, name: 'run-tests', id: 'a2' }));
+    expect(state.subagentRows.map((r) => r.state)).toEqual(['running', 'running']);
+
+    mock()
+      .respond('thread_load', {
+        id: 'thread-b',
+        title: 'Other',
+        createdAt: 1,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread('thread-b');
+    expect(state.subagentRows).toHaveLength(0);
+
+    // While thread A is in the background its subagents keep reporting, and
+    // the frames update the stashed panel rather than being dropped.
+    mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 1, { name: 'explore', id: 'a1' }));
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 2, { name: 'polish', id: 'a3' }));
+
+    mock()
+      .respond('thread_load', {
+        id: threadA,
+        title: 'A',
+        createdAt: 0,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread(threadA);
+    // The stashed rows come back with their states and timers (startedAt).
+    expect(state.subagentRows.map((r) => [r.id, r.state])).toEqual([
+      ['a1', 'done'],
+      ['a2', 'running'],
+      ['a3', 'running'],
+    ]);
+    expect(state.subagentSummary).toEqual({ running: 2, done: 1, error: 0 });
+    expect(state.subagentRows[1].startedAt).toBeGreaterThan(0);
+  });
+
+  it('drops the restored panel once the reopened thread\'s turn settles', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadA = state.threadId;
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 1, { total: 1, name: 'explore', id: 'a1' }));
+
+    mock()
+      .respond('thread_load', {
+        id: 'thread-b',
+        title: 'Other',
+        createdAt: 1,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread('thread-b');
+    // The background turn finishes and the zero-active retire closes it out.
+    mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 0, { name: 'explore', id: 'a1' }));
+
+    mock()
+      .respond('thread_load', {
+        id: threadA,
+        title: 'A',
+        createdAt: 0,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread(threadA);
+    // A settled turn's finished rows come from the thread history: no stale
+    // pills are resurrected on reopen.
+    expect(state.subagentRows).toHaveLength(0);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
+  });
+
   it('keeps same-named concurrent subagents as distinct id-keyed rows', async () => {
     const state = seededState({ subagents: true });
     state.attach();
@@ -364,13 +446,13 @@ describe('Subagent panel state (agent_event only)', () => {
     // The bug: a name-keyed panel collapsed these two into one row.
     expect(state.subagentRows).toHaveLength(2);
     expect(state.subagentRows.map((r) => r.id)).toEqual(['a1', 'a2']);
-    expect(state.subagentSummary).toEqual({ running: 2, done: 0, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 2, done: 0, error: 0 });
 
     // A finish for one instance retires exactly that row, by id.
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'explore', id: 'a1' }));
     flushSync();
     expect(state.subagentRows.map((r) => r.state)).toEqual(['done', 'running']);
-    expect(state.subagentSummary).toEqual({ running: 1, done: 1, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 1, done: 1, error: 0 });
   });
 
   it('retires the oldest running same-named row when an id-less finish arrives', async () => {
@@ -388,7 +470,170 @@ describe('Subagent panel state (agent_event only)', () => {
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'worker' }));
     flushSync();
     expect(state.subagentRows.map((r) => r.state)).toEqual(['done', 'running']);
-    expect(state.subagentSummary).toEqual({ running: 1, done: 1, queued: 0 });
+    expect(state.subagentSummary).toEqual({ running: 1, done: 1, error: 0 });
+  });
+});
+
+describe('Subagent panel enrichment (delegate tool_event frames)', () => {
+  /** Wire-faithful `agent_event` frame for the open thread. */
+  function agentEvent(
+    threadId: string,
+    event: 'started' | 'finished',
+    active: number,
+    extra: { total?: number; name?: string; id?: string } = {},
+  ): AgentEventEvent {
+    return { requestId: 'r-9', threadId, event, active, ...extra };
+  }
+
+  /** Wire-faithful `tool_event` frame for a delegation call on the open thread. */
+  function delegateEvent(
+    threadId: string,
+    phase: 'start' | 'end',
+    extra: {
+      args?: unknown;
+      ok?: boolean;
+      resultPreview?: string;
+      subagentName?: string | null;
+    } = {},
+  ): ToolEventEvent {
+    return { requestId: 'r-d', threadId, phase, name: 'delegate_task', ...extra };
+  }
+
+  it('labels the row with subagent_name and the parsed model', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    // The delegation start frame precedes the spawn it produces.
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { prompt: 'explore the repo', provider_and_model: 'Melious/glm-5.3-flash' },
+      subagentName: 'explore-transport',
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'glm-5.3-flash' }));
+    flushSync();
+
+    expect(state.subagentRows).toHaveLength(1);
+    expect(state.subagentRows[0]).toMatchObject({
+      name: 'explore-transport',
+      model: 'glm-5.3-flash',
+      state: 'running',
+    });
+  });
+
+  it('falls back to the model label on frames without subagent_name', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { provider_and_model: 'Melious/glm-5.3-flash' },
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'glm-5.3-flash' }));
+    flushSync();
+
+    expect(state.subagentRows[0]).toMatchObject({ name: 'glm-5.3-flash', model: 'glm-5.3-flash' });
+  });
+
+  it('parses the legacy model_name pair and matches the spawn by model', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { prompt: 'x', provider_name: 'Melious', model_name: 'deepseek-v4.1-flash' },
+      subagentName: 'worker',
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'deepseek-v4.1-flash' }));
+    flushSync();
+
+    expect(state.subagentRows[0]).toMatchObject({ name: 'worker', model: 'deepseek-v4.1-flash' });
+  });
+
+  it('keeps the model-label display when the toolEvents gate is off', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'glm-5.3-flash' }));
+    flushSync();
+    expect(state.subagentRows[0]).toMatchObject({ name: 'glm-5.3-flash', model: 'glm-5.3-flash' });
+  });
+
+  it('fails the oldest running row on an ok:false delegation end and keeps the error through the finish', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { provider_and_model: 'Melious/glm-5.3-flash' },
+      subagentName: 'fix-lint',
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'glm-5.3-flash', id: 'w1' }));
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { provider_and_model: 'Melious/glm-5.3-flash' },
+      subagentName: 'run-tests',
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 2, { name: 'glm-5.3-flash', id: 'w2' }));
+    flushSync();
+
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'end', {
+      ok: false,
+      resultPreview: 'clippy -D warnings failed\nexit 1',
+    }));
+    flushSync();
+    expect(state.subagentRows.map((r) => r.state)).toEqual(['error', 'running']);
+    expect(state.subagentRows[0].error).toBe('clippy -D warnings failed');
+    expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 1 });
+
+    // The generic finished event never downgrades a failed row.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 1, { name: 'glm-5.3-flash', id: 'w1' }));
+    flushSync();
+    expect(state.subagentRows[0].state).toBe('error');
+    expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 1 });
+  });
+
+  it('clears terminal rows on the result frame including error rows', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    mock()
+      .respond('send_request', { requestId: 'r-err' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const send = state.sendUserMessage('go');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', { args: {} }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'm' }));
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'end', { ok: false, resultPreview: 'boom' }));
+    flushSync();
+    expect(state.subagentRows.map((r) => r.state)).toEqual(['error']);
+
+    mock().emit('backend://result', { requestId: 'r-err', threadId, content: 'done' });
+    await send;
+    flushSync();
+    expect(state.subagentRows).toHaveLength(0);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
+  });
+
+  it('ignores delegation frames of background (not open) threads', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+
+    mock().emit('backend://tool_event', delegateEvent('other-thread', 'start', {
+      args: { provider_and_model: 'Melious/glm-5.3-flash' },
+      subagentName: 'elsewhere',
+    }));
+    flushSync();
+    // The open thread's next spawn consumes nothing: the frame was foreign.
+    mock().emit('backend://agent_event', agentEvent(state.threadId, 'started', 1, { name: 'glm-5.3-flash' }));
+    flushSync();
+    expect(state.subagentRows[0]).toMatchObject({ name: 'glm-5.3-flash', model: 'glm-5.3-flash' });
   });
 });
 
@@ -846,12 +1091,56 @@ describe('ChatState.rename (user-initiated)', () => {
     expect((save?.args as { thread: StoredThread }).thread.title).toBe('My rename');
   });
 
+  it('sends the backend rename command after the local save', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_save', {
+        id: state.threadId, title: 'Old', createdAt: 0, updatedAt: 0, messageCount: 0,
+      })
+      .respond('thread_list', [])
+      .respond('rename_thread', { requestId: 'rt-1' });
+
+    await state.rename('Durable name');
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'rename_thread')).toBe(true),
+    );
+    const call = mock().invocations.filter((i) => i.cmd === 'rename_thread').pop();
+    expect(call?.args).toEqual({ threadId: state.threadId, name: 'Durable name' });
+  });
+
+  it('keeps the local rename when the backend command fails', async () => {
+    const state = seededState();
+    mock()
+      .respond('thread_save', {
+        id: state.threadId, title: 'Old', createdAt: 0, updatedAt: 0, messageCount: 0,
+      })
+      .respond('thread_list', [])
+      .respond(
+        'rename_thread',
+        Object.assign(new Error('not connected'), {
+          code: 'not_connected',
+          message: 'The backend is not connected.',
+        }),
+      );
+
+    // The rename itself must not throw: the backend persistence is
+    // fire-and-forget, the local title is already authoritative.
+    await state.rename('Still mine');
+    expect(state.title).toBe('Still mine');
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'rename_thread')).toBe(true),
+    );
+  });
+
   it('ignores an empty title and saves nothing', async () => {
     const state = seededState();
     const baseline = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    const renamesBefore = mock().invocations.filter((i) => i.cmd === 'rename_thread').length;
     await state.rename('   ');
     expect(state.title).toBe('New chat');
     expect(mock().invocations.filter((i) => i.cmd === 'thread_save').length).toBe(baseline);
+    // The invocation log is a file-wide singleton: assert on deltas.
+    expect(mock().invocations.filter((i) => i.cmd === 'rename_thread').length).toBe(renamesBefore);
   });
 });
 
@@ -1278,8 +1567,11 @@ describe('Thread fork (sidebar, /new_thread_with_current_context)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     const forkArgs = (
       mock().invocations.filter((i) => i.cmd === 'fork_thread').pop()?.args ?? {}
-    ) as { sourceThreadId: string; newThreadId: string };
+    ) as { sourceThreadId: string; newThreadId: string; name?: string };
     expect(forkArgs.sourceThreadId).toBe(sourceId);
+    // The clone registers this name on the backend, so the stored name never
+    // degrades to the numeric wire id placeholder.
+    expect(forkArgs.name).toBe('Fork of Demo');
 
     // The backend's terminal frame travels on the destination thread's id;
     // the regular handlers must ignore it, the fork wait must resolve on it.
@@ -1320,8 +1612,9 @@ describe('Thread fork (sidebar, /new_thread_with_current_context)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     const forkArgs = (
       mock().invocations.filter((i) => i.cmd === 'fork_thread').pop()?.args ?? {}
-    ) as { sourceThreadId: string; newThreadId: string };
+    ) as { sourceThreadId: string; newThreadId: string; name?: string };
     expect(forkArgs.sourceThreadId).toBe('t-other');
+    expect(forkArgs.name).toBe('Fork of Other chat');
 
     mock().emit('backend://result', {
       requestId: 'f-2',
@@ -1700,5 +1993,503 @@ describe('Tool-call visibility (tool_event)', () => {
 
     mock().emit('backend://result', { requestId: 'r-gated', threadId, content: 'done' });
     await send;
+  });
+});
+
+/** The wire is JSON: normalize through it (a $state deep proxy survives
+ * JSON.stringify but not structuredClone). */
+function jsonClone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** A thread_load/thread_save pair backed by a mutable per-id store. */
+function scriptThreadStore(): { store: Map<string, StoredThread> } {
+  const store = new Map<string, StoredThread>();
+  mock()
+    .respondWith('thread_load', (args) => {
+      const id = (args as { threadId: string }).threadId;
+      const stored = store.get(id);
+      if (!stored) throw Object.assign(new Error('not found'), { code: 'not_found' });
+      return jsonClone(stored);
+    })
+    .respondWith('thread_save', (args) => {
+      const thread = (args as { thread: StoredThread }).thread;
+      store.set(thread.id, jsonClone(thread));
+      return {
+        id: thread.id,
+        title: thread.title,
+        createdAt: thread.createdAt ?? 0,
+        updatedAt: thread.updatedAt ?? 0,
+        messageCount: thread.messages.length,
+      };
+    });
+  return { store };
+}
+
+describe('In-flight turns across chat switches', () => {
+  it('delivers the response of a turn that streamed while its thread was in the background', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'A', createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'hello' }],
+    });
+    store.set('thread-b', {
+      id: 'thread-b', title: 'B', createdAt: 2,
+      messages: [{ id: 'mb-u', role: 'user', content: 'other' }],
+    });
+    mock().respond('send_request', { requestId: 'r-bg' }).respond('get_cwd', undefined);
+
+    const send = state.sendUserMessage('hello');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://delta', { requestId: 'r-bg', threadId: threadA, text: 'Hel' });
+    flushSync();
+
+    // Switch away mid-stream: chat B takes over the view, the turn keeps running.
+    await state.openThread('thread-b');
+    expect(state.threadId).toBe('thread-b');
+    expect(state.inFlight).toBe(false);
+
+    // The stream keeps flowing into the retained turn while B is open.
+    mock().emit('backend://delta', { requestId: 'r-bg', threadId: threadA, text: 'lo' });
+    mock().emit('backend://result', {
+      requestId: 'r-bg',
+      threadId: threadA,
+      content: 'Hello, world.',
+      model: 'glm-5.3-flash',
+    });
+    await send;
+    await vi.waitFor(() => {
+      const savedA = store.get(threadA);
+      expect(savedA?.messages.map((m) => m.content)).toEqual(['hello', 'Hello, world.']);
+    });
+
+    // Back to A: the completed answer is there, no stuck streaming pill.
+    await state.openThread(threadA);
+    expect(state.messages.map((m) => [m.role, m.content, m.streaming])).toEqual([
+      ['user', 'hello', false],
+      ['assistant', 'Hello, world.', false],
+    ]);
+    expect(state.inFlight).toBe(false);
+  });
+
+  it('keeps a running turn alive across the switch and back, deltas and tool calls included', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'A', createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'go' }],
+    });
+    store.set('thread-b', {
+      id: 'thread-b', title: 'B', createdAt: 2, messages: [],
+    });
+    mock().respond('send_request', { requestId: 'r-live' }).respond('get_cwd', undefined);
+
+    const send = state.sendUserMessage('go');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+
+    mock().emit('backend://tool_event', {
+      requestId: 'r-live', threadId: threadA, phase: 'start', name: 'read_file', args: {},
+    });
+    flushSync();
+    await state.openThread('thread-b');
+
+    // Turn events for the background thread still land on the retained turn.
+    mock().emit('backend://tool_event', {
+      requestId: 'r-live', threadId: threadA, phase: 'end', name: 'read_file', ok: true, resultPreview: 'ok',
+    });
+    mock().emit('backend://delta', { requestId: 'r-live', threadId: threadA, text: 'partial' });
+    flushSync();
+
+    await state.openThread(threadA);
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.content).toBe('partial');
+    expect(assistant?.streaming).toBe(true);
+    expect(assistant?.toolCalls).toEqual([
+      expect.objectContaining({ name: 'read_file', running: false, ok: true, resultPreview: 'ok' }),
+    ]);
+    expect(state.inFlight).toBe(true);
+
+    mock().emit('backend://result', { requestId: 'r-live', threadId: threadA, content: 'partial answer' });
+    await send;
+    expect(assistant?.streaming).toBe(false);
+    expect(state.inFlight).toBe(false);
+    await vi.waitFor(() => {
+      expect(store.get(threadA)?.messages.at(-1)?.content).toBe('partial answer');
+    });
+  });
+
+  it('marks a background turn lost on disconnect and persists the partial answer', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'A', createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'hello' }],
+    });
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    mock().respond('send_request', { requestId: 'r-lost' }).respond('get_cwd', undefined);
+
+    const send = state.sendUserMessage('hello');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://delta', { requestId: 'r-lost', threadId: threadA, text: 'par' });
+    flushSync();
+    await state.openThread('thread-b');
+    // The open thread's banner is not hijacked by another thread's loss.
+    expect(state.lostCount).toBe(0);
+
+    mock().emit('backend://connection', { state: 'disconnected', detail: 'pipe broken' });
+    await send;
+    await vi.waitFor(() => {
+      const savedA = store.get(threadA);
+      expect(savedA?.messages).toHaveLength(2);
+      expect(savedA?.messages[1].content).toBe('par');
+    });
+
+    await state.openThread(threadA);
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.content).toBe('par');
+    expect(assistant?.streaming).toBe(false);
+    expect(state.inFlight).toBe(false);
+  });
+});
+
+describe('Tool-call persistence in the snapshot', () => {
+  it('persists tool calls with the thread snapshot and restores them on reopen', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'A', createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'read it' }],
+    });
+    mock().respond('send_request', { requestId: 'r-persist' }).respond('get_cwd', undefined);
+
+    const send = state.sendUserMessage('read it');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-persist', threadId: threadA, phase: 'start', name: 'read_file', args: { file_path: '/tmp/a.txt' },
+    });
+    mock().emit('backend://tool_event', {
+      requestId: 'r-persist', threadId: threadA, phase: 'end', name: 'read_file', ok: true, resultPreview: 'contents',
+    });
+    mock().emit('backend://result', { requestId: 'r-persist', threadId: threadA, content: 'done' });
+    await send;
+
+    // The snapshot carries the settled tool-call entries.
+    const stored = store.get(threadA);
+    expect(stored?.messages[1].toolCalls).toEqual([
+      {
+        id: expect.any(String),
+        name: 'read_file',
+        args: { file_path: '/tmp/a.txt' },
+        ok: true,
+        resultPreview: 'contents',
+        running: false,
+      },
+    ]);
+
+    // A reopen (or chat switch) rehydrates them onto the message.
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    await state.openThread('thread-b');
+    await state.openThread(threadA);
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.toolCalls).toEqual([
+      expect.objectContaining({ name: 'read_file', running: false, ok: true, resultPreview: 'contents' }),
+    ]);
+  });
+
+  it('keeps messages without tool calls free of the field', async () => {
+    const state = seededState();
+    state.attach();
+    const { store } = scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-plain' });
+    await state.sendUserMessage('plain');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://result', { requestId: 'r-plain', threadId: state.threadId, content: 'done' });
+    await state.save();
+    expect(store.get(state.threadId)?.messages[1].toolCalls).toBeNull();
+  });
+});
+
+describe('Late tool events after the request left pending', () => {
+  it('reattaches an end event that arrived after the terminal frame', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-late-end' }).respond('get_cwd', undefined);
+
+    await state.sendUserMessage('run it');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-end', threadId: threadA, phase: 'start', name: 'sleep', args: { s: 7 },
+    });
+    // The terminal frame is processed first (the bridge pumps tool_event and
+    // result through separate tasks, so the end frame can land behind it).
+    mock().emit('backend://result', { requestId: 'r-late-end', threadId: threadA, content: 'done' });
+    await vi.waitFor(() => expect(state.pendingCount).toBe(0));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-end', threadId: threadA, phase: 'end', name: 'sleep', ok: true, resultPreview: 'zzz',
+    });
+
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.toolCalls?.[0]).toMatchObject({ running: false, ok: true, resultPreview: 'zzz' });
+    // The late outcome reaches the snapshot instead of persisting a phantom
+    // running call (which a chat switch would then rehydrate).
+    await state.save();
+    expect(store.get(threadA)?.messages[1].toolCalls?.[0]).toMatchObject({
+      running: false,
+      ok: true,
+      resultPreview: 'zzz',
+    });
+  });
+
+  it('reattaches a whole tool call reordered behind the terminal frame', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-late-call' }).respond('get_cwd', undefined);
+
+    await state.sendUserMessage('two calls');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-call', threadId: threadA, phase: 'start', name: 'read_file', args: { p: 1 },
+    });
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-call', threadId: threadA, phase: 'end', name: 'read_file', ok: true,
+    });
+    mock().emit('backend://result', { requestId: 'r-late-call', threadId: threadA, content: 'done' });
+    await vi.waitFor(() => expect(state.pendingCount).toBe(0));
+    // The second call's frames both arrive behind the result frame: the call
+    // must still render (and persist), not vanish with the next chat switch.
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-call', threadId: threadA, phase: 'start', name: 'grep', args: { q: 'x' },
+    });
+    mock().emit('backend://tool_event', {
+      requestId: 'r-late-call', threadId: threadA, phase: 'end', name: 'grep', ok: false, resultPreview: 'boom',
+    });
+
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.toolCalls).toHaveLength(2);
+    expect(assistant?.toolCalls?.[1]).toMatchObject({ name: 'grep', running: false, ok: false });
+    await state.save();
+    expect(store.get(threadA)?.messages[1].toolCalls).toHaveLength(2);
+    // And the round trip through a chat switch keeps both.
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    await state.openThread('thread-b');
+    await state.openThread(threadA);
+    expect(state.messages.find((m) => m.role === 'assistant')?.toolCalls).toHaveLength(2);
+  });
+
+  it('reattaches events of a request superseded by a newer send', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    scriptThreadStore();
+    let sendSeq = 0;
+    mock()
+      .respondWith('send_request', () => ({ requestId: `r-seq-${sendSeq++}` }))
+      .respond('get_cwd', undefined);
+
+    await state.sendUserMessage('first');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-seq-0', threadId: threadA, phase: 'start', name: 'sleep', args: { s: 7 },
+    });
+    // A new send supersedes the first request (its pending entry is dropped).
+    await state.sendUserMessage('second');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    // The superseded turn's closing event arrives after the supersede: the
+    // outcome must reach its message instead of parking forever. (Persisting
+    // the superseded turn itself needs its terminal frame, which the pending
+    // drop also swallows today; that gap is out of scope here.)
+    mock().emit('backend://tool_event', {
+      requestId: 'r-seq-0', threadId: threadA, phase: 'end', name: 'sleep', ok: true, resultPreview: 'zzz',
+    });
+
+    const first = state.messages.find((m) => m.role === 'assistant');
+    expect(first?.toolCalls?.[0]).toMatchObject({ running: false, ok: true, resultPreview: 'zzz' });
+    // The second (superseding) turn is untouched.
+    const second = state.messages.filter((m) => m.role === 'assistant')[1];
+    expect(second?.toolCalls ?? []).toHaveLength(0);
+  });
+
+  it('persists a late outcome of a background turn that already saved', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-bg' }).respond('get_cwd', undefined);
+
+    await state.sendUserMessage('long turn');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-bg', threadId: threadA, phase: 'start', name: 'sleep', args: { s: 7 },
+    });
+    // Switch away; the turn settles in the background and is persisted.
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    await state.openThread('thread-b');
+    mock().emit('backend://result', { requestId: 'r-bg', threadId: threadA, content: 'woke' });
+    await vi.waitFor(() => {
+      const stored = store.get(threadA);
+      expect(stored?.messages.some((m) => m.role === 'assistant' && m.content === 'woke')).toBe(true);
+    });
+    // The lagged end frame lands after that save: the stored entry must be
+    // overlaid with the settled outcome.
+    mock().emit('backend://tool_event', {
+      requestId: 'r-bg', threadId: threadA, phase: 'end', name: 'sleep', ok: true, resultPreview: 'zzz',
+    });
+    await vi.waitFor(() => {
+      const storedCall = store.get(threadA)?.messages.find((m) => m.role === 'assistant')?.toolCalls?.[0];
+      expect(storedCall).toMatchObject({ running: false, ok: true, resultPreview: 'zzz' });
+    });
+    // Reopening the thread shows the settled call, not a phantom running one.
+    await state.openThread(threadA);
+    expect(state.messages.find((m) => m.role === 'assistant')?.toolCalls?.[0]).toMatchObject({
+      running: false,
+      ok: true,
+    });
+  });
+
+  it('keeps events of unknown requests parked instead of misattributing them', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-mine' }).respond('get_cwd', undefined);
+
+    await state.sendUserMessage('mine');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    // A subagent-internal request id this shell never submitted: no
+    // correlation exists, so the event must not land on an arbitrary message.
+    mock().emit('backend://tool_event', {
+      requestId: 'sub-internal-1', threadId: threadA, phase: 'start', name: 'sleep', args: {},
+    });
+    const mine = state.messages.find((m) => m.role === 'assistant');
+    expect(mine?.toolCalls ?? []).toHaveLength(0);
+  });
+});
+
+describe('Subagent-only activity and background continuation answers', () => {
+  /** Wire-faithful `agent_event` frame. */
+  function agentEvent(
+    threadId: string,
+    event: 'started' | 'finished',
+    active: number,
+    extra: { total?: number; name?: string; id?: string } = {},
+  ): AgentEventEvent {
+    return { requestId: 'r-9', threadId, event, active, ...extra };
+  }
+
+  it('keeps the working status while only subagents run in the open thread', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    // A subagent starts without a request in flight (the main turn already
+    // settled): the thread is not idle while the row runs.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 1, name: 'explore', id: 'a1' }));
+    flushSync();
+    expect(state.workingStatus(threadId)).toBe('working');
+
+    // The authoritative zero-active retire ends the activity.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0, { name: 'explore', id: 'a1' }));
+    flushSync();
+    expect(state.workingStatus(threadId)).toBeNull();
+  });
+
+  it('keeps the working status on a background thread whose stashed subagents run', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadA = state.threadId;
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 1, { total: 1, name: 'explore', id: 'a1' }));
+    flushSync();
+
+    mock()
+      .respond('thread_load', {
+        id: 'thread-b',
+        title: 'Other',
+        createdAt: 1,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread('thread-b');
+    // The stashed panel keeps the row alive in the background, so thread A
+    // still reads as working.
+    expect(state.workingStatus(threadA)).toBe('working');
+
+    // The zero-active retire drops the stash: nothing is live anymore.
+    mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 0, { name: 'explore', id: 'a1' }));
+    expect(state.workingStatus(threadA)).toBeNull();
+  });
+
+  it('persists and renders a background continuation answer for a thread that is not open', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA,
+      title: 'A',
+      createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'hello' }],
+    });
+    store.set('thread-b', {
+      id: 'thread-b',
+      title: 'B',
+      createdAt: 2,
+      messages: [{ id: 'mb-u', role: 'user', content: 'other' }],
+    });
+    mock().respondWith('thread_list', () => [
+      {
+        id: threadA,
+        title: 'A',
+        createdAt: 1,
+        updatedAt: 2,
+        messageCount: store.get(threadA)?.messages.length ?? 0,
+      },
+    ]);
+
+    await state.openThread(threadA);
+    await state.openThread('thread-b');
+
+    // The continuation answer lands while thread A is in the background.
+    mock().emit('backend://message', { threadId: threadA, content: 'continuation answer', model: 'glm-5.3-flash' });
+    await vi.waitFor(() => {
+      const storedA = store.get(threadA);
+      expect(storedA?.messages.map((m) => m.content)).toEqual(['hello', 'continuation answer']);
+    });
+
+    // The sidebar list refresh rode the same save: the row's message count
+    // grew past its last-seen baseline, which is the unread marker.
+    await vi.waitFor(() => {
+      expect(threads.list.find((t) => t.id === threadA)?.messageCount).toBe(2);
+    });
+
+    // Back to A: the answer is rendered like any stored message.
+    await state.openThread(threadA);
+    expect(state.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', 'hello'],
+      ['assistant', 'continuation answer'],
+    ]);
+    expect(state.messages[1].streaming).toBe(false);
   });
 });

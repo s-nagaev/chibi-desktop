@@ -1599,7 +1599,9 @@ fn agent_pump(
 /// UUID from its table (like `status_pump`). Unknown ids cannot be routed and
 /// are skipped with a diagnostics trace. `args`/`ok`/`result_preview` travel
 /// verbatim (the backend already capped `args`/`result_preview` at 2000
-/// chars); `null` optionals are stripped by `no_nulls`.
+/// chars); `null` optionals are stripped by `no_nulls`, so a delegation
+/// frame's `subagentName` is absent on the wire when the backend did not
+/// label the call.
 fn tool_pump(
     mut rx: broadcast::Receiver<chibi_client::request_pipeline::ToolEventUpdate>,
     sink: Arc<dyn EventSink>,
@@ -1627,6 +1629,7 @@ fn tool_pump(
                             "args": update.args,
                             "ok": update.ok,
                             "resultPreview": update.result_preview,
+                            "subagentName": update.subagent_name,
                         })),
                     );
                 }
@@ -2614,6 +2617,7 @@ mod tests {
             args: Some(json!({ "file_path": "/tmp/notes.md" })),
             ok: None,
             result_preview: None,
+            subagent_name: Some("explore-transport".to_owned()),
         })
         .expect("routable start is delivered");
         tx.send(ToolEventUpdate {
@@ -2623,6 +2627,7 @@ mod tests {
             args: None,
             ok: Some(true),
             result_preview: Some("# Notes".to_owned()),
+            subagent_name: None,
         })
         .expect("routable end is delivered");
         tx.send(ToolEventUpdate {
@@ -2632,6 +2637,7 @@ mod tests {
             args: None,
             ok: None,
             result_preview: None,
+            subagent_name: None,
         })
         .expect("unroutable frame is consumed and dropped");
         drop(tx);
@@ -2650,8 +2656,16 @@ mod tests {
         assert_eq!(events[0]["phase"], json!("start"));
         assert_eq!(events[0]["name"], json!("read_file"));
         assert_eq!(events[0]["args"]["file_path"], json!("/tmp/notes.md"));
+        assert_eq!(
+            events[0]["subagentName"],
+            json!("explore-transport"),
+            "the delegation label travels to the webview: {:?}",
+            events[0]
+        );
         assert!(
-            events[0].get("ok").is_none() && events[0].get("resultPreview").is_none(),
+            events[0].get("ok").is_none()
+                && events[0].get("resultPreview").is_none()
+                && events[1].get("subagentName").is_none(),
             "null optionals stay off the payload: {events:?}"
         );
         assert_eq!(events[1]["phase"], json!("end"));
