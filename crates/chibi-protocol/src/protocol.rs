@@ -279,9 +279,10 @@ pub struct Attachment {
     pub thread_id: i64,
     /// Backend message id the attachment metadata is persisted on. `null` in
     /// v1 live pushes (the assistant message is persisted after the turn
-    /// completes); present on history entries.
+    /// completes); present on history entries. The backend emits an integer
+    /// (`Message.id: int`), so the wire type is a number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
+    pub message_id: Option<u64>,
     /// Role of the owning message (history entries only, e.g. `assistant`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -1662,8 +1663,9 @@ mod tests {
     }
 
     /// The `attachments_result` history shape parses: entries carry the
-    /// owning `message_id`/`role`, no `request_id`, and unknown extras are
-    /// tolerated (the backend may grow fields without breaking the client).
+    /// owning `message_id`/`role` as the backend emits them (integer
+    /// `Message.id`), no `request_id`, and unknown extras are tolerated
+    /// (the backend may grow fields without breaking the client).
     #[test]
     fn attachments_result_history_entries_parse() {
         let frame = r#"{
@@ -1672,7 +1674,7 @@ mod tests {
             "thread_id": 42,
             "attachments": [
                 {
-                    "message_id": "m1",
+                    "message_id": 101,
                     "role": "assistant",
                     "kind": "image",
                     "mime_type": "image/jpeg",
@@ -1684,7 +1686,7 @@ mod tests {
                     "some_future_field": {"nested": true}
                 },
                 {
-                    "message_id": "m2",
+                    "message_id": 102,
                     "role": "user",
                     "kind": "file",
                     "mime_type": "application/pdf",
@@ -1705,12 +1707,61 @@ mod tests {
                 assert_eq!(request_id, "ga1");
                 assert_eq!(thread_id, 42);
                 assert_eq!(attachments.len(), 2);
-                assert_eq!(attachments[0].message_id.as_deref(), Some("m1"));
+                assert_eq!(attachments[0].message_id, Some(101));
                 assert_eq!(attachments[0].role.as_deref(), Some("assistant"));
                 assert_eq!(attachments[0].kind, AttachmentKind::Image);
-                assert_eq!(attachments[1].message_id.as_deref(), Some("m2"));
+                assert_eq!(attachments[1].message_id, Some(102));
                 assert_eq!(attachments[1].kind, AttachmentKind::File);
                 assert_eq!(attachments[1].caption.as_deref(), Some("the report"));
+            }
+            other => panic!("expected AttachmentsResult, got {other:?}"),
+        }
+    }
+
+    /// Regression (review iteration 1): the backend emits `message_id` as an
+    /// integer (`Message.id: int`, asserted numeric in the backend's own
+    /// `test_get_attachments_returns_thread_history`), so the desktop must
+    /// parse the exact `attachments_result` payload the real backend writes.
+    #[test]
+    fn attachments_result_parses_backend_integer_message_ids() {
+        let frame = r#"{
+            "type": "attachments_result",
+            "request_id": "r1",
+            "thread_id": 42,
+            "attachments": [
+                {
+                    "message_id": 1,
+                    "role": "user",
+                    "kind": "image",
+                    "mime_type": "image/png",
+                    "filename": "photo.png",
+                    "size": 10,
+                    "source": "file",
+                    "payload": "/data/uploads/a/b.png",
+                    "caption": null
+                }
+            ]
+        }"#;
+        match serde_json::from_str::<ServerMessage>(frame)
+            .expect("backend attachments_result with integer message_id parses")
+        {
+            ServerMessage::AttachmentsResult {
+                request_id,
+                thread_id,
+                attachments,
+            } => {
+                assert_eq!(request_id, "r1");
+                assert_eq!(thread_id, 42);
+                assert_eq!(attachments.len(), 1);
+                assert_eq!(attachments[0].message_id, Some(1));
+                assert_eq!(attachments[0].role.as_deref(), Some("user"));
+                assert_eq!(attachments[0].kind, AttachmentKind::Image);
+                assert_eq!(attachments[0].mime_type, "image/png");
+                assert_eq!(attachments[0].filename, "photo.png");
+                assert_eq!(attachments[0].size, 10);
+                assert_eq!(attachments[0].source, AttachmentSource::File);
+                assert_eq!(attachments[0].payload, "/data/uploads/a/b.png");
+                assert_eq!(attachments[0].caption, None);
             }
             other => panic!("expected AttachmentsResult, got {other:?}"),
         }

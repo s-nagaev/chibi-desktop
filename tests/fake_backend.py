@@ -204,8 +204,8 @@ GLOBAL_ERROR_MESSAGE = "overloaded"
 # Media attachment payloads (--with-attachments / --with-background-attachment
 # and the `get_attachments` history answer). Deterministic shapes mirroring
 # the real backend's attachment wire contract: live pushes carry the owning
-# request id (or `null` for background), history entries carry
-# `message_id`/`role`.
+# request id (or `null` for background), history entries carry the integer
+# `message_id` (`Message.id: int`)/`role`.
 ATTACHMENT_LIVE_PAYLOAD = {
     "kind": "image",
     "mime_type": "image/png",
@@ -226,7 +226,7 @@ ATTACHMENT_BACKGROUND_PAYLOAD = {
 }
 ATTACHMENTS_HISTORY = [
     {
-        "message_id": "msg-1",
+        "message_id": 1,
         "role": "assistant",
         "kind": "image",
         "mime_type": "image/png",
@@ -237,7 +237,7 @@ ATTACHMENTS_HISTORY = [
         "caption": None,
     },
     {
-        "message_id": "msg-2",
+        "message_id": 2,
         "role": "user",
         "kind": "file",
         "mime_type": "application/pdf",

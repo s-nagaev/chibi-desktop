@@ -1470,10 +1470,10 @@ async fn live_background_attachment_and_history_recovery_work() {
         .expect("history returned");
     assert_eq!(history.len(), 2, "one entry per persisted attachment");
     assert_eq!(history[0].thread_id.as_deref(), Some(thread_id));
-    assert_eq!(history[0].message_id.as_deref(), Some("msg-1"));
+    assert_eq!(history[0].message_id, Some(1));
     assert_eq!(history[0].role.as_deref(), Some("assistant"));
     assert_eq!(history[0].kind, "image");
-    assert_eq!(history[1].message_id.as_deref(), Some("msg-2"));
+    assert_eq!(history[1].message_id, Some(2));
     assert_eq!(history[1].role.as_deref(), Some("user"));
     assert_eq!(history[1].kind, "file");
     assert_eq!(history[1].caption.as_deref(), Some("the report"));

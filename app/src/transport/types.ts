@@ -213,8 +213,9 @@ export interface AttachmentWire {
   requestId?: string;
   /** Local thread uuid the media belongs to (annotated by the bridge). */
   threadId?: string | null;
-  /** Backend message id the metadata is persisted on (history entries only). */
-  messageId?: string | null;
+  /** Backend message id the metadata is persisted on (history entries only);
+   * the backend emits an integer (`Message.id`). */
+  messageId?: number | null;
   /** Role of the owning message (history entries only). */
   role?: string | null;
   /** Presentation kind: image, video, audio or file. */

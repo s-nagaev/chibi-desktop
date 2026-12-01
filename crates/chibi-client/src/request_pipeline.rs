@@ -3000,7 +3000,7 @@ mod tests {
         state.pending.insert("ga1".to_owned(), result_tx);
 
         let frame: ServerMessage = serde_json::from_str(
-            r#"{"type":"attachments_result","request_id":"ga1","thread_id":42,"attachments":[{"message_id":"m1","role":"assistant","kind":"file","mime_type":"application/pdf","filename":"r.pdf","size":9,"source":"file","payload":"/data/uploads/1/42/u","caption":null}]}"#,
+            r#"{"type":"attachments_result","request_id":"ga1","thread_id":42,"attachments":[{"message_id":101,"role":"assistant","kind":"file","mime_type":"application/pdf","filename":"r.pdf","size":9,"source":"file","payload":"/data/uploads/1/42/u","caption":null}]}"#,
         )
         .expect("attachments_result frame parses");
         dispatch_frame(
@@ -3029,7 +3029,7 @@ mod tests {
         assert_eq!(update.request_id, "ga1");
         assert_eq!(update.thread_id, 42);
         assert_eq!(update.attachments.len(), 1);
-        assert_eq!(update.attachments[0].message_id.as_deref(), Some("m1"));
+        assert_eq!(update.attachments[0].message_id, Some(101));
         assert_eq!(update.attachments[0].role.as_deref(), Some("assistant"));
     }
 

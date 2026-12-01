@@ -220,7 +220,7 @@ describe('media attachment surfaces', () => {
     const history: CommandMap['get_attachments'][1] = [
       {
         threadId: 'thread-1',
-        messageId: 'msg-1',
+        messageId: 1,
         role: 'assistant',
         kind: 'image',
         mimeType: 'image/png',
@@ -231,7 +231,7 @@ describe('media attachment surfaces', () => {
       },
       {
         threadId: 'thread-1',
-        messageId: 'msg-2',
+        messageId: 2,
         role: 'user',
         kind: 'file',
         mimeType: 'application/pdf',

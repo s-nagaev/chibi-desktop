@@ -354,8 +354,9 @@ pub struct AttachmentWire {
     /// Local thread UUID the media belongs to (annotated by the pump).
     pub thread_id: Option<String>,
     /// Backend message id the metadata is persisted on (`null` on live v1
-    /// pushes, present on history entries).
-    pub message_id: Option<String>,
+    /// pushes, present on history entries). The backend emits an integer
+    /// (`Message.id: int`), so the wire type is a number.
+    pub message_id: Option<u64>,
     /// Role of the owning message (history entries only).
     pub role: Option<String>,
     /// Presentation kind: image, video, audio or file.
