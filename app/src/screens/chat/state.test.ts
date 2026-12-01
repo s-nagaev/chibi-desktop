@@ -352,6 +352,88 @@ describe('Subagent panel state (agent_event only)', () => {
     expect(state.subagentRows).toHaveLength(0);
   });
 
+  it('restores in-flight rows when a thread with live subagents reopens', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadA = state.threadId;
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 2, { total: 2, name: 'explore', id: 'a1' }));
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 2, { total: 2, name: 'run-tests', id: 'a2' }));
+    expect(state.subagentRows.map((r) => r.state)).toEqual(['running', 'running']);
+
+    mock()
+      .respond('thread_load', {
+        id: 'thread-b',
+        title: 'Other',
+        createdAt: 1,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread('thread-b');
+    expect(state.subagentRows).toHaveLength(0);
+
+    // While thread A is in the background its subagents keep reporting, and
+    // the frames update the stashed panel rather than being dropped.
+    mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 1, { name: 'explore', id: 'a1' }));
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 2, { name: 'polish', id: 'a3' }));
+
+    mock()
+      .respond('thread_load', {
+        id: threadA,
+        title: 'A',
+        createdAt: 0,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread(threadA);
+    // The stashed rows come back with their states and timers (startedAt).
+    expect(state.subagentRows.map((r) => [r.id, r.state])).toEqual([
+      ['a1', 'done'],
+      ['a2', 'running'],
+      ['a3', 'running'],
+    ]);
+    expect(state.subagentSummary).toEqual({ running: 2, done: 1, error: 0 });
+    expect(state.subagentRows[1].startedAt).toBeGreaterThan(0);
+  });
+
+  it('drops the restored panel once the reopened thread\'s turn settles', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadA = state.threadId;
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 1, { total: 1, name: 'explore', id: 'a1' }));
+
+    mock()
+      .respond('thread_load', {
+        id: 'thread-b',
+        title: 'Other',
+        createdAt: 1,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread('thread-b');
+    // The background turn finishes and the zero-active retire closes it out.
+    mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 0, { name: 'explore', id: 'a1' }));
+
+    mock()
+      .respond('thread_load', {
+        id: threadA,
+        title: 'A',
+        createdAt: 0,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread(threadA);
+    // A settled turn's finished rows come from the thread history: no stale
+    // pills are resurrected on reopen.
+    expect(state.subagentRows).toHaveLength(0);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
+  });
+
   it('keeps same-named concurrent subagents as distinct id-keyed rows', async () => {
     const state = seededState({ subagents: true });
     state.attach();
@@ -2300,5 +2382,114 @@ describe('Late tool events after the request left pending', () => {
     });
     const mine = state.messages.find((m) => m.role === 'assistant');
     expect(mine?.toolCalls ?? []).toHaveLength(0);
+  });
+});
+
+describe('Subagent-only activity and background continuation answers', () => {
+  /** Wire-faithful `agent_event` frame. */
+  function agentEvent(
+    threadId: string,
+    event: 'started' | 'finished',
+    active: number,
+    extra: { total?: number; name?: string; id?: string } = {},
+  ): AgentEventEvent {
+    return { requestId: 'r-9', threadId, event, active, ...extra };
+  }
+
+  it('keeps the working status while only subagents run in the open thread', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    // A subagent starts without a request in flight (the main turn already
+    // settled): the thread is not idle while the row runs.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 1, name: 'explore', id: 'a1' }));
+    flushSync();
+    expect(state.workingStatus(threadId)).toBe('working');
+
+    // The authoritative zero-active retire ends the activity.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0, { name: 'explore', id: 'a1' }));
+    flushSync();
+    expect(state.workingStatus(threadId)).toBeNull();
+  });
+
+  it('keeps the working status on a background thread whose stashed subagents run', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadA = state.threadId;
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', 1, { total: 1, name: 'explore', id: 'a1' }));
+    flushSync();
+
+    mock()
+      .respond('thread_load', {
+        id: 'thread-b',
+        title: 'Other',
+        createdAt: 1,
+        messages: [],
+        lastModel: null,
+      })
+      .respond('get_cwd', undefined);
+    await state.openThread('thread-b');
+    // The stashed panel keeps the row alive in the background, so thread A
+    // still reads as working.
+    expect(state.workingStatus(threadA)).toBe('working');
+
+    // The zero-active retire drops the stash: nothing is live anymore.
+    mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 0, { name: 'explore', id: 'a1' }));
+    expect(state.workingStatus(threadA)).toBeNull();
+  });
+
+  it('persists and renders a background continuation answer for a thread that is not open', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA,
+      title: 'A',
+      createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'hello' }],
+    });
+    store.set('thread-b', {
+      id: 'thread-b',
+      title: 'B',
+      createdAt: 2,
+      messages: [{ id: 'mb-u', role: 'user', content: 'other' }],
+    });
+    mock().respondWith('thread_list', () => [
+      {
+        id: threadA,
+        title: 'A',
+        createdAt: 1,
+        updatedAt: 2,
+        messageCount: store.get(threadA)?.messages.length ?? 0,
+      },
+    ]);
+
+    await state.openThread(threadA);
+    await state.openThread('thread-b');
+
+    // The continuation answer lands while thread A is in the background.
+    mock().emit('backend://message', { threadId: threadA, content: 'continuation answer', model: 'glm-5.3-flash' });
+    await vi.waitFor(() => {
+      const storedA = store.get(threadA);
+      expect(storedA?.messages.map((m) => m.content)).toEqual(['hello', 'continuation answer']);
+    });
+
+    // The sidebar list refresh rode the same save: the row's message count
+    // grew past its last-seen baseline, which is the unread marker.
+    await vi.waitFor(() => {
+      expect(threads.list.find((t) => t.id === threadA)?.messageCount).toBe(2);
+    });
+
+    // Back to A: the answer is rendered like any stored message.
+    await state.openThread(threadA);
+    expect(state.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', 'hello'],
+      ['assistant', 'continuation answer'],
+    ]);
+    expect(state.messages[1].streaming).toBe(false);
   });
 });

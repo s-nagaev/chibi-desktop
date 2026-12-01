@@ -34,19 +34,25 @@
    * Master-activity v1 slot (§8.3): the primary source is the latest open
    * `tool_event` start (name + formatted args); the honest status/subagent
    * text is the fallback when no tool is running. No fake names: the line
-   * only ever reports what the stream actually delivered.
+   * only ever reports what the stream actually delivered. Subagents that
+   * outlive the main turn keep the line up too (Bug B): with no request in
+   * flight but running rows in the panel, the turn is not idle.
    */
   type Activity = { kind: 'tool'; name: string; args: string } | { kind: 'status'; text: string };
 
   const activity = $derived.by<Activity | null>(() => {
-    if (!chat.inFlight) return null;
-    const tool = chat.activeTool;
+    const tool = chat.inFlight ? chat.activeTool : null;
     if (tool) return { kind: 'tool', name: tool.name, args: formatToolArgs(tool.args) };
     const running = chat.subagentSummary.running;
-    return {
-      kind: 'status',
-      text: running > 0 ? `Generating \u00b7 ${running} subagents running` : 'Generating\u2026',
-    };
+    if (running > 0) {
+      return {
+        kind: 'status',
+        text: chat.inFlight
+          ? `Generating \u00b7 ${running} subagents running`
+          : `${running} subagent${running === 1 ? '' : 's'} running`,
+      };
+    }
+    return chat.inFlight ? { kind: 'status', text: 'Generating\u2026' } : null;
   });
 
   let conversation: HTMLElement | undefined = $state();
