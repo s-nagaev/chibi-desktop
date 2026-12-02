@@ -593,4 +593,46 @@ describe('describe-copy flow', () => {
       ],
     });
   });
+
+  it('discards the landing copy when its chip was removed while the save was in flight', async () => {
+    stubCanvasSeams();
+    // Block the save until the test removes the chip: the copy lands after
+    // the chip is gone, and the composer must discard it instead of keeping
+    // an orphaned file in the uploads dir.
+    let releaseCopy: (value: StagedUpload) => void = () => {};
+    const lateCopy = new Promise<StagedUpload>((resolve) => {
+      releaseCopy = resolve;
+    });
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/huge.png'])
+      .respond('stage_upload', { path: STAGED_PATH, size: 15 * 1024 * 1024 })
+      .respond('attachment_asset_uri', 'asset://localhost/encoded')
+      .respondWith('save_describe_copy', () => lateCopy)
+      .respond('discard_upload', undefined);
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+    expect(chipState(0)).toBe('ready');
+    // The save is in flight and blocked: no vision copy on the chip yet.
+    expect(mock().invocations.some((i) => i.cmd === 'save_describe_copy')).toBe(true);
+    expect(chips()[0].textContent).not.toContain('vision copy');
+
+    (chips()[0].querySelector('[data-testid="att-remove"]') as HTMLButtonElement).click();
+    await settle();
+    expect(chips()).toHaveLength(0);
+
+    releaseCopy({ path: COPY_PATH, size: 1024 });
+    await settle();
+
+    // The chip stays gone and both the staged file and the late copy are
+    // discarded (no orphan remains in the uploads dir).
+    expect(chips()).toHaveLength(0);
+    const discarded = mock()
+      .invocations.filter((i) => i.cmd === 'discard_upload')
+      .map((i) => (i.args as { path: string }).path);
+    expect(discarded).toContain(STAGED_PATH);
+    expect(discarded).toContain(COPY_PATH);
+  });
 });
