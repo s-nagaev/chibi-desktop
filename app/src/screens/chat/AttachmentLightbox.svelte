@@ -4,11 +4,19 @@
    * the image pane and the dedicated video pane. The image renders at its
    * natural size clamped to the viewport (never upscaled); the video pane is
    * a 16:9 frame with a real `<video controls>`. Closes via the X button,
-   * the backdrop click and Esc; the video pauses on close.
+   * the backdrop click and Esc; the video pauses on close and its playback
+   * position is handed back to the inline player.
    */
   import { lightbox } from './lightbox.svelte';
 
+  /** Fullscreen video element, read for its playback position on close. */
+  let fullscreenVideo = $state<HTMLVideoElement | null>(null);
+
   function close(): void {
+    // The inline player resumes from where the fullscreen pane stopped.
+    if (lightbox.kind === 'video' && fullscreenVideo !== null) {
+      lightbox.captureVideoPosition(fullscreenVideo.currentTime);
+    }
     lightbox.close();
   }
 
@@ -63,6 +71,7 @@
           controls
           autoplay
           preload="metadata"
+          bind:this={fullscreenVideo}
           aria-label="Fullscreen video player {lightbox.filename}"
           data-testid="att-lightbox-video"
         >

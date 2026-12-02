@@ -14,6 +14,14 @@ class LightboxStore {
   filename = $state('');
   caption = $state<string | null>(null);
 
+  /**
+   * Playback position of the fullscreen video, captured at close time and
+   * handed to the inline player so it can resume from the same point. The
+   * entry carries the display URI it belongs to; the next open drops any
+   * stale position.
+   */
+  lastVideoPosition = $state<{ src: string; time: number } | null>(null);
+
   open(view: AttachmentView, src: string): void {
     if (view.kind === 'image' || view.kind === 'video') {
       this.kind = view.kind;
@@ -22,9 +30,17 @@ class LightboxStore {
       // them instead. Opening with a non-pane kind is a caller bug; ignore.
       return;
     }
+    this.lastVideoPosition = null;
     this.src = src;
     this.filename = view.filename;
     this.caption = view.caption ?? null;
+  }
+
+  /** Capture the fullscreen video playback position right before closing. */
+  captureVideoPosition(time: number): void {
+    if (this.kind === 'video') {
+      this.lastVideoPosition = { src: this.src, time };
+    }
   }
 
   close(): void {

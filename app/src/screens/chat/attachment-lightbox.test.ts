@@ -119,4 +119,28 @@ describe('lightbox overlay', () => {
     flushSync();
     expect(document.body.querySelector('[data-testid="att-lightbox"]')).not.toBeNull();
   });
+
+  it('captures the fullscreen video position on close and drops it on the next open', () => {
+    mountOverlay();
+    lightbox.open(view('video'), 'asset://localhost/clip');
+    flushSync();
+
+    lightbox.captureVideoPosition(7.5);
+    lightbox.close();
+    flushSync();
+    expect(lightbox.lastVideoPosition).toEqual({ src: 'asset://localhost/clip', time: 7.5 });
+
+    lightbox.open(view('video'), 'asset://localhost/other');
+    flushSync();
+    expect(lightbox.lastVideoPosition).toBeNull();
+  });
+
+  it('ignores position capture while no video pane is open', () => {
+    mountOverlay();
+    lightbox.open(view('image'), 'asset://localhost/encoded');
+    flushSync();
+
+    lightbox.captureVideoPosition(3);
+    expect(lightbox.lastVideoPosition).toBeNull();
+  });
 });

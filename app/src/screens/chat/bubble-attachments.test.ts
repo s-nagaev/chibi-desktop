@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import MessageBubble from './MessageBubble.svelte';
 import { ChatState } from './state.svelte';
@@ -160,6 +160,38 @@ describe('agent bubble inline media', () => {
     (block?.querySelector('[data-testid="att-video-expand"]') as HTMLButtonElement).click();
     flushSync();
     expect(lightbox.kind).toBe('video');
+  });
+
+  it('pauses the inline player on expand and resumes from the fullscreen position on close', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/clip');
+    const { message } = messageWith(
+      [view({ kind: 'video', mimeType: 'video/mp4', filename: 'crash-clip.mov', size: 20 * 1024 * 1024 })],
+      'assistant',
+    );
+    await mountBubble(message);
+
+    const video = document.body.querySelector('[data-testid="att-video"] video') as HTMLVideoElement;
+    const pauseSpy = vi.spyOn(video, 'pause').mockImplementation(() => {});
+    let restored: number | null = null;
+    Object.defineProperty(video, 'currentTime', {
+      get: () => 0,
+      set: (value: number) => {
+        restored = value;
+      },
+      configurable: true,
+    });
+
+    (document.body.querySelector('[data-testid="att-video-expand"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(lightbox.kind).toBe('video');
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+
+    // The overlay closes with the fullscreen playback position captured.
+    lightbox.captureVideoPosition(4.2);
+    lightbox.close();
+    flushSync();
+    expect(restored).toBe(4.2);
+    expect(lightbox.lastVideoPosition).toBeNull();
   });
 
   it('renders the inline audio player and the file download row', async () => {

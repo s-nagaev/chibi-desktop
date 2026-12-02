@@ -25,6 +25,9 @@
   /** Failed image load (broken media): the placeholder renders instead. */
   let imageBroken = $state(false);
 
+  /** Inline video element of the assistant block, if this view is a video. */
+  let inlineVideo = $state<HTMLVideoElement | null>(null);
+
   const payloadNow = $derived(view.payload);
 
   $effect(() => {
@@ -48,10 +51,30 @@
     };
   });
 
-  /** The user thumb has no natural-size info; the lightbox pane scales it. */
+  /**
+   * The user thumb has no natural-size info; the lightbox pane scales it.
+   * For videos the inline player is paused on expand: the fullscreen pane
+   * renders its own `<video>` element, and without the pause both would
+   * play in parallel with overlapping sound.
+   */
   function openLightbox(): void {
-    if (src) lightbox.open(view, src);
+    if (!src) return;
+    if (view.kind === 'video') inlineVideo?.pause();
+    lightbox.open(view, src);
   }
+
+  // Hand the fullscreen playback position back to the inline player once the
+  // overlay closed on the same media, so play resumes where the pane left
+  // off. The store drops stale positions on the next open.
+  $effect(() => {
+    const position = lightbox.lastVideoPosition;
+    if (position === null || lightbox.kind !== null) return;
+    if (src === null || src === undefined || src !== position.src) return;
+    const video = inlineVideo;
+    if (video === null) return;
+    video.currentTime = position.time;
+    lightbox.lastVideoPosition = null;
+  });
 
   /** Download flow: native save dialog, then the validated copy command. */
   let downloading = $state(false);
@@ -180,7 +203,7 @@
     </figure>
   {:else if view.kind === 'video' && src}
     <div class="att-video" data-testid="att-video">
-      <video {src} controls preload="metadata" aria-label="Video {view.filename}">
+      <video bind:this={inlineVideo} {src} controls preload="metadata" aria-label="Video {view.filename}">
         <track kind="captions" />
       </video>
       <div class="att-video-foot">
