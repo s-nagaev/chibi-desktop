@@ -1,6 +1,6 @@
 /**
  * Composer upload pipeline (media capability): the pure logic behind the
- * composer's attachment chips — MIME/kind classification, the shared size
+ * composer's attachment chips: MIME/kind classification, the shared size
  * caps, pick planning (dedup + per-message cap), request-metadata building
  * and the downscaled describe-copy the backend's vision path consumes for
  * oversized images.
@@ -8,7 +8,7 @@
  * The caps are the frontend mirror of the backend's attachment storage
  * (`chibi/storage/attachments.py`) and vision reference cap
  * (`chibi/services/providers/tools/media.py`); they live here once and the
- * UI reads them — no hardcoded sizes anywhere else. The backend re-validates
+ * UI reads them: no hardcoded sizes anywhere else. The backend re-validates
  * everything on receipt: these checks only shape the UX.
  */
 import type { RequestAttachmentSpec } from '../../transport/types';
@@ -178,7 +178,7 @@ export function basename(path: string): string {
 /**
  * How many entries a draft contributes to the `Request.attachments` wire
  * list: one per live chip (every non-error chip holds its slot from the
- * moment it starts copying — a later pick is admitted against the slots the
+ * moment it starts copying, so a later pick is admitted against the slots the
  * in-flight chips already reserved), plus one more for every describe-copy
  * already produced. The backend validates the raw list length against its
  * own `MAX_ATTACHMENTS_PER_MESSAGE` (the chips and the synthetic copies
@@ -202,7 +202,7 @@ export function wireEntryCount(
  * committed to in flight (they land after the copy is written) must stay at
  * or under the cap. Describe copies are the lowest-priority consumers: when
  * the live chips fill the budget, no copy is admitted (the image attaches
- * without vision) — a chip the user sees is never dropped to make room.
+ * without vision); a chip the user sees is never dropped to make room.
  */
 export function canAddDescribeCopy(wireEntries: number, pendingSaves: number): boolean {
   return wireEntries + pendingSaves + 1 <= MAX_ATTACHMENTS_PER_MESSAGE;
@@ -228,12 +228,12 @@ export function progressLabel(progress: { copied: number; total: number }): stri
 /**
  * Decide which picked paths become new chips: a path already staged for this
  * draft is deduplicated (never copied or sent twice), and two bounds share
- * one rejection reason — the per-message chip cap, and the wire headroom
+ * one rejection reason: the per-message chip cap, and the wire headroom
  * left by the describe copies already admitted (each live chip holds a wire
  * slot, so a pick that would push the eventual entry list past the cap is
  * refused up front instead of being dropped at send time). Returns the
  * accepted paths plus the rejections with their human reasons (the composer
- * surfaces them as a visible notice — they are rare: the picker allows
+ * surfaces them as a visible notice; they are rare: the picker allows
  * multi-select beyond the budget).
  */
 export function planPicks(
@@ -267,7 +267,7 @@ export function planPicks(
 /**
  * True when the backend's vision path cannot read the staged image directly
  * and needs the downscaled describe-copy: only the vision-eligible formats
- * (png/jpeg/webp) larger than the reference cap qualify — other image
+ * (png/jpeg/webp) larger than the reference cap qualify; other image
  * formats attach as plain files without vision either way, and the copy
  * would be dead weight.
  */
@@ -283,7 +283,7 @@ export function needsDescribeCopy(mimeType: string | undefined, size: number): b
  * never re-sent), plus the flagged describe-copy entry of every oversized
  * image so the backend's vision path consumes the copy while the original
  * keeps preview/lightbox. `null` when nothing is ready. Throws when the
- * draft would exceed the per-message wire budget — the admission checks
+ * draft would exceed the per-message wire budget; the admission checks
  * above make that unreachable, so a hit means a broken invariant and the
  * composer surfaces the error instead of silently dropping chips.
  */

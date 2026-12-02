@@ -721,9 +721,9 @@ export class ChatState {
 
   /**
    * Submit one turn: the prompt (possibly empty when the turn carries
-   * attachments — the backend accepts an attachment-only request) plus the
+   * attachments (the backend accepts an attachment-only request) plus the
    * optional staged-upload registrations. Resolves true when the request was
-   * accepted (the ack arrived), false when the submit failed — the caller
+   * accepted (the ack arrived), false when the submit failed. The caller
    * keeps the draft (chips, text) so the send can be retried.
    */
   async sendUserMessage(

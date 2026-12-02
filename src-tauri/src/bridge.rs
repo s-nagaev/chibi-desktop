@@ -1253,7 +1253,7 @@ impl Actor {
             attachments,
         } = spec;
         // Backend contract (8aa13ed): an empty prompt is only an error when no
-        // attachments ride along — an attachment-only turn is valid.
+        // attachments ride along, so an attachment-only turn is valid.
         let has_attachments = attachments
             .as_ref()
             .is_some_and(|entries| !entries.is_empty());

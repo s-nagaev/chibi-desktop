@@ -239,7 +239,7 @@
       });
       const current = findChip(entry.id);
       if (!current || current.state !== 'copying') {
-        // Removed while copying: the staged copy is orphaned — discard it.
+        // Removed while copying: the staged copy is orphaned, so discard it.
         void discardStaged(staged.path);
         return;
       }
@@ -816,7 +816,7 @@
     color: var(--warning);
   }
 
-  /* Copying state: accent ring, spinner and a bar — indeterminate (pulsing)
+  /* Copying state: accent ring, spinner and a bar, indeterminate (pulsing)
      until the first progress event lands, then determinate at the reported
      percent (mockup conv-t6: `62% · 3.1 of 5.0 MB`). */
   .att-chip.uploading {

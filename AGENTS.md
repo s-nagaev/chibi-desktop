@@ -187,7 +187,7 @@ client: `ready`, `status`, `agent_event`, `delta` (streaming partial text),
 (out-of-band background continuation, routed by `thread_id`), `cwd_update`,
 `thread_renamed`, `attachment` (media live push; `request_id: null` for
 scheduled/background turns), `models_result`, `attachments_result`
-(answer to `get_attachments`; the single history-recovery path for media —
+(answer to `get_attachments`; the single history-recovery path for media:
 the frontend calls it on `thread_load` and after every reconnect),
 `error` (`request_id: null` = global). Wire
 `request_id`s are client-chosen UUID strings; the wire `thread_id` is a

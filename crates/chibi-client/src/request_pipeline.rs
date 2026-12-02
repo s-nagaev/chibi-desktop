@@ -1652,7 +1652,7 @@ async fn dispatch_frame(
             });
         }
         // Live-push media attachment: fan out to the attachment channel and
-        // leave every pending entry untouched — the frame is NON-terminal
+        // leave every pending entry untouched; the frame is NON-terminal
         // and thread-scoped (its `request_id`, when present, only routes the
         // frontend correlation, never the lifecycle).
         ServerMessage::Attachment { attachment } => {
@@ -2891,7 +2891,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A live `attachment` frame fans out to the attachment channel and
-    /// leaves the pending entry strictly untouched — both correlation shapes
+    /// leaves the pending entry strictly untouched; both correlation shapes
     /// (request-scoped interactive push and background push with a null
     /// `request_id`) are non-terminal by construction.
     #[tokio::test]

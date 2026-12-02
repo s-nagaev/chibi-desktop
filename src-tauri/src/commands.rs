@@ -1400,8 +1400,9 @@ pub(crate) async fn stage_upload_file(
 }
 
 /// [`stage_upload_file`] with a progress sink: `on_progress(copied, total)`
-/// fires whenever the copied integer percent changes (plus once at the end),
-/// which for the composer means at most a hundred events per upload.
+/// fires whenever the copied integer percent changes, which for the composer
+/// means at most a hundred events per upload. A zero-byte source emits no
+/// event: the loop breaks before the first percent step.
 pub(crate) async fn stage_upload_file_with(
     root: &Path,
     thread_id: &str,
@@ -1528,7 +1529,7 @@ pub(crate) async fn write_describe_copy_file(
 
 /// Delete one staged upload the composer no longer needs (chip removed, cap
 /// rejection or a superseded draft): `invoke("discard_upload", { path })`.
-/// The path is validated against the uploads root first — the composer only
+/// The path is validated against the uploads root first, so the composer only
 /// ever discards files it staged itself, never arbitrary storage paths.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn discard_upload(path: String) -> Result<(), CmdError> {
@@ -1544,7 +1545,7 @@ pub async fn discard_upload(path: String) -> Result<(), CmdError> {
 pub(crate) fn discard_upload_file(root: &Path, path: &Path) -> Result<(), CmdError> {
     // A missing file is a no-op: discarding is cleanup, and a concurrent
     // discard (or an already-consumed upload) must not surface as an error.
-    // An arbitrary never-existed path resolves the same way — there is
+    // An arbitrary never-existed path resolves the same way: there is
     // nothing to delete either way.
     if !path.exists() {
         return Ok(());
@@ -2038,7 +2039,7 @@ mod tests {
     }
 
     /// The staged directory mirrors the backend's layout:
-    /// `uploads/<IDE_STORAGE_ID>/<wire thread id>/` — the exact prefix
+    /// `uploads/<IDE_STORAGE_ID>/<wire thread id>/`, the exact prefix
     /// `validate_upload` asserts (storage id = the string form of
     /// `IDE_STORAGE_ID`, thread id = the wire hash the request frame carries).
     #[test]
