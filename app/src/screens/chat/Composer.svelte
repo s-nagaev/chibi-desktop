@@ -5,15 +5,34 @@
    * Backend-advertised commands gate the popup (design-doc §3.3); dispatch
    * goes through the chat chat (ordinary prompts, local `/clear`). The model
    * list is the backend catalog the screen passes down (never a local list).
+   * Media capability adds the upload affordance: native picker → staged
+   * uploads in the backend uploads dir → chips (copying/ready/error, per the
+   * approved mockup) → `Request.attachments` on the send.
    */
   import { ModelSelector } from '../../components';
   import {
     toGroupedModelOptions,
     totalModelOptions,
   } from '../../components/modelOptions';
-  import type { ModelEntry } from '../../transport/types';
+  import { transport } from '../../transport';
+  import type { ModelEntry, RequestAttachmentSpec } from '../../transport/types';
   import type { ChatState } from './state.svelte';
   import { isLocalCommand, matchSlashCommands, parseSlash, SLASH_COMMANDS } from './slash';
+  import {
+    basename,
+    blobToBase64,
+    buildRequestAttachments,
+    capErrorFor,
+    createOffscreenSurface,
+    formatBytes,
+    guessMimeTypeFromName,
+    kindFromMimeType,
+    loadBitmap,
+    needsDescribeCopy,
+    planPicks,
+    renderDescribeCopy,
+  } from './attachments';
+  import type { ComposerAttachment } from './attachments';
 
   let {
     chat,
@@ -30,10 +49,19 @@
   let textarea: HTMLTextAreaElement | undefined = $state();
   /** Esc pressed while the popup was open; typing again reopens it. */
   let dismissed = $state(false);
+  /** The message's upload draft: one chip per staged file. */
+  let attachments = $state<ComposerAttachment[]>([]);
+  /** The native picker dialog is open; blocks a second invocation. */
+  let picking = $state(false);
 
   const matches = $derived(matchSlashCommands(value, advertised));
   const popupOpen = $derived(!dismissed && matches.length > 0 && value.startsWith('/'));
-  const sendDisabled = $derived(value.trim().length === 0);
+  const readyAttachments = $derived(attachments.filter((a) => a.state === 'ready'));
+  const copyingCount = $derived(attachments.filter((a) => a.state === 'copying').length);
+  /** Send waits for the in-flight copies: the metadata must be final. */
+  const sendDisabled = $derived(
+    copyingCount > 0 || (value.trim().length === 0 && readyAttachments.length === 0),
+  );
   /** Meter always renders: 0k before the first response, the real value after. */
   const inputK = $derived(
     chat.lastUsage ? Math.max(1, Math.round((chat.lastUsage.inputTokens ?? 0) / 1000)) : 0,
@@ -61,23 +89,34 @@
     autoGrow();
   }
 
-  function send(): void {
+  async function send(): Promise<void> {
     const text = value.trim();
-    if (text.length === 0) return;
+    if (sendDisabled) return;
     if (isLocalCommand(text)) {
       chat.clearConversation();
-    } else {
-      void chat.sendUserMessage(text);
+      attachments = [];
+      value = '';
+      highlight = -1;
+      if (textarea) textarea.style.height = '';
+      return;
     }
-    value = '';
-    highlight = -1;
-    if (textarea) textarea.style.height = '';
+    const requestAttachments: RequestAttachmentSpec[] | null =
+      buildRequestAttachments(readyAttachments);
+    const accepted = await chat.sendUserMessage(text, requestAttachments);
+    // A failed submit keeps the draft (text + chips) so it can be retried;
+    // an accepted send consumed the staged files (the backend renames them).
+    if (accepted) {
+      attachments = [];
+      value = '';
+      highlight = -1;
+      if (textarea) textarea.style.height = '';
+    }
   }
 
   function onKeydown(event: KeyboardEvent): void {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
-      send();
+      void send();
       return;
     }
     if (event.key === 'Escape') {
@@ -102,6 +141,144 @@
       const pick = highlight >= 0 ? matches[highlight] : matches[0];
       complete(pick.name);
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // Upload pipeline (media capability)
+  // ---------------------------------------------------------------------
+
+  /** Open the native picker and stage what comes back (dedup + cap aware). */
+  async function pickFiles(): Promise<void> {
+    if (picking || !chat.mediaEnabled) return;
+    picking = true;
+    try {
+      const paths = await transport.invoke('pick_upload_files', { title: 'Attach files' });
+      if (paths.length === 0) return;
+      const threadId = chat.ensureThreadId();
+      const plan = planPicks(paths, attachments);
+      for (const path of plan.accepted) {
+        const entry: ComposerAttachment = {
+          id: newChipId(),
+          sourcePath: path,
+          filename: basename(path),
+          kind: 'file',
+          state: 'copying',
+        };
+        attachments = [...attachments, entry];
+        void stageEntry(entry, threadId);
+      }
+    } catch {
+      // A failed picker round leaves the draft untouched; the next click retries.
+    } finally {
+      picking = false;
+    }
+  }
+
+  /** Copy one pick into the backend uploads dir, then classify + cap-check. */
+  async function stageEntry(entry: ComposerAttachment, threadId: string): Promise<void> {
+    try {
+      const staged = await transport.invoke('stage_upload', {
+        sourcePath: entry.sourcePath,
+        threadId,
+      });
+      const current = findChip(entry.id);
+      if (!current || current.state !== 'copying') {
+        // Removed while copying: the staged copy is orphaned — discard it.
+        void discardStaged(staged.path);
+        return;
+      }
+      const mimeType = guessMimeTypeFromName(entry.filename);
+      const kind = kindFromMimeType(mimeType);
+      const capError = capErrorFor(kind, staged.size);
+      if (capError !== null) {
+        await discardStaged(staged.path);
+        updateChip(entry.id, { state: 'error', error: capError });
+        return;
+      }
+      updateChip(entry.id, { state: 'ready', staged, mimeType, kind });
+      if (kind === 'image') void loadPreview(entry.id, staged.path);
+      if (needsDescribeCopy(mimeType, staged.size)) {
+        void makeDescribeCopy(entry.id, entry.filename, staged.path, threadId);
+      }
+    } catch (err) {
+      if (findChip(entry.id)) updateChip(entry.id, { state: 'error', error: String(err) });
+    }
+  }
+
+  /** Render the downscaled ≤10 MB jpeg copy of an oversized image. */
+  async function makeDescribeCopy(
+    id: string,
+    filename: string,
+    stagedPath: string,
+    threadId: string,
+  ): Promise<void> {
+    try {
+      const assetUri = await transport.invoke('attachment_asset_uri', { path: stagedPath });
+      const bitmap = await loadBitmap(assetUri);
+      const blob = await renderDescribeCopy(bitmap, 10 * 1024 * 1024, createOffscreenSurface);
+      bitmap.close();
+      // Silent degradation per the vision contract: no fitting copy → the
+      // image attaches without a description; never an error chip.
+      if (!blob || !findChip(id)) return;
+      const dataBase64 = await blobToBase64(blob);
+      const copy = await transport.invoke('save_describe_copy', {
+        threadId,
+        dataBase64,
+        filename,
+      });
+      updateChip(id, { describeCopy: { path: copy.path, size: copy.size } });
+    } catch {
+      // Degrade silently: the upload keeps its original bytes.
+    }
+  }
+
+  /** Image chip thumbnail: the asset URI of the staged copy. */
+  async function loadPreview(id: string, stagedPath: string): Promise<void> {
+    try {
+      const uri = await transport.invoke('attachment_asset_uri', { path: stagedPath });
+      updateChip(id, { previewUrl: uri });
+    } catch {
+      // No thumbnail: the icon renders instead.
+    }
+  }
+
+  /** Retry a failed copy: re-stage from the same picked source. */
+  function retry(entry: ComposerAttachment): void {
+    if (entry.state !== 'error') return;
+    const threadId = chat.ensureThreadId();
+    updateChip(entry.id, { state: 'copying', error: undefined });
+    void stageEntry(entry, threadId);
+  }
+
+  /** Remove a chip before send; staged (or later landing) copies are discarded. */
+  function remove(entry: ComposerAttachment): void {
+    const stagedPath = entry.staged?.path;
+    attachments = attachments.filter((a) => a.id !== entry.id);
+    if (stagedPath) void discardStaged(stagedPath);
+  }
+
+  /** Chip lookup: `$state` arrays must be read through the reactive proxy. */
+  function findChip(id: string): ComposerAttachment | undefined {
+    return attachments.find((a) => a.id === id);
+  }
+
+  /** Patch one chip through a fresh array so the reactivity sees the write. */
+  function updateChip(id: string, patch: Partial<ComposerAttachment>): void {
+    attachments = attachments.map((a) => (a.id === id ? { ...a, ...patch } : a));
+  }
+
+  async function discardStaged(path: string): Promise<void> {
+    try {
+      await transport.invoke('discard_upload', { path });
+    } catch {
+      // Cleanup is best effort; the backend never reads unregistered files.
+    }
+  }
+
+  function newChipId(): string {
+    return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `att-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   }
 
   const hint = $derived.by(() => {
@@ -135,6 +312,72 @@
   {/if}
 
   <div class="composer-box">
+    {#if attachments.length > 0}
+      <div class="att-strip" data-testid="attachment-strip">
+        {#each attachments as att (att.id)}
+          <div
+            class="att-chip"
+            class:uploading={att.state === 'copying'}
+            class:error={att.state === 'error'}
+            data-testid="att-chip"
+            data-state={att.state}
+          >
+            {#if att.state === 'copying'}
+              <span class="att-spin" aria-hidden="true"></span>
+            {:else if att.kind === 'image' && att.previewUrl}
+              <img class="att-thumb" src={att.previewUrl} alt="" />
+            {:else}
+              <span class="att-ico" aria-hidden="true">
+                {#if att.kind === 'image'}
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><rect x="1.5" y="2.5" width="11" height="9" rx="1.5" stroke="currentColor" stroke-width="1.2"/><circle cx="5" cy="5.5" r="1" fill="currentColor"/><path d="M2.5 10l3-2.8 2 1.8 2.2-2.2 2.8 3.2" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>
+                {:else if att.kind === 'audio'}
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M8.5 2.5v7a1.8 1.8 0 11-1.2-1.7V3.6L3.5 4.8v5.4a1.8 1.8 0 11-1.2-1.7V4l6.2-1.7v.2z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+                {:else if att.kind === 'video'}
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><rect x="1.5" y="2.5" width="11" height="9" rx="1.5" stroke="currentColor" stroke-width="1.2"/><path d="M6 5.2v3.6L9.2 7 6 5.2z" fill="currentColor"/></svg>
+                {:else}
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M4 1.5h5l3 3v10H4v-13z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9 1.5v3h3" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+                {/if}
+              </span>
+            {/if}
+            <span class="att-fileinfo">
+              <span class="att-name">{att.filename}</span>
+              {#if att.state === 'copying'}
+                <span class="att-size">Copying…</span>
+                <span class="att-bar"><i></i></span>
+              {:else if att.state === 'error'}
+                <span class="att-err">{att.error}</span>
+              {:else if att.staged}
+                <span class="att-size">
+                  {formatBytes(att.staged.size)}{#if att.describeCopy}&nbsp;· vision copy{/if}
+                </span>
+              {/if}
+            </span>
+            {#if att.state === 'error'}
+              <button
+                type="button"
+                class="att-act retry"
+                title="Retry"
+                aria-label="Retry upload of {att.filename}"
+                onclick={() => retry(att)}
+                data-testid="att-retry"
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M10 6a4 4 0 11-1.2-2.8M10 1.5V4H7.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="att-act"
+              title={att.state === 'copying' ? 'Cancel upload' : 'Remove'}
+              aria-label="Remove {att.filename}"
+              onclick={() => remove(att)}
+              data-testid="att-remove"
+            >
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
     <textarea
       bind:this={textarea}
       bind:value
@@ -146,6 +389,19 @@
       onkeydown={onKeydown}
     ></textarea>
     <div class="composer-row" data-testid="composer-models" data-models-state={modelsState}>
+      {#if chat.mediaEnabled}
+        <button
+          type="button"
+          class="attach-btn"
+          title="Attach file"
+          aria-label="Attach file"
+          disabled={picking}
+          onclick={() => void pickFiles()}
+          data-testid="attach-btn"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M13 7.5l-4.6 4.6a3.4 3.4 0 01-4.8-4.8l5-5a2.3 2.3 0 013.2 3.2l-4.9 5a1.2 1.2 0 01-1.7-1.7L9.4 4.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      {/if}
       <ModelSelector
         bind:value={chat.model}
         groups={modelGroups}
@@ -178,7 +434,7 @@
         title="Send (Enter)"
         aria-label="Send"
         disabled={sendDisabled}
-        onclick={send}
+        onclick={() => void send()}
         data-testid="send-btn"
       >
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 12V2M7 2L2.5 6.5M7 2l4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -365,5 +621,178 @@
     text-align: center;
     font-size: var(--fs-xs);
     color: var(--text-faint);
+  }
+
+  /* Attachment chips (mockup conv-t6 composer states): a horizontal strip
+     above the textarea, one chip per staged upload. */
+  .att-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    padding: var(--sp-3) var(--sp-3) 0;
+  }
+
+  .att-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    max-width: 280px;
+    padding: 6px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-panel);
+  }
+
+  .att-chip .att-ico {
+    flex: none;
+    color: var(--accent-text);
+    line-height: 0;
+  }
+
+  .att-chip .att-thumb {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    border-radius: var(--r-sm);
+    object-fit: cover;
+    background: var(--bg-code);
+  }
+
+  .att-chip .att-fileinfo {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .att-chip .att-name {
+    font-weight: 500;
+    font-size: var(--fs-xs);
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .att-chip .att-size {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-faint);
+    white-space: nowrap;
+  }
+
+  .att-chip .att-err {
+    font-size: 10px;
+    color: var(--danger);
+    opacity: 0.85;
+  }
+
+  .att-act {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    border-radius: var(--r-sm);
+    color: var(--text-muted);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+  }
+
+  .att-act:hover {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .att-act.retry {
+    color: var(--warning);
+  }
+
+  /* Copying state: accent ring, spinner and an indeterminate bar (the copy
+     has no size events, so the bar pulses instead of lying with a percent). */
+  .att-chip.uploading {
+    border-color: var(--accent-ring);
+  }
+
+  .att-chip.uploading .att-ico {
+    color: var(--accent-text);
+  }
+
+  .att-spin {
+    width: 12px;
+    height: 12px;
+    flex: none;
+    border-radius: var(--r-full);
+    border: 2px solid var(--accent-dim);
+    border-top-color: var(--accent);
+    animation: att-spin 0.9s linear infinite;
+  }
+
+  @keyframes att-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .att-bar {
+    width: 96px;
+    height: 4px;
+    margin-top: 4px;
+    background: var(--bg-input);
+    border-radius: var(--r-full);
+    overflow: hidden;
+  }
+
+  .att-bar i {
+    display: block;
+    height: 100%;
+    width: 40%;
+    background: var(--accent);
+    border-radius: var(--r-full);
+    animation: att-slide 1.2s ease-in-out infinite;
+  }
+
+  @keyframes att-slide {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(250%);
+    }
+  }
+
+  /* Error state. */
+  .att-chip.error {
+    border-color: var(--danger-border);
+    background: var(--danger-bg);
+  }
+
+  .att-chip.error .att-name {
+    color: var(--danger);
+  }
+
+  /* Attach button (mockup `.attach-btn`, first in the composer row). */
+  .attach-btn {
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    flex: none;
+    border: 1px solid transparent;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text-faint);
+    cursor: pointer;
+    transition: color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .attach-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+  }
+
+  .attach-btn:disabled {
+    cursor: default;
+    opacity: 0.4;
   }
 </style>

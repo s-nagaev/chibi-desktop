@@ -1,0 +1,328 @@
+import { flushSync, mount } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import Composer from './Composer.svelte';
+import { ChatState } from './state.svelte';
+import { transport } from '../../transport';
+import type { MockTransport } from '../../transport/mock';
+import type { StagedUpload } from '../../transport/types';
+
+// Composer-level upload tests: the mock transport scripts the three staging
+// commands; every chip state of the approved mockup (ready / copying / error)
+// is asserted on the DOM.
+const mock = () => transport as MockTransport;
+
+const STAGED_PATH = '/Users/dev/chibi-bot/data/uploads/-10000000000000000/42/photo-abc123.png';
+const COPY_PATH = '/Users/dev/chibi-bot/data/uploads/-10000000000000000/42/photo-def456.jpeg';
+
+function target(): HTMLElement {
+  document.body.innerHTML = '';
+  const div = document.createElement('div');
+  document.body.appendChild(div);
+  return div;
+}
+
+function chips(): HTMLElement[] {
+  return [...document.body.querySelectorAll('[data-testid="att-chip"]')] as HTMLElement[];
+}
+
+function chipState(index: number): string {
+  return chips()[index]?.getAttribute('data-state') ?? '';
+}
+
+/** Drain the async staging chain: repeated macrotask ticks + sync flushes. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    flushSync();
+  }
+}
+
+async function mountComposer(media: boolean): Promise<ChatState> {
+  const chat = new ChatState(transport);
+  chat.mediaEnabled = media;
+  mount(Composer, { target: target(), props: { chat, models: [], advertised: [] } });
+  return chat;
+}
+
+const SEED_SETTINGS = {
+  theme: 'claude',
+  fontSize: 14,
+  fontFamily: 'system',
+  backendBin: null,
+  window: { width: 1280, height: 800, maximized: false },
+};
+
+beforeEach(() => {
+  mock().invocations.length = 0;
+  mock().autoPump = true;
+  mock()
+    .respond('get_connection_state', { state: 'connected', mock: true })
+    .respond('get_ready_info', { protocolVersion: 1, commands: [], models: false, media: true })
+    .respond('get_app_settings', SEED_SETTINGS)
+    .respond('thread_save', {
+      id: 't',
+      title: 'New chat',
+      createdAt: 1,
+      updatedAt: 1,
+      messageCount: 0,
+    })
+    .respond('thread_list', [])
+    .respond('send_request', { requestId: 'r1' });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('upload affordance gating', () => {
+  it('hides the attach button when the backend lacks the media capability', async () => {
+    await mountComposer(false);
+    flushSync();
+    expect(document.body.querySelector('[data-testid="attach-btn"]')).toBeNull();
+  });
+
+  it('shows the attach button on a media-capable backend', async () => {
+    await mountComposer(true);
+    flushSync();
+    expect(document.body.querySelector('[data-testid="attach-btn"]')).not.toBeNull();
+  });
+});
+
+describe('staging pipeline', () => {
+  it('stages a picked image into a ready chip with thumbnail and size', async () => {
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/screenshot.png'])
+      .respond('stage_upload', { path: STAGED_PATH, size: 340 * 1024 })
+      .respond('attachment_asset_uri', 'asset://localhost/encoded');
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    const chip = chips()[0];
+    expect(chip).toBeDefined();
+    expect(chipState(0)).toBe('ready');
+    expect(chip.textContent).toContain('screenshot.png');
+    expect(chip.textContent).toContain('340 KB');
+    const thumb = chip.querySelector('img.att-thumb') as HTMLImageElement;
+    expect(thumb?.src).toContain('asset://localhost/encoded');
+    // The staged copy was asked for exactly once, with the minted thread id.
+    const stage = mock().invocations.find((i) => i.cmd === 'stage_upload');
+    expect(stage?.args).toEqual({ sourcePath: '/Users/dev/picks/screenshot.png', threadId: expect.any(String) });
+  });
+
+  it('marks an over-cap file as an error chip and discards the staged copy', async () => {
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/movie.mov'])
+      .respond('stage_upload', { path: COPY_PATH, size: 201 * 1024 * 1024 })
+      .respond('discard_upload', undefined);
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    expect(chipState(0)).toBe('error');
+    expect(chips()[0].textContent).toContain('exceeds the 200.0 MB video limit');
+    const discard = mock().invocations.find((i) => i.cmd === 'discard_upload');
+    expect(discard?.args).toEqual({ path: COPY_PATH });
+  });
+
+  it('removes a ready chip and discards its staged copy', async () => {
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/report.pdf'])
+      .respond('stage_upload', { path: STAGED_PATH, size: 1024 })
+      .respond('discard_upload', undefined);
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+    expect(chipState(0)).toBe('ready');
+
+    (chips()[0].querySelector('[data-testid="att-remove"]') as HTMLButtonElement).click();
+    await settle();
+
+    expect(chips()).toHaveLength(0);
+    expect(mock().invocations.some((i) => i.cmd === 'discard_upload')).toBe(true);
+  });
+
+  it('deduplicates a second pick of the same file', async () => {
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/photo.png'])
+      .respond('stage_upload', { path: STAGED_PATH, size: 1024 });
+    await mountComposer(true);
+    flushSync();
+
+    const attach = document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement;
+    attach.click();
+    await settle();
+    attach.click();
+    await settle();
+
+    expect(chips()).toHaveLength(1);
+    expect(mock().invocations.filter((i) => i.cmd === 'stage_upload')).toHaveLength(1);
+  });
+});
+
+describe('sending attachments', () => {
+  it('sends Request.attachments with the staged upload and clears the draft', async () => {
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/screenshot.png'])
+      .respond('stage_upload', { path: STAGED_PATH, size: 340 * 1024 })
+      .respond('attachment_asset_uri', 'asset://localhost/encoded');
+    const chat = await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
+    input.value = 'look at this';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    const send = mock().invocations.find((i) => i.cmd === 'send_request');
+    expect(send?.args).toMatchObject({
+      prompt: 'look at this',
+      threadId: chat.threadId,
+      attachments: [
+        {
+          path: STAGED_PATH,
+          filename: 'screenshot.png',
+          mimeType: 'image/png',
+          size: 340 * 1024,
+        },
+      ],
+    });
+    expect(chips()).toHaveLength(0);
+    expect(chat.messages[0]?.content).toBe('look at this');
+  });
+
+  it('sends an attachment-only turn with an empty prompt', async () => {
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/screenshot.png'])
+      .respond('stage_upload', { path: STAGED_PATH, size: 340 * 1024 })
+      .respond('attachment_asset_uri', 'asset://localhost/encoded');
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+    expect(
+      (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    const send = mock().invocations.find((i) => i.cmd === 'send_request');
+    expect(send?.args).toMatchObject({ prompt: '', attachments: [expect.objectContaining({ path: STAGED_PATH })] });
+  });
+
+  it('keeps the draft when the submit fails so the send can be retried', async () => {
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/screenshot.png'])
+      .respond('stage_upload', { path: STAGED_PATH, size: 340 * 1024 })
+      .respond('attachment_asset_uri', 'asset://localhost/encoded')
+      .respond('send_request', new Error('not_connected'));
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+    const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
+    input.value = 'look at this';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    expect(chips()).toHaveLength(1);
+  });
+
+  it('disables send while a copy is still in flight', async () => {
+    let releaseStage: (value: unknown) => void = () => {};
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/screenshot.png'])
+      .respondWith('stage_upload', () => {
+        // The deferred copy: the answer never resolves until the test releases.
+        return new Promise((resolve) => (releaseStage = resolve)) as unknown as StagedUpload;
+      });
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    expect(chipState(0)).toBe('copying');
+    expect(
+      (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    releaseStage({ path: STAGED_PATH, size: 1024 });
+    await settle();
+    expect(
+      (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+});
+
+describe('describe-copy flow', () => {
+  it('writes the flagged jpeg copy of an oversized image and sends both entries', async () => {
+    // jsdom has neither fetch-for-asset nor the canvas stack: stub the three
+    // seams the webview provides (fetch, createImageBitmap, OffscreenCanvas).
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, blob: async () => new Blob([new Uint8Array(4)]) })));
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({ width: 6000, height: 4000, close: () => {} })),
+    );
+    class FakeOffscreenCanvas {
+      constructor(
+        public width: number,
+        public height: number,
+      ) {}
+      getContext(): { drawImage: () => void } | null {
+        return { drawImage: () => {} };
+      }
+      async convertToBlob(): Promise<Blob> {
+        return new Blob([new Uint8Array(1024)], { type: 'image/jpeg' });
+      }
+    }
+    vi.stubGlobal('OffscreenCanvas', FakeOffscreenCanvas);
+
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/huge.png'])
+      .respond('stage_upload', { path: STAGED_PATH, size: 15 * 1024 * 1024 })
+      .respond('attachment_asset_uri', 'asset://localhost/encoded')
+      .respond('save_describe_copy', { path: COPY_PATH, size: 1024 });
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    expect(chipState(0)).toBe('ready');
+    expect(chips()[0].textContent).toContain('vision copy');
+    expect(mock().invocations.some((i) => i.cmd === 'save_describe_copy')).toBe(true);
+
+    const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
+    input.value = 'what is in the picture?';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    const send = mock().invocations.find((i) => i.cmd === 'send_request');
+    expect(send?.args).toMatchObject({
+      attachments: [
+        expect.objectContaining({ path: STAGED_PATH, mimeType: 'image/png' }),
+        expect.objectContaining({ path: COPY_PATH, mimeType: 'image/jpeg', describeCopy: true }),
+      ],
+    });
+  });
+});

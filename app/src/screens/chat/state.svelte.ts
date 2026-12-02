@@ -29,6 +29,7 @@ import type {
   DefaultModel,
   ModelEntry,
   ReadyInfo,
+  RequestAttachmentSpec,
   StoredMessage,
   StoredThread,
   ThreadRenamedEvent,
@@ -285,6 +286,13 @@ export class ChatState {
   // like the subagent panel, so a backend that never emits `tool_event` keeps
   // the feature inert (no listener, no rows).
   toolEventsEnabled = $state(false);
+  /**
+   * Media attachments (`backend://attachment`, `get_attachments` history and
+   * the composer's upload affordance): a server-side advertisement on the
+   * ready handshake. Off (absent flag) hides the upload button entirely, so
+   * an older backend is never sent frames it would reject.
+   */
+  mediaEnabled = $state(false);
   /** Monotonic key source for tool-call list entries. */
   private toolCallSeq = 0;
 
@@ -442,6 +450,7 @@ export class ChatState {
   private applyCapabilities(ready: ReadyInfo | null | undefined): void {
     this.applySubagentCapability(ready);
     this.applyToolEventCapability(ready);
+    this.mediaEnabled = ready?.media === true;
   }
 
   private applySubagentCapability(ready: ReadyInfo | null | undefined): void {
@@ -641,9 +650,32 @@ export class ChatState {
     this.defaultApplied = true;
   }
 
-  async sendUserMessage(prompt: string): Promise<void> {
+  /**
+   * Mint the implicit thread id before the first send without sending: the
+   * composer's upload staging needs the stable uuid (the backend uploads dir
+   * is keyed by its wire hash) the moment a file is picked, not when the
+   * prompt finally goes out. Keeps a model picked before the mint.
+   */
+  ensureThreadId(): string {
+    this.newThreadIfNeeded();
+    return this.threadId;
+  }
+
+  /**
+   * Submit one turn: the prompt (possibly empty when the turn carries
+   * attachments — the backend accepts an attachment-only request) plus the
+   * optional staged-upload registrations. Resolves true when the request was
+   * accepted (the ack arrived), false when the submit failed — the caller
+   * keeps the draft (chips, text) so the send can be retried.
+   */
+  async sendUserMessage(
+    prompt: string,
+    attachments?: RequestAttachmentSpec[] | null,
+  ): Promise<boolean> {
     const text = prompt.trim();
-    if (text.length === 0) return;
+    if (text.length === 0 && (attachments === undefined || attachments === null || attachments.length === 0)) {
+      return false;
+    }
     this.newThreadIfNeeded();
 
     this.messages.push(
@@ -682,6 +714,7 @@ export class ChatState {
         threadId: this.threadId,
         // No selection keeps the backend default (the frame omits the field).
         model: this.model ?? null,
+        attachments: attachments ?? null,
       });
     } catch (err) {
       assistantRef.streaming = false;
@@ -689,7 +722,7 @@ export class ChatState {
       assistantRef.error = cmdError ?? { code: 'send_failed', message: String(err) };
       this.inFlight = false;
       await this.save();
-      return;
+      return false;
     }
 
     assistantRef.requestId = ack.requestId;
@@ -712,6 +745,7 @@ export class ChatState {
       for (const event of earlyTools) this.applyToolEvent(assistantRef, event);
       this.orphanToolEvents.delete(ack.requestId);
     }
+    return true;
   }
 
   /** `esc to interrupt`: targeted cancel of the newest in-flight request of the open thread. */
@@ -727,9 +761,9 @@ export class ChatState {
   }
 
   /** §9.2 re-submit offer: re-send the last lost prompt as a new request. */
-  resubmit(): Promise<void> {
+  resubmit(): Promise<boolean> {
     const prompt = this.lostPrompt;
-    if (prompt === null) return Promise.resolve();
+    if (prompt === null) return Promise.resolve(false);
     this.lostPrompt = null;
     this.lostCount = 0;
     return this.sendUserMessage(prompt);

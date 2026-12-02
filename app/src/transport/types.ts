@@ -466,6 +466,27 @@ export interface SendRequestArgs {
   model?: string | null;
   workspaceRoot?: string | null;
   editorContext?: EditorContext | null;
+  /**
+   * User uploads registered for this turn (media capability). Each path is a
+   * file the composer already copied into the backend uploads directory
+   * (`stage_upload`); the backend validates every path on receipt and
+   * renames it to its own uuid. Omitted when the turn carries no uploads.
+   */
+  attachments?: RequestAttachmentSpec[] | null;
+}
+
+/**
+ * One registered upload of a request (`RequestAttachment` on the wire, the
+ * frontend's camelCase mirror). `describeCopy` marks a downscaled ≤10 MB jpeg
+ * the composer rendered for an oversized image: the backend's vision path
+ * describes the copy while the original keeps preview/lightbox.
+ */
+export interface RequestAttachmentSpec {
+  path: string;
+  filename?: string | null;
+  mimeType?: string | null;
+  size?: number | null;
+  describeCopy?: boolean | null;
 }
 
 export interface EditorContext {
@@ -477,6 +498,14 @@ export interface EditorContext {
 
 export interface SendRequestAck {
   requestId: string;
+}
+
+/** Answer of `stage_upload` / `save_describe_copy` (commands.rs `StagedUpload`). */
+export interface StagedUpload {
+  /** Absolute path of the staged file inside the backend uploads dir. */
+  path: string;
+  /** Staged size in bytes, measured at write time. */
+  size: number;
 }
 
 /**
@@ -549,6 +578,24 @@ export interface CommandMap {
    * Cancel answers an empty list, never an error.
    */
   pick_upload_files: [{ title?: string | null }, string[]];
+  /**
+   * Copy one picked file into the thread's uploads directory (lazy mkdir):
+   * the answer names the staged absolute path and its byte size, which the
+   * composer needs for the kind caps and the request metadata.
+   */
+  stage_upload: [{ sourcePath: string; threadId: string }, StagedUpload];
+  /**
+   * Write the downscaled describe-copy the webview rendered for an oversized
+   * image into the same uploads directory. The bytes travel base64-encoded
+   * (the webview cannot write files itself); the answer names the copy's
+   * path and size.
+   */
+  save_describe_copy: [
+    { threadId: string; dataBase64: string; filename: string },
+    StagedUpload,
+  ];
+  /** Delete one staged upload the composer no longer needs. */
+  discard_upload: [{ path: string }, void];
   /**
    * Displayable `asset://` URI for one stored attachment, so the webview can
    * load local media from the backend storage. Paths outside the backend
