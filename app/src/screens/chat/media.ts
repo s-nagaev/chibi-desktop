@@ -182,9 +182,7 @@ export function mergeRecoveredViews(
   for (const incomingView of incoming) {
     const index = result.findIndex(
       (view, i) =>
-        !claimed.has(i) &&
-        logicalKey(view) === logicalKey(incomingView) &&
-        !appendedKeys.has(attachmentKey(view)),
+        !claimed.has(i) && logicalKey(view) === logicalKey(incomingView),
     );
     if (index >= 0) {
       claimed.add(index);
