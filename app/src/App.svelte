@@ -14,6 +14,7 @@
   import { connection } from './stores/connection.svelte';
   import { errors } from './stores/errors.svelte';
   import { appSettings } from './stores/settings.svelte';
+  import PlaybackChannel from './components/PlaybackChannel.svelte';
   import ChatScreen from './screens/ChatScreen.svelte';
   import OnboardingScreen from './screens/OnboardingScreen.svelte';
   import SettingsScreen from './screens/SettingsScreen.svelte';
@@ -63,6 +64,9 @@
       <OnboardingScreen />
     {/if}
   </main>
+
+  <!-- Global playback channel: permanently mounted, survives navigation. -->
+  <PlaybackChannel />
 </div>
 
 <style>
