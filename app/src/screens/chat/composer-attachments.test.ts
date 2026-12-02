@@ -270,6 +270,108 @@ describe('sending attachments', () => {
       (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).disabled,
     ).toBe(false);
   });
+
+  it('shows the determinate copying percent from the upload://progress events', async () => {
+    let releaseStage: (value: unknown) => void = () => {};
+    const PICKED = '/Users/dev/picks/screenshot.png';
+    mock()
+      .respond('pick_upload_files', [PICKED])
+      .respondWith('stage_upload', () => {
+        return new Promise((resolve) => (releaseStage = resolve)) as unknown as StagedUpload;
+      });
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+    expect(chipState(0)).toBe('copying');
+    // No report yet: the honest indeterminate state.
+    expect(document.body.querySelector('[data-testid="att-progress"]')).toBeNull();
+    expect(chips()[0].textContent).toContain('Copying…');
+
+    // The command streams the copy and emits the percent steps.
+    mock().emit('upload://progress', { sourcePath: PICKED, copied: 1024 * 1024, total: 2 * 1024 * 1024 });
+    flushSync();
+    const progress = document.body.querySelector('[data-testid="att-progress"]');
+    expect(progress?.textContent).toContain('50% · 1.0 of 2.0 MB');
+    const bar = chips()[0].querySelector('.att-bar.determinate i') as HTMLElement;
+    expect(bar?.style.width).toBe('50%');
+
+    mock().emit('upload://progress', { sourcePath: PICKED, copied: 2 * 1024 * 1024, total: 2 * 1024 * 1024 });
+    flushSync();
+    expect(document.body.querySelector('[data-testid="att-progress"]')?.textContent).toContain(
+      '100% · 2.0 of 2.0 MB',
+    );
+
+    releaseStage({ path: STAGED_PATH, size: 2 * 1024 * 1024 });
+    await settle();
+    expect(chipState(0)).toBe('ready');
+    // The staged chip never keeps the copying progress line.
+    expect(document.body.querySelector('[data-testid="att-progress"]')).toBeNull();
+  });
+
+  it('keeps the wire-entry cap: 11 oversized images send 20 entries, not 22', async () => {
+    // jsdom lacks the canvas stack: stub the seams the describe-copy render
+    // uses (same trio as the describe-copy flow test above).
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, blob: async () => new Blob([new Uint8Array(4)]) })));
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({ width: 6000, height: 4000, close: () => {} })),
+    );
+    class FakeOffscreenCanvas {
+      constructor(
+        public width: number,
+        public height: number,
+      ) {}
+      getContext(): { drawImage: () => void } | null {
+        return { drawImage: () => {} };
+      }
+      async convertToBlob(): Promise<Blob> {
+        return new Blob([new Uint8Array(1024)], { type: 'image/jpeg' });
+      }
+    }
+    vi.stubGlobal('OffscreenCanvas', FakeOffscreenCanvas);
+
+    const picks = Array.from({ length: 11 }, (_, i) => `/Users/dev/picks/big-${i}.png`);
+    const stagedFor = (pick: string) =>
+      `/Users/dev/chibi-bot/data/uploads/-10000000000000000/42/${pick.split('/').pop()}-abc.png`;
+    mock()
+      .respond('pick_upload_files', picks)
+      .respondWith('stage_upload', (args) => ({
+        path: stagedFor((args as { sourcePath: string }).sourcePath),
+        size: 15 * 1024 * 1024,
+      }))
+      .respondWith('attachment_asset_uri', (args) => `asset://localhost/${encodeURIComponent(String(args))}`)
+      .respondWith('save_describe_copy', (args) => ({
+        path: `/Users/dev/chibi-bot/data/uploads/-10000000000000000/42/copy-${(args as { filename: string }).filename}.jpeg`,
+        size: 1024,
+      }));
+    const chat = await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    // 11 oversized images would make 22 wire entries: the copy budget stops
+    // the synthetic copies where the cap is reached exactly (11 originals +
+    // 9 copies = 20 entries on the wire).
+    expect(chips()).toHaveLength(11);
+    const saves = mock().invocations.filter((i) => i.cmd === 'save_describe_copy');
+    expect(saves).toHaveLength(9);
+
+    const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
+    input.value = 'big batch';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    const send = mock().invocations.find((i) => i.cmd === 'send_request');
+    const attachments = (send?.args as { attachments: { describeCopy?: boolean }[] }).attachments;
+    expect(attachments).toHaveLength(20);
+    expect(attachments.filter((entry) => entry.describeCopy)).toHaveLength(9);
+    expect(chat.messages[0]?.content).toBe('big batch');
+  });
 });
 
 describe('describe-copy flow', () => {

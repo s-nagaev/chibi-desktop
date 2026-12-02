@@ -328,6 +328,59 @@ async fn live_request_streams_status_deltas_and_result_with_thread_annotation() 
 }
 
 #[tokio::test]
+async fn live_attachment_only_prompt_reaches_the_backend_and_answers() {
+    let _serial = SERIAL.lock().await;
+    let live = Live::launch("attach-only", &[], BridgeConfig::DEFAULT_STALL_TIMEOUT).await;
+    live.ready().await;
+
+    let thread_id = "7b2a1c3e-9d4f-4a8b-b1c2-3d4e5f607182";
+    // The backend contract (8aa13ed): an attachment-only turn (empty prompt,
+    // non-empty attachments list) is a valid request. The fake backend
+    // ignores the attachment paths (no validation there), so a green result
+    // proves the bridge let the turn through instead of failing it
+    // client-side with `prompt must not be empty`.
+    let attach_spec: bridge::SendRequestSpec = serde_json::from_value(json!({
+        "prompt": "",
+        "threadId": thread_id,
+        "attachments": [
+            {
+                "path": "/tmp/fake-backend-does-not-care/photo-abc.png",
+                "filename": "photo.png",
+                "mimeType": "image/png",
+                "size": 1024
+            }
+        ]
+    }))
+    .expect("attachment-only spec deserializes");
+    let request_id = live
+        .bridge
+        .send_request(attach_spec)
+        .await
+        .expect("the attachment-only turn is accepted");
+    assert!(uuid::Uuid::parse_str(&request_id).is_ok());
+
+    let (_, result) = wait_for(&live.sink, EVENT_RESULT, TIMEOUT).await;
+    assert_eq!(result["requestId"], json!(request_id));
+    assert!(
+        result["content"].as_str().is_some_and(|c| !c.is_empty()),
+        "the backend answered the attachment-only turn"
+    );
+
+    // A bare empty prompt (no attachments) is still rejected client-side.
+    let error = live
+        .bridge
+        .send_request(spec(thread_id, "   "))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("prompt must not be empty"),
+        "the guard error surfaces, got {error}"
+    );
+
+    live.teardown().await;
+}
+
+#[tokio::test]
 async fn live_cancel_resolves_the_request_with_a_cancelled_error() {
     let _serial = SERIAL.lock().await;
     // A long result delay keeps the turn in flight while we cancel it.

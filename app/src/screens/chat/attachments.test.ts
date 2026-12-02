@@ -7,13 +7,17 @@ import {
   basename,
   blobToBase64,
   buildRequestAttachments,
+  canAddDescribeCopy,
   capErrorFor,
   formatBytes,
   guessMimeTypeFromName,
   kindFromMimeType,
   needsDescribeCopy,
   planPicks,
+  progressLabel,
   renderDescribeCopy,
+  uploadPercent,
+  wireEntryCount,
 } from './attachments';
 import type { ComposerAttachment, DescribeCopyImage, DescribeCopySurface } from './attachments';
 
@@ -234,5 +238,65 @@ describe('basename', () => {
     expect(basename('/Users/dev/picks/photo.png')).toBe('photo.png');
     expect(basename('C:\\Users\\dev\\photo.png')).toBe('photo.png');
     expect(basename('photo.png')).toBe('photo.png');
+  });
+});
+
+describe('wire-entry budget', () => {
+  const staged = { path: '/data/uploads/-10000000000000000/42/photo.png', size: 1024 };
+  const copy = { path: '/data/uploads/-10000000000000000/42/photo-x.jpeg', size: 512 };
+
+  it('counts ready entries plus describe copies, never chips', () => {
+    expect(wireEntryCount([])).toBe(0);
+    // Copying and error chips contribute nothing until they are ready.
+    expect(wireEntryCount([chip({ state: 'copying' }), chip({ state: 'error' })])).toBe(0);
+    expect(wireEntryCount([chip()])).toBe(1);
+    expect(wireEntryCount([chip({ describeCopy: copy })])).toBe(2);
+    expect(wireEntryCount([chip({ describeCopy: copy }), chip()])).toBe(3);
+  });
+
+  it('admits a describe copy only while the wire list stays within the cap', () => {
+    expect(canAddDescribeCopy(MAX_ATTACHMENTS_PER_MESSAGE - 1, 0)).toBe(true);
+    expect(canAddDescribeCopy(MAX_ATTACHMENTS_PER_MESSAGE, 0)).toBe(false);
+    // Saves already in flight hold their slot before the entry exists.
+    expect(canAddDescribeCopy(MAX_ATTACHMENTS_PER_MESSAGE - 2, 1)).toBe(true);
+    expect(canAddDescribeCopy(MAX_ATTACHMENTS_PER_MESSAGE - 2, 2)).toBe(false);
+  });
+
+  it('trims the request metadata to the per-message cap as a last resort', () => {
+    const oversized = chip({
+      staged: { path: '/data/uploads/-10000000000000000/42/photo-big.png', size: 15_728_640 },
+      describeCopy: copy,
+    });
+    const many = Array.from({ length: 19 }, (_, i) =>
+      chip({
+        id: `chip-${i}`,
+        staged: { path: `/data/uploads/-10000000000000000/42/file-${i}.bin`, size: staged.size },
+      }),
+    );
+    const specs = buildRequestAttachments([...many, oversized])!;
+    expect(specs).toHaveLength(MAX_ATTACHMENTS_PER_MESSAGE);
+    expect(specs.filter((spec) => spec.describeCopy).length).toBeLessThanOrEqual(1);
+  });
+});
+
+describe('copying progress', () => {
+  it('reports the integer percent (0 without any report yet)', () => {
+    expect(uploadPercent(undefined)).toBe(0);
+    expect(uploadPercent({ copied: 0, total: 0 })).toBe(0);
+    expect(uploadPercent({ copied: 1, total: 3 })).toBe(33);
+    expect(uploadPercent({ copied: 5, total: 5 })).toBe(100);
+    expect(uploadPercent({ copied: 9, total: 5 })).toBe(100);
+  });
+
+  it('formats the mockup line when the units match', () => {
+    expect(progressLabel({ copied: 3.1 * 1024 * 1024, total: 5 * 1024 * 1024 })).toBe(
+      '62% · 3.1 of 5.0 MB',
+    );
+  });
+
+  it('keeps per-side units when they differ', () => {
+    expect(progressLabel({ copied: 940 * 1024, total: 2 * 1024 * 1024 })).toBe(
+      '45% · 940 KB of 2.0 MB',
+    );
   });
 });

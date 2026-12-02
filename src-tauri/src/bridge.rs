@@ -1252,7 +1252,12 @@ impl Actor {
             model,
             attachments,
         } = spec;
-        if prompt.trim().is_empty() {
+        // Backend contract (8aa13ed): an empty prompt is only an error when no
+        // attachments ride along — an attachment-only turn is valid.
+        let has_attachments = attachments
+            .as_ref()
+            .is_some_and(|entries| !entries.is_empty());
+        if prompt.trim().is_empty() && !has_attachments {
             let _ = reply.send(Err("prompt must not be empty".to_owned()));
             return;
         }
@@ -2542,6 +2547,72 @@ mod tests {
             serde_json::from_value(json!({ "prompt": "hi", "threadId": "t", "model": null }))
                 .expect("an explicit null deserializes");
         assert_eq!(cleared.model, None);
+    }
+
+    /// The empty-prompt guard mirrors the backend's contract (8aa13ed): an
+    /// attachment-only turn (empty prompt, non-empty `attachments`) is valid
+    /// and reaches the pipeline, while an empty prompt with no attachments
+    /// (or an empty list) is still rejected before any frame is built.
+    #[tokio::test]
+    async fn attachment_only_send_passes_the_guard_and_bare_empty_prompt_still_fails() {
+        let sink = RecordingSink::new();
+        let (mut actor, _public) = test_actor(BridgeMode::Mock, 0, Duration::from_millis(1), sink);
+        actor.start_mock();
+
+        // Empty prompt + one attachment: accepted, a wire request id answers.
+        let spec: SendRequestSpec = serde_json::from_value(json!({
+            "prompt": "",
+            "threadId": "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071",
+            "attachments": [
+                {
+                    "path": "/Users/dev/chibi-bot/data/uploads/-10000000000000000/42/photo-abc.png",
+                    "filename": "photo.png",
+                    "mimeType": "image/png",
+                    "size": 15_728_640
+                }
+            ]
+        }))
+        .expect("attachment-only spec deserializes");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        actor.handle_send(spec, None, tx).await;
+        let request_id = rx
+            .await
+            .expect("a reply arrives")
+            .expect("an attachment-only turn is accepted");
+        assert!(
+            uuid::Uuid::parse_str(&request_id).is_ok(),
+            "the pipeline minted the request id, got {request_id}"
+        );
+
+        // Whitespace-only prompt + explicitly empty list: still rejected
+        // client-side, before any session work.
+        let spec: SendRequestSpec = serde_json::from_value(json!({
+            "prompt": "   ",
+            "threadId": "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071",
+            "attachments": []
+        }))
+        .expect("empty-attachments spec deserializes");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        actor.handle_send(spec, None, tx).await;
+        let error = rx
+            .await
+            .expect("a reply arrives")
+            .expect_err("a bare empty prompt is rejected");
+        assert_eq!(error, "prompt must not be empty");
+
+        // No attachments field at all: same rejection.
+        let spec: SendRequestSpec =
+            serde_json::from_value(json!({ "prompt": "", "threadId": "t" }))
+                .expect("fieldless spec deserializes");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        actor.handle_send(spec, None, tx).await;
+        let error = rx
+            .await
+            .expect("a reply arrives")
+            .expect_err("a fieldless empty prompt is rejected");
+        assert_eq!(error, "prompt must not be empty");
+
+        actor.drop_mock("test teardown");
     }
 
     /// The catalog crosses from the protocol's snake_case entries to the

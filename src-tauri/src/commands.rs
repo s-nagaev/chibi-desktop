@@ -1316,24 +1316,65 @@ fn staged_filename(filename: &str) -> String {
 /// Copy one picked file into the thread's uploads directory (lazy
 /// `mkdir -p`): `invoke("stage_upload", { sourcePath, threadId })` answers the
 /// staged absolute path and the byte size the composer needs for the kind
-/// caps and the request metadata. The source is the user's own file (native
-/// picker output), the destination lives inside the backend uploads root the
-/// backend validator prefix-asserts.
+/// caps and the request metadata. The copy streams in chunks and reports its
+/// progress as `upload://progress` events (`{ sourcePath, copied, total }`),
+/// so the copying chip shows the mockup's determinate percent instead of a
+/// lying indeterminate bar. The source is the user's own file (native picker
+/// output), the destination lives inside the backend uploads root the backend
+/// validator prefix-asserts.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn stage_upload(
+    app: tauri::AppHandle,
     source_path: String,
     thread_id: String,
 ) -> Result<StagedUpload, CmdError> {
+    use tauri::Emitter;
     let root = backend_attachment_root()?;
-    stage_upload_file(&root, &thread_id, Path::new(&source_path)).await
+    let source = Path::new(&source_path).to_path_buf();
+    stage_upload_file_with(&root, &thread_id, &source, move |copied, total| {
+        // Progress events ride the same global event bus the bridge sink
+        // uses (`transport.on` in the webview); a failed emit is cosmetic
+        // (the chip falls back to its indeterminate state), never fatal.
+        if let Err(e) = app.emit(
+            EVENT_UPLOAD_PROGRESS,
+            serde_json::json!({
+                "sourcePath": source_path,
+                "copied": copied,
+                "total": total,
+            }),
+        ) {
+            chibi_client::diag::append_client_event(format!(
+                "emit {EVENT_UPLOAD_PROGRESS} failed: {e}"
+            ));
+        }
+    })
+    .await
 }
 
-/// The copy behind `stage_upload`, separated so the pipeline stays testable
-/// without a Tauri runtime (the root is injectable).
+/// `upload://progress` event name: the staging copy's determinate percent
+/// (`{ sourcePath, copied, total }`), consumed by the composer's copying
+/// chips.
+pub const EVENT_UPLOAD_PROGRESS: &str = "upload://progress";
+
+/// [`stage_upload_file_with`] with no progress sink: the shape the unit tests
+/// drive (progress is covered by its own test, not by every fixture).
+#[cfg(test)]
 pub(crate) async fn stage_upload_file(
     root: &Path,
     thread_id: &str,
     source: &Path,
+) -> Result<StagedUpload, CmdError> {
+    stage_upload_file_with(root, thread_id, source, |_, _| {}).await
+}
+
+/// [`stage_upload_file`] with a progress sink: `on_progress(copied, total)`
+/// fires whenever the copied integer percent changes (plus once at the end),
+/// which for the composer means at most a hundred events per upload.
+pub(crate) async fn stage_upload_file_with(
+    root: &Path,
+    thread_id: &str,
+    source: &Path,
+    on_progress: impl Fn(u64, u64) + Send + 'static,
 ) -> Result<StagedUpload, CmdError> {
     if thread_id.trim().is_empty() {
         return Err(CmdError::new(
@@ -1350,8 +1391,30 @@ pub(crate) async fn stage_upload_file(
     let source = source.to_path_buf();
     // Filesystem work stays off the async executor (the shell runs tokio).
     let staged = tokio::task::spawn_blocking(move || -> std::io::Result<(PathBuf, u64)> {
+        use std::io::{Read, Write};
         std::fs::create_dir_all(destination.parent().expect("uploads dir has a parent"))?;
-        std::fs::copy(&source, &destination)?;
+        let total = std::fs::metadata(&source)?.len();
+        let mut reader = std::fs::File::open(&source)?;
+        let mut writer = std::fs::File::create(&destination)?;
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut copied: u64 = 0;
+        let mut last_percent: Option<u64> = None;
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            writer.write_all(&buffer[..read])?;
+            copied += read as u64;
+            // An empty source still answers one (100%, 0 B) event; a large
+            // one emits at most once per percent step.
+            let percent = copied.saturating_mul(100).checked_div(total).unwrap_or(100);
+            if Some(percent) != last_percent {
+                last_percent = Some(percent);
+                on_progress(copied.min(total), total);
+            }
+        }
+        writer.flush()?;
         let size = destination.metadata()?.len();
         Ok((destination, size))
     })
@@ -1896,6 +1959,48 @@ mod tests {
             .expect("staged again");
         assert_ne!(second.path, staged.path);
 
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The staging copy reports determinate progress: the callback fires with
+    /// the running `(copied, total)` pair, the reported total equals the
+    /// source size, the final report reaches 100% of the bytes, and the
+    /// reports never regress.
+    #[tokio::test]
+    async fn stage_upload_reports_determinate_copy_progress() {
+        use std::sync::Mutex;
+        let root = std::env::temp_dir().join(format!("chibi-progress-{}", uuid::Uuid::new_v4()));
+        let source = root.join("picks").join("movie.mov");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let payload = vec![7u8; 3 * 256 * 1024 + 1000];
+        std::fs::write(&source, &payload).unwrap();
+
+        let reports: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&reports);
+        let staged = stage_upload_file_with(&root, "t-progress", &source, move |copied, total| {
+            sink.lock().unwrap().push((copied, total));
+        })
+        .await
+        .expect("staged");
+        assert_eq!(staged.size as usize, payload.len());
+
+        let reports = reports.lock().unwrap();
+        assert!(
+            !reports.is_empty(),
+            "a multi-chunk copy reports progress at least once"
+        );
+        assert_eq!(
+            reports.last().copied(),
+            Some(&(payload.len() as u64, payload.len() as u64)).copied(),
+            "the final report is the full copy"
+        );
+        let mut previous = 0u64;
+        for (copied, total) in reports.iter() {
+            assert_eq!(*total as usize, payload.len(), "total is the source size");
+            assert!(*copied >= previous, "progress never regresses");
+            assert!(*copied <= *total, "progress never overshoots");
+            previous = *copied;
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

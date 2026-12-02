@@ -162,6 +162,8 @@ export interface ComposerAttachment {
   describeCopy?: { path: string; size: number } | null;
   /** Asset URI of the staged copy, for image chip thumbnails. */
   previewUrl?: string | null;
+  /** Determinate copy progress (`upload://progress`), copying chips only. */
+  progress?: { copied: number; total: number };
   /** Failure reason (cap message or command error), error chips only. */
   error?: string;
 }
@@ -171,6 +173,51 @@ export function basename(path: string): string {
   const normalized = path.replace(/\\/g, '/');
   const idx = normalized.lastIndexOf('/');
   return idx === -1 ? normalized : normalized.slice(idx + 1);
+}
+
+/**
+ * How many entries a draft contributes to the `Request.attachments` wire
+ * list: one per ready chip, plus one more for every describe-copy already
+ * produced. The backend validates the raw list length against its own
+ * `MAX_ATTACHMENTS_PER_MESSAGE` (the chips and the synthetic copies share
+ * the same budget), so the composer counts entries, not chips.
+ */
+export function wireEntryCount(
+  entries: readonly Pick<ComposerAttachment, 'state' | 'staged' | 'describeCopy'>[],
+): number {
+  let count = 0;
+  for (const entry of entries) {
+    if (entry.state !== 'ready' || !entry.staged) continue;
+    count += 1;
+    if (entry.describeCopy) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Whether one more describe-copy entry still fits the per-message wire
+ * budget: `wireEntryCount` plus the saves already committed to in flight
+ * (they land after the copy is written) must stay at or under the cap.
+ */
+export function canAddDescribeCopy(wireEntries: number, pendingSaves: number): boolean {
+  return wireEntries + pendingSaves + 1 <= MAX_ATTACHMENTS_PER_MESSAGE;
+}
+
+/** Integer percent of a copying chip's progress (0 when nothing reported yet). */
+export function uploadPercent(progress: { copied: number; total: number } | undefined): number {
+  if (!progress || progress.total <= 0) return 0;
+  return Math.min(100, Math.floor((progress.copied / progress.total) * 100));
+}
+
+/** The copying chip's progress line (mockup conv-t6: `62% · 3.1 of 5.0 MB`). */
+export function progressLabel(progress: { copied: number; total: number }): string {
+  const percent = uploadPercent(progress);
+  const copied = formatBytes(progress.copied);
+  const total = formatBytes(progress.total);
+  const unitOf = (formatted: string) => formatted.split(' ')[1] ?? '';
+  return unitOf(copied) === unitOf(total)
+    ? `${percent}% · ${copied.split(' ')[0]} of ${total}`
+    : `${percent}% · ${copied} of ${total}`;
 }
 
 /**
@@ -252,7 +299,10 @@ export function buildRequestAttachments(
       });
     }
   }
-  return specs.length > 0 ? specs : null;
+  // Last-resort guard: the copy budget (canAddDescribeCopy) keeps every
+  // producer at or under the cap, but the send never exceeds it even if a
+  // future code path regresses — the backend would reject the whole turn.
+  return specs.length > 0 ? specs.slice(0, MAX_ATTACHMENTS_PER_MESSAGE) : null;
 }
 
 /** Read a Blob as the base64 payload `save_describe_copy` expects. */

@@ -9,19 +9,26 @@
    * uploads in the backend uploads dir → chips (copying/ready/error, per the
    * approved mockup) → `Request.attachments` on the send.
    */
+  import { onMount } from 'svelte';
   import { ModelSelector } from '../../components';
   import {
     toGroupedModelOptions,
     totalModelOptions,
   } from '../../components/modelOptions';
   import { transport } from '../../transport';
-  import type { ModelEntry, RequestAttachmentSpec } from '../../transport/types';
+  import {
+    EVENT_UPLOAD_PROGRESS,
+    type ModelEntry,
+    type RequestAttachmentSpec,
+  } from '../../transport/types';
   import type { ChatState } from './state.svelte';
   import { isLocalCommand, matchSlashCommands, parseSlash, SLASH_COMMANDS } from './slash';
   import {
+    MAX_REFERENCE_IMAGE_BYTES,
     basename,
     blobToBase64,
     buildRequestAttachments,
+    canAddDescribeCopy,
     capErrorFor,
     createOffscreenSurface,
     formatBytes,
@@ -30,7 +37,10 @@
     loadBitmap,
     needsDescribeCopy,
     planPicks,
+    progressLabel,
     renderDescribeCopy,
+    uploadPercent,
+    wireEntryCount,
   } from './attachments';
   import type { ComposerAttachment } from './attachments';
 
@@ -53,6 +63,25 @@
   let attachments = $state<ComposerAttachment[]>([]);
   /** The native picker dialog is open; blocks a second invocation. */
   let picking = $state(false);
+  /**
+   * Describe-copy saves already committed to but not yet landed (their wire
+   * entries appear only after `save_describe_copy` answers). Counted into
+   * the describe-copy budget so concurrent renders cannot overshoot the
+   * per-message wire cap.
+   */
+  let pendingCopies = 0;
+
+  /** Determinate copy progress: the command streams the file in chunks and
+   * emits `upload://progress`; the chip keyed by the picked path updates. */
+  onMount(() =>
+    transport.on(EVENT_UPLOAD_PROGRESS, (event) => {
+      attachments = attachments.map((a) =>
+        a.state === 'copying' && a.sourcePath === event.sourcePath
+          ? { ...a, progress: { copied: event.copied, total: event.total } }
+          : a,
+      );
+    }),
+  );
 
   const matches = $derived(matchSlashCommands(value, advertised));
   const popupOpen = $derived(!dismissed && matches.length > 0 && value.startsWith('/'));
@@ -213,20 +242,35 @@
     threadId: string,
   ): Promise<void> {
     try {
+      // The synthetic copy shares the per-message wire budget with the
+      // chips (the backend counts raw entries): skip the work when it
+      // cannot fit, and re-check right before the save so concurrent
+      // renders (tracked by `pendingCopies`) cannot overshoot the cap.
+      if (!canAddDescribeCopy(wireEntryCount(attachments), pendingCopies)) return;
       const assetUri = await transport.invoke('attachment_asset_uri', { path: stagedPath });
       const bitmap = await loadBitmap(assetUri);
-      const blob = await renderDescribeCopy(bitmap, 10 * 1024 * 1024, createOffscreenSurface);
+      const blob = await renderDescribeCopy(
+        bitmap,
+        MAX_REFERENCE_IMAGE_BYTES,
+        createOffscreenSurface,
+      );
       bitmap.close();
       // Silent degradation per the vision contract: no fitting copy → the
       // image attaches without a description; never an error chip.
       if (!blob || !findChip(id)) return;
-      const dataBase64 = await blobToBase64(blob);
-      const copy = await transport.invoke('save_describe_copy', {
-        threadId,
-        dataBase64,
-        filename,
-      });
-      updateChip(id, { describeCopy: { path: copy.path, size: copy.size } });
+      if (!canAddDescribeCopy(wireEntryCount(attachments), pendingCopies)) return;
+      pendingCopies += 1;
+      try {
+        const dataBase64 = await blobToBase64(blob);
+        const copy = await transport.invoke('save_describe_copy', {
+          threadId,
+          dataBase64,
+          filename,
+        });
+        updateChip(id, { describeCopy: { path: copy.path, size: copy.size } });
+      } finally {
+        pendingCopies -= 1;
+      }
     } catch {
       // Degrade silently: the upload keeps its original bytes.
     }
@@ -342,8 +386,17 @@
             <span class="att-fileinfo">
               <span class="att-name">{att.filename}</span>
               {#if att.state === 'copying'}
-                <span class="att-size">Copying…</span>
-                <span class="att-bar"><i></i></span>
+                {#if att.progress}
+                  <span class="att-size" data-testid="att-progress">
+                    {progressLabel(att.progress)}
+                  </span>
+                  <span class="att-bar determinate">
+                    <i style="width: {uploadPercent(att.progress)}%"></i>
+                  </span>
+                {:else}
+                  <span class="att-size">Copying…</span>
+                  <span class="att-bar"><i></i></span>
+                {/if}
               {:else if att.state === 'error'}
                 <span class="att-err">{att.error}</span>
               {:else if att.staged}
@@ -708,8 +761,9 @@
     color: var(--warning);
   }
 
-  /* Copying state: accent ring, spinner and an indeterminate bar (the copy
-     has no size events, so the bar pulses instead of lying with a percent). */
+  /* Copying state: accent ring, spinner and a bar — indeterminate (pulsing)
+     until the first progress event lands, then determinate at the reported
+     percent (mockup conv-t6: `62% · 3.1 of 5.0 MB`). */
   .att-chip.uploading {
     border-color: var(--accent-ring);
   }
@@ -750,6 +804,14 @@
     background: var(--accent);
     border-radius: var(--r-full);
     animation: att-slide 1.2s ease-in-out infinite;
+  }
+
+  /* Determinate variant: the width comes from the reported percent and the
+     slide animation stops. */
+  .att-bar.determinate i {
+    animation: none;
+    transform: none;
+    transition: width 0.15s ease;
   }
 
   @keyframes att-slide {

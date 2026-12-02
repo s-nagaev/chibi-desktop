@@ -26,6 +26,8 @@ export const EVENT_THREAD_RENAMED = 'backend://thread_renamed';
 export const EVENT_MODELS = 'backend://models';
 export const EVENT_ATTACHMENT = 'backend://attachment';
 export const EVENT_INSTALL_PROGRESS = 'backend://install_progress';
+/** Staging-copy progress (`commands.rs` `stage_upload`, NOT a backend frame). */
+export const EVENT_UPLOAD_PROGRESS = 'upload://progress';
 
 export type BackendEventName =
   | typeof EVENT_CONNECTION
@@ -42,7 +44,8 @@ export type BackendEventName =
   | typeof EVENT_THREAD_RENAMED
   | typeof EVENT_MODELS
   | typeof EVENT_ATTACHMENT
-  | typeof EVENT_INSTALL_PROGRESS;
+  | typeof EVENT_INSTALL_PROGRESS
+  | typeof EVENT_UPLOAD_PROGRESS;
 
 /** `backend://connection` payload (`ConnectionState` + the stalled advisory extras). */
 export interface ConnectionEvent {
@@ -294,6 +297,20 @@ export type InstallProgressEvent = {
     code?: string;
   };
 };
+
+/**
+ * One step of a staging copy (`upload://progress`, emitted by the
+ * `stage_upload` command while it streams the file into the uploads dir).
+ * `sourcePath` is the user's picked path (the composer chip's key), `copied`
+ * the running byte count and `total` the source size. Events ride the same
+ * global Tauri event bus as the `backend://*` frames; an upload without
+ * progress events yet simply shows its indeterminate copying state.
+ */
+export interface UploadProgressEvent {
+  sourcePath: string;
+  copied: number;
+  total: number;
+}
 
 // ---------------------------------------------------------------------------
 // Commands (the 30 commands registered in `src-tauri/src/lib.rs`)
@@ -685,6 +702,7 @@ export type EventPayloadMap = {
   [EVENT_MODELS]: ModelsCatalog;
   [EVENT_ATTACHMENT]: AttachmentEvent;
   [EVENT_INSTALL_PROGRESS]: InstallProgressEvent;
+  [EVENT_UPLOAD_PROGRESS]: UploadProgressEvent;
 };
 
 export type InferEventPayload<K extends BackendEventName> = EventPayloadMap[K];
