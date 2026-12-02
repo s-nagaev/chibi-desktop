@@ -222,7 +222,7 @@
           <p class="empty" data-testid="chat-empty">Start a new conversation, or pick a thread from the sidebar.</p>
         {/if}
         {#each chat.messages as message (message.id)}
-          <MessageBubble {message} />
+          <MessageBubble {message} ownerChatId={chat.threadId} />
         {/each}
       </div>
     </div>

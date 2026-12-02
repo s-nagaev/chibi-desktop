@@ -15,7 +15,10 @@
   import { formatToolArgs } from './toolArgs';
   import AttachmentMedia from './AttachmentMedia.svelte';
 
-  let { message }: { message: ChatMessage } = $props();
+  let {
+    message,
+    ownerChatId = '',
+  }: { message: ChatMessage; ownerChatId?: string } = $props();
 
   const html = $derived(
     message.role === 'user' ? renderUserMarkdown(message.content) : renderMarkdown(message.content),
@@ -174,7 +177,7 @@
         data-testid={userAttachmentGrid ? 'att-grid' : 'att-set'}
       >
         {#each message.attachments as view (view.id)}
-          <AttachmentMedia {view} role="user" />
+          <AttachmentMedia {view} role="user" {ownerChatId} />
         {/each}
       </div>
     {/if}
@@ -190,7 +193,7 @@
          player, file download row). -->
     <div class="att-media" data-testid="att-media">
       {#each message.attachments as view (view.id)}
-        <AttachmentMedia {view} role="assistant" />
+        <AttachmentMedia {view} role="assistant" {ownerChatId} />
       {/each}
     </div>
   {/if}

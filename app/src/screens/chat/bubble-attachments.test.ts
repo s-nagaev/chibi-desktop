@@ -6,6 +6,7 @@ import { ChatState } from './state.svelte';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import { lightbox } from './lightbox.svelte';
+import { playback } from '../../stores/playback.svelte';
 import type { AttachmentView } from './media';
 import type { ChatMessage } from './state.svelte';
 
@@ -35,6 +36,7 @@ afterEach(() => {
   if (instance !== null) unmount(instance);
   instance = null;
   document.body.innerHTML = '';
+  playback.stop();
 });
 
 beforeEach(() => {
@@ -76,8 +78,8 @@ function messageWith(attachments: AttachmentView[], role: 'user' | 'assistant' =
   return { chat, message: chat.messages[0] };
 }
 
-async function mountBubble(message: ChatMessage): Promise<void> {
-  instance = mount(MessageBubble, { target: target(), props: { message } });
+async function mountBubble(message: ChatMessage, ownerChatId = 't-1'): Promise<void> {
+  instance = mount(MessageBubble, { target: target(), props: { message, ownerChatId } });
   // Two settle rounds: the asset-URI command and the async image fetch are
   // both async chains the mock answers on the next ticks.
   for (let i = 0; i < 3; i++) {
@@ -146,7 +148,7 @@ describe('agent bubble inline media', () => {
     expect(lightbox.src).toBe('asset://localhost/encoded');
   });
 
-  it('renders the inline video player with controls and the fullscreen affordance', async () => {
+  it('renders the video poster with the open affordance and the store-driven progress bar', async () => {
     mock().respond('attachment_asset_uri', 'asset://localhost/clip');
     const { message } = messageWith(
       [view({ kind: 'video', mimeType: 'video/mp4', filename: 'crash-clip.mov', size: 20 * 1024 * 1024 })],
@@ -156,45 +158,46 @@ describe('agent bubble inline media', () => {
 
     const block = document.body.querySelector('[data-testid="att-video"]');
     expect(block).not.toBeNull();
-    expect(block?.querySelector('video[controls]')).not.toBeNull();
-    (block?.querySelector('[data-testid="att-video-expand"]') as HTMLButtonElement).click();
+    // No native controls: the poster element never plays its own stream.
+    expect(block?.querySelector('video[controls]')).toBeNull();
+    expect(block?.querySelector('video')).not.toBeNull();
+    expect(block?.querySelector('[data-testid="att-video-progress"]')).not.toBeNull();
+    (block?.querySelector('[data-testid="att-video-open"]') as HTMLButtonElement).click();
     flushSync();
     expect(lightbox.kind).toBe('video');
   });
 
-  it('pauses the inline player on expand and resumes from the fullscreen position on close', async () => {
+  it('pauses the channel on expand and writes the fullscreen position back without resuming', async () => {
     mock().respond('attachment_asset_uri', 'asset://localhost/clip');
     const { message } = messageWith(
-      [view({ kind: 'video', mimeType: 'video/mp4', filename: 'crash-clip.mov', size: 20 * 1024 * 1024 })],
+      [view({ kind: 'video', mimeType: 'video/mp4', filename: 'crash-clip.mov', size: 20 * 1024 * 1024, payload: '/data/media/pause-clip.mov' })],
       'assistant',
     );
     await mountBubble(message);
 
-    const video = document.body.querySelector('[data-testid="att-video"] video') as HTMLVideoElement;
-    const pauseSpy = vi.spyOn(video, 'pause').mockImplementation(() => {});
-    let restored: number | null = null;
-    Object.defineProperty(video, 'currentTime', {
-      get: () => 0,
-      set: (value: number) => {
-        restored = value;
-      },
-      configurable: true,
-    });
+    // The channel is playing this very video (e.g. started from the widget).
+    playback.play('asset://localhost/clip', { kind: 'video', label: 'crash-clip.mov', ownerChatId: 't-1' });
+    playback.setDuration(60);
+    flushSync();
+    expect(playback.playing).toBe(true);
 
-    (document.body.querySelector('[data-testid="att-video-expand"]') as HTMLButtonElement).click();
+    (document.body.querySelector('[data-testid="att-video-open"]') as HTMLButtonElement).click();
     flushSync();
     expect(lightbox.kind).toBe('video');
-    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    // The pane owns playback now: the channel is paused.
+    expect(playback.playing).toBe(false);
 
-    // The overlay closes with the fullscreen playback position captured.
-    lightbox.captureVideoPosition(4.2);
+    // The overlay closes with the fullscreen playback position captured: the
+    // position lands in the channel, playback does NOT auto-resume.
+    lightbox.captureVideoPosition(42);
     lightbox.close();
     flushSync();
-    expect(restored).toBe(4.2);
+    expect(playback.position).toBe(42);
+    expect(playback.playing).toBe(false);
     expect(lightbox.lastVideoPosition).toBeNull();
   });
 
-  it('renders the inline audio player and the file download row', async () => {
+  it('renders the audio row without any native audio element and the file download row', async () => {
     mock().respond('attachment_asset_uri', 'asset://localhost/song');
     const { message } = messageWith(
       [
@@ -205,10 +208,153 @@ describe('agent bubble inline media', () => {
     );
     await mountBubble(message);
 
-    expect(document.body.querySelector('[data-testid="att-audio-player"]')).not.toBeNull();
-    const row = document.body.querySelector('[data-testid="att-file"]');
-    expect(row?.textContent).toContain('report.pdf');
-    expect(row?.textContent).toContain('Download');
+    const row = document.body.querySelector('[data-testid="att-audio"]');
+    expect(row).not.toBeNull();
+    expect(row?.querySelector('[data-testid="att-audio-toggle"]')).not.toBeNull();
+    expect(document.body.querySelector('audio')).toBeNull();
+    const file = document.body.querySelector('[data-testid="att-file"]');
+    expect(file?.textContent).toContain('report.pdf');
+    expect(file?.textContent).toContain('Download');
+  });
+});
+
+describe('bubble playback delegation', () => {
+  const audioView = (): AttachmentView =>
+    view({
+      id: 'a2',
+      kind: 'audio',
+      mimeType: 'audio/mpeg',
+      filename: 'standup.mp3',
+      size: 1024 * 1024,
+      payload: '/data/media/standup.mp3',
+    });
+
+  it('the audio row plays through the global channel with the resolved src and meta', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/song');
+    const { message } = messageWith([audioView()], 'assistant');
+    await mountBubble(message);
+
+    const playSpy = vi.spyOn(playback, 'play');
+    const toggle = document.body.querySelector('[data-testid="att-audio-toggle"]') as HTMLButtonElement;
+    toggle.click();
+    flushSync();
+
+    expect(playSpy).toHaveBeenCalledWith('asset://localhost/song', {
+      kind: 'audio',
+      label: 'standup.mp3',
+      ownerChatId: 't-1',
+    });
+    expect(playback.src).toBe('asset://localhost/song');
+    expect(playback.playing).toBe(true);
+  });
+
+  it('an active bubble reflects the store state instead of local state', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/song');
+    const { message } = messageWith([audioView()], 'assistant');
+    await mountBubble(message);
+
+    (document.body.querySelector('[data-testid="att-audio-toggle"]') as HTMLButtonElement).click();
+    flushSync();
+    playback.setDuration(90);
+    playback.setPosition(30);
+    flushSync();
+
+    // Clock and bar follow the store, and the playing indicator shows.
+    expect(document.body.querySelector('[data-testid="att-audio-time"]')?.textContent).toBe('0:30 / 1:30');
+    const bar = document.body.querySelector('[data-testid="att-audio-progress"]') as HTMLInputElement;
+    expect(bar.value).toBe('30');
+    expect(document.body.querySelector('[data-testid="att-playing"]')).not.toBeNull();
+
+    // Seeking from the bubble bar goes through the store.
+    playback.seek(60);
+    flushSync();
+    expect((document.body.querySelector('[data-testid="att-audio-progress"]') as HTMLInputElement).value).toBe('60');
+
+    // Pausing the channel drops the playing indicator but keeps the state.
+    playback.togglePause();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="att-playing"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="att-audio-time"]')?.textContent).toBe('1:00 / 1:30');
+  });
+
+  it('a non-active bubble stays idle while another one takes over the channel', async () => {
+    mock().respondWith('attachment_asset_uri', (args) =>
+      (args as { path: string }).path.endsWith('takeover-first.mp3')
+        ? 'asset://localhost/first'
+        : 'asset://localhost/second',
+    );
+    const { message } = messageWith(
+      [
+        view({
+          id: 'a2',
+          kind: 'audio',
+          mimeType: 'audio/mpeg',
+          filename: 'first.mp3',
+          size: 1024 * 1024,
+          payload: '/data/media/takeover-first.mp3',
+        }),
+        view({
+          id: 'a3',
+          kind: 'audio',
+          mimeType: 'audio/mpeg',
+          filename: 'second.mp3',
+          size: 1024 * 1024,
+          payload: '/data/media/takeover-second.mp3',
+        }),
+      ],
+      'assistant',
+    );
+    await mountBubble(message);
+
+    const toggles = document.body.querySelectorAll('[data-testid="att-audio-toggle"]');
+    expect(toggles.length).toBe(2);
+    toggles[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    flushSync();
+    expect(playback.src).toBe('asset://localhost/first');
+    expect(document.body.querySelectorAll('[data-testid="att-playing"]').length).toBe(1);
+
+    // Latest-wins: playing the second bubble replaces the single channel.
+    toggles[1].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    flushSync();
+    expect(playback.src).toBe('asset://localhost/second');
+    expect(document.body.querySelectorAll('[data-testid="att-playing"]').length).toBe(1);
+
+    // The first bubble fell back to its idle state (zeros, disabled bar).
+    const firstBar = document.body.querySelectorAll('[data-testid="att-audio-progress"]')[0] as HTMLInputElement;
+    expect(firstBar.disabled).toBe(true);
+    expect(firstBar.value).toBe('0');
+    expect(
+      document.body.querySelectorAll('[data-testid="att-audio-time"]')[0].textContent,
+    ).toBe('0:00 / 0:00');
+  });
+
+  it('a video bubble pauses only when the channel was playing that video, and a dropped position is not applied elsewhere', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/clip');
+    const { message } = messageWith(
+      [view({ kind: 'video', mimeType: 'video/mp4', filename: 'crash-clip.mov', size: 20 * 1024 * 1024, payload: '/data/media/delegate-clip.mov' })],
+      'assistant',
+    );
+    await mountBubble(message);
+
+    // The channel plays something else entirely: expanding must not touch it.
+    playback.play('asset://localhost/other', { kind: 'audio', label: 'other.mp3', ownerChatId: 't-1' });
+    playback.setDuration(120);
+    playback.setPosition(5);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="att-video-open"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(lightbox.kind).toBe('video');
+    expect(playback.src).toBe('asset://localhost/other');
+    expect(playback.playing).toBe(true);
+
+    // The pane's position belongs to a src the channel does not hold: the
+    // write-back is dropped instead of seeking the unrelated channel.
+    lightbox.captureVideoPosition(7);
+    lightbox.close();
+    flushSync();
+    expect(playback.position).toBe(5);
+    expect(lightbox.lastVideoPosition).toBeNull();
   });
 });
 

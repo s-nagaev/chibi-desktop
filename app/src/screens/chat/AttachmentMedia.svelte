@@ -1,19 +1,32 @@
 <script lang="ts">
   /**
    * One attachment inside a chat bubble (mockup conv-t6): image thumbnail or
-   * figure (click opens the lightbox), inline video player with native
-   * controls, audio player, file row with download. The user and assistant
-   * roles share the kinds but not the layout: user media renders compact
-   * chips/thumbs per the approved mockup, assistant media renders the inline
-   * media blocks. A file whose bytes cannot be resolved (missing file,
-   * unresolvable storage path, failed asset fetch) degrades to a neutral
-   * placeholder row with the filename, never a broken image.
+   * figure (click opens the lightbox), video block with a static first frame
+   * (click opens the lightbox), audio player row, file row with download. The
+   * user and assistant roles share the kinds but not the layout: user media
+   * renders compact chips/thumbs per the approved mockup, assistant media
+   * renders the inline media blocks. A file whose bytes cannot be resolved
+   * (missing file, unresolvable storage path, failed asset fetch) degrades to
+   * a neutral placeholder row with the filename, never a broken image.
+   *
+   * No bubble owns media playback any more: the global `playback` store plus
+   * the app-shell `PlaybackChannel` own exactly one channel. An audio row is
+   * an active REFLECTION of the store while its resolved URI is the channel
+   * src (position, duration, playing state and seeks all follow the store);
+   * otherwise it renders its own idle state. A video block renders a static
+   * first frame with a store-driven progress bar; real playback happens in
+   * the channel or in the lightbox pane.
    */
   import { errors } from '../../stores/errors.svelte';
+  import { playback } from '../../stores/playback.svelte';
   import type { AttachmentView } from './media';
   import { lightbox } from './lightbox.svelte';
 
-  let { view, role }: { view: AttachmentView; role: 'user' | 'assistant' } = $props();
+  let {
+    view,
+    role,
+    ownerChatId = '',
+  }: { view: AttachmentView; role: 'user' | 'assistant'; ownerChatId?: string } = $props();
 
   /**
    * Display URI of the bytes: the remote URL itself, or the asset protocol
@@ -24,9 +37,6 @@
 
   /** Failed image load (broken media): the placeholder renders instead. */
   let imageBroken = $state(false);
-
-  /** Inline video element of the assistant block, if this view is a video. */
-  let inlineVideo = $state<HTMLVideoElement | null>(null);
 
   const payloadNow = $derived(view.payload);
 
@@ -51,28 +61,58 @@
     };
   });
 
+  /** True while this attachment's resolved URI IS the global channel src. */
+  const active = $derived(src !== null && src !== undefined && playback.src === src);
+  /** The active attachment is only "playing" when the store says so. */
+  const activePlaying = $derived(active && playback.playing);
+  /** Store-driven position/duration while active, zeros in the idle state. */
+  const shownPosition = $derived(active ? playback.position : 0);
+  const shownDuration = $derived(active ? playback.duration : 0);
+
+  /**
+   * Play or pause this audio row through the channel: an idle row starts
+   * playback (latest-wins replaces whatever the channel held), an active row
+   * toggles the store pause. No bubble-local take-over logic: the store owns
+   * the semantics.
+   */
+  function toggleAudio(): void {
+    if (src === null || src === undefined) return;
+    if (playback.src === src) {
+      playback.togglePause();
+      return;
+    }
+    playback.play(src, { kind: 'audio', label: view.filename, ownerChatId });
+  }
+
+  /** Seek from this row's bar: the store clamps and the channel follows. */
+  function seekAudio(event: Event): void {
+    playback.seek(Number((event.currentTarget as HTMLInputElement).value));
+  }
+
   /**
    * The user thumb has no natural-size info; the lightbox pane scales it.
-   * For videos the inline player is paused on expand: the fullscreen pane
-   * renders its own `<video>` element, and without the pause both would
-   * play in parallel with overlapping sound.
+   * For videos the channel is paused on expand: the fullscreen pane renders
+   * its own `<video>` element, and without the pause both would play in
+   * parallel with overlapping sound.
    */
   function openLightbox(): void {
     if (!src) return;
-    if (view.kind === 'video') inlineVideo?.pause();
+    if (view.kind === 'video' && playback.src === src && playback.playing) {
+      playback.togglePause();
+    }
     lightbox.open(view, src);
   }
 
-  // Hand the fullscreen playback position back to the inline player once the
-  // overlay closed on the same media, so play resumes where the pane left
-  // off. The store drops stale positions on the next open.
+  // Hand the fullscreen playback position back to the channel once the
+  // overlay closed on the same media, so resuming (from this row or the
+  // widget) continues where the pane left off. The write-back never resumes
+  // playback by itself, and it is dropped when the channel moved on to other
+  // media. The store drops stale positions on the next open.
   $effect(() => {
     const position = lightbox.lastVideoPosition;
     if (position === null || lightbox.kind !== null) return;
     if (src === null || src === undefined || src !== position.src) return;
-    const video = inlineVideo;
-    if (video === null) return;
-    video.currentTime = position.time;
+    if (playback.src === src) playback.seek(position.time);
     lightbox.lastVideoPosition = null;
   });
 
@@ -108,8 +148,24 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
+  /** `m:ss` clock label for the media rows. */
+  function formatTime(totalSeconds: number): string {
+    if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '0:00';
+    const total = Math.floor(totalSeconds);
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+  }
+
   const sizeLabel = $derived(formatSize(view.size));
   const broken = $derived(src === undefined || imageBroken);
+
+  /** Slider ceiling: the duration once known, otherwise the reached position. */
+  const audioMax = $derived(
+    active && shownDuration > 0 ? shownDuration : Math.max(shownPosition, 1),
+  );
+  /** Video progress fill percent for the thin store-driven bar. */
+  const videoFill = $derived(
+    active && shownDuration > 0 ? Math.min(100, (shownPosition / shownDuration) * 100) : 0,
+  );
 </script>
 
 {#if broken}
@@ -203,9 +259,25 @@
     </figure>
   {:else if view.kind === 'video' && src}
     <div class="att-video" data-testid="att-video">
-      <video bind:this={inlineVideo} {src} controls preload="metadata" aria-label="Video {view.filename}">
-        <track kind="captions" />
-      </video>
+      <!-- Static first frame: the poster element never plays (no controls,
+           no autoplay). Real playback lives in the channel or the pane. -->
+      <button
+        type="button"
+        class="att-video-stage"
+        title="Open in fullscreen"
+        aria-label="Open video {view.filename} in fullscreen"
+        onclick={openLightbox}
+        data-testid="att-video-open"
+      >
+        <video class="att-poster" {src} preload="metadata" muted playsinline aria-hidden="true" tabindex="-1"></video>
+        <span class="att-video-veil" aria-hidden="true"><span class="badge"><svg width="14" height="14" viewBox="0 0 12 12" fill="none"><path d="M4 2.5v7l5.5-3.5L4 2.5z" fill="currentColor"/></svg></span></span>
+        {#if activePlaying}
+          <span class="att-eq" data-testid="att-playing" aria-label="Playing"><i></i><i></i><i></i></span>
+        {/if}
+      </button>
+      <div class="att-video-bar" data-testid="att-video-progress" aria-hidden="true">
+        <span class="att-video-fill" style="width: {videoFill}%"></span>
+      </div>
       <div class="att-video-foot">
         <span class="att-name">{view.filename}</span>
         {#if sizeLabel}<span class="att-size">{sizeLabel}</span>{/if}
@@ -223,11 +295,39 @@
     </div>
   {:else if view.kind === 'audio' && src}
     <div class="att-audio" data-testid="att-audio">
-      <span class="att-playbtn" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M3.2 1.8v6.4l5-3.2-5-3.2z" fill="currentColor"/></svg></span>
-      <audio {src} controls preload="metadata" aria-label="Audio {view.filename}" data-testid="att-audio-player">
-        <track kind="captions" />
-      </audio>
-      <span class="att-track">{view.filename}</span>
+      <button
+        type="button"
+        class="att-playbtn"
+        title={activePlaying ? 'Pause' : 'Play'}
+        aria-label="{activePlaying ? 'Pause' : 'Play'} {view.filename}"
+        onclick={toggleAudio}
+        data-testid="att-audio-toggle"
+      >
+        {#if activePlaying}
+          <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2.4 1.6h2.1v6.8H2.4zM5.5 1.6h2.1v6.8H5.5z" fill="currentColor"/></svg>
+        {:else}
+          <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M3.2 1.8v6.4l5-3.2-5-3.2z" fill="currentColor"/></svg>
+        {/if}
+      </button>
+      <span class="att-audio-mid">
+        <span class="att-track">{view.filename}</span>
+        <input
+          type="range"
+          class="att-progress"
+          min="0"
+          max={audioMax}
+          step="0.1"
+          value={shownPosition}
+          disabled={!active}
+          oninput={seekAudio}
+          aria-label="Seek {view.filename}"
+          data-testid="att-audio-progress"
+        />
+      </span>
+      <span class="att-time" data-testid="att-audio-time">{formatTime(shownPosition)} / {formatTime(shownDuration)}</span>
+      {#if activePlaying}
+        <span class="att-eq" data-testid="att-playing" aria-label="Playing"><i></i><i></i><i></i></span>
+      {/if}
     </div>
   {:else if view.source === 'file'}
     <div class="att-file-row" data-testid="att-file">
@@ -326,6 +426,9 @@
     color: var(--accent-ink);
     display: grid;
     place-items: center;
+    border: none;
+    cursor: pointer;
+    padding: 0;
   }
 
   .att-act {
@@ -406,6 +509,33 @@
     color: #ede8df;
   }
 
+  /* Playing indicator: a small equalizer, active-src bubbles only. */
+  .att-eq {
+    flex: none;
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 12px;
+  }
+
+  .att-eq i {
+    width: 3px;
+    height: 100%;
+    border-radius: 1px;
+    background: var(--accent-text);
+    transform-origin: bottom;
+    animation: att-eq 1s ease-in-out infinite;
+  }
+
+  .att-eq i:nth-child(1) { animation-delay: 0s; }
+  .att-eq i:nth-child(2) { animation-delay: 0.22s; }
+  .att-eq i:nth-child(3) { animation-delay: 0.44s; }
+
+  @keyframes att-eq {
+    0%, 100% { transform: scaleY(0.35); }
+    50% { transform: scaleY(1); }
+  }
+
   /* Agent inline media (mockup `.att-figure` / `.att-video` / `.att-audio` /
      `.att-file-row`). */
   .att-figure {
@@ -473,11 +603,62 @@
     background: #000;
   }
 
-  .att-video video {
+  .att-video-stage {
+    display: block;
+    position: relative;
+    width: 100%;
+    height: 220px;
+    padding: 0;
+    border: none;
+    background: #000;
+    cursor: zoom-in;
+  }
+
+  .att-video-stage .att-poster {
     display: block;
     width: 100%;
-    max-height: 240px;
+    height: 100%;
+    object-fit: contain;
     background: #000;
+    pointer-events: none;
+  }
+
+  .att-video-veil {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: rgba(0, 0, 0, 0.22);
+  }
+
+  .att-video-veil .badge {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: rgba(20, 18, 15, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    display: grid;
+    place-items: center;
+    color: #fff;
+  }
+
+  .att-video-stage .att-eq {
+    position: absolute;
+    left: 8px;
+    bottom: 8px;
+    height: 14px;
+  }
+
+  .att-video-bar {
+    height: 3px;
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .att-video-fill {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.2s linear;
   }
 
   .att-video-foot {
@@ -508,6 +689,7 @@
     color: var(--text-primary);
   }
 
+  /* Audio row: play button, name + seek bar stack, clock, playing indicator. */
   .att-audio {
     display: flex;
     align-items: center;
@@ -520,20 +702,41 @@
     background: var(--bg-panel);
   }
 
-  .att-audio audio {
+  .att-audio-mid {
     flex: 1;
     min-width: 0;
-    height: 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
   }
 
   .att-audio .att-track {
-    flex: none;
-    max-width: 140px;
     font-size: var(--fs-xs);
     color: var(--text-muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .att-progress {
+    width: 100%;
+    height: 12px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .att-progress:disabled {
+    cursor: default;
+    opacity: 0.55;
+  }
+
+  .att-time {
+    flex: none;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-faint);
+    white-space: nowrap;
   }
 
   .att-file-row {
