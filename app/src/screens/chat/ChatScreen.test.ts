@@ -2,6 +2,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
+import { lightbox } from './lightbox.svelte';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { ModelsCatalog, StoredThread, ThreadMeta } from '../../transport/types';
@@ -2785,5 +2786,55 @@ describe('Composer model refresh button', () => {
     resolveFetch(EXTENDED);
     await vi.waitFor(() => expect(refreshButton().disabled).toBe(false));
     unmount(instance);
+  });
+
+  it('opens the lightbox from a #thread=<id>&lightbox=image deep link', async () => {
+    const threadId = 'dl-thread';
+    const stored: StoredThread = {
+      id: threadId,
+      title: 'media thread',
+      createdAt: 1,
+      updatedAt: 1,
+      messages: [
+        {
+          id: 'm1',
+          role: 'assistant',
+          content: 'previews below',
+          attachments: [
+            {
+              kind: 'image',
+              mimeType: 'image/png',
+              filename: 'trace.png',
+              size: 340 * 1024,
+              source: 'file',
+              payload: '/data/media/trace.png',
+              caption: null,
+            },
+          ],
+        },
+      ],
+    };
+    seed({
+      threadList: [
+        { id: threadId, title: 'media thread', createdAt: 1, updatedAt: 1, messageCount: 1 },
+      ],
+    });
+    mock()
+      .respond('thread_load', stored)
+      .respond('attachment_asset_uri', 'asset://localhost/trace')
+      .respond('get_cwd', undefined);
+    window.location.hash = `#thread=${threadId}&lightbox=image`;
+    const instance = mount(ChatScreen, { target: target() });
+    try {
+      await vi.waitFor(() => expect(lightbox.kind).toBe('image'));
+      expect(lightbox.src).toBe('asset://localhost/trace');
+      expect(lightbox.filename).toBe('trace.png');
+      // The params are consumed once: the hash is reset so a re-render (or a
+      // later hashchange) never re-opens the overlay.
+      expect(window.location.hash).toBe('#/chat');
+    } finally {
+      lightbox.close();
+      unmount(instance);
+    }
   });
 });

@@ -13,6 +13,7 @@
   import { handleCodeCopyClick, renderMarkdown, renderUserMarkdown } from './markdown';
   import { renderMermaidPlaceholders } from './mermaid-render';
   import { formatToolArgs } from './toolArgs';
+  import AttachmentMedia from './AttachmentMedia.svelte';
 
   let { message }: { message: ChatMessage } = $props();
 
@@ -155,11 +156,30 @@
   {/if}
 
   <div class="bubble md" bind:this={bubble}>
+    {#if message.role === 'user' && message.attachments?.length}
+      <!-- User attachment previews sit above the text, per the mockup. -->
+      <div class="att-set" data-testid="att-set">
+        {#each message.attachments as view (view.id)}
+          <AttachmentMedia {view} role="user" />
+        {/each}
+      </div>
+    {/if}
     {@html html}
     {#if message.streaming}
       <span class="caret" aria-hidden="true" data-testid="stream-caret"></span>
     {/if}
   </div>
+
+  {#if message.role === 'assistant' && message.attachments?.length}
+    <!-- Agent media renders inline per the mockup: below the answer text,
+         one block per attachment (image with lightbox, video player, audio
+         player, file download row). -->
+    <div class="att-media" data-testid="att-media">
+      {#each message.attachments as view (view.id)}
+        <AttachmentMedia {view} role="assistant" />
+      {/each}
+    </div>
+  {/if}
 
   {#if message.streaming}
     <span class="generating-pill" data-testid="generating-pill">
@@ -237,6 +257,20 @@
     border-radius: var(--r-lg);
     padding: var(--sp-3) var(--sp-4);
     color: var(--text-primary);
+  }
+
+  /* Attachment strip inside the user bubble (mockup `.att-set`). */
+  .att-set {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--sp-2);
+    margin: 0 0 var(--sp-2);
+  }
+
+  /* Agent inline media blocks (mockup conv-t6 assistant message). */
+  .att-media {
+    margin-top: var(--sp-2);
   }
 
   .caret {

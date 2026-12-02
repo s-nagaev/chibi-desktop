@@ -10,6 +10,7 @@ import { errors } from '../../stores/errors.svelte';
 import { threads } from '../../stores/threads.svelte';
 import {
   EVENT_AGENT_EVENT,
+  EVENT_ATTACHMENT,
   EVENT_CONNECTION,
   EVENT_CWD_UPDATE,
   EVENT_DELTA,
@@ -25,6 +26,8 @@ import {
 } from '../../transport/types';
 import type {
   AgentEventEvent,
+  AttachmentEvent,
+  AttachmentWire,
   ChibiTransport,
   DefaultModel,
   ModelEntry,
@@ -36,6 +39,15 @@ import type {
   ToolEventEvent,
   UsageWire,
 } from '../../transport/types';
+import {
+  attachmentViewFromStored,
+  attachmentViewFromWire,
+  mergeAttachmentViews,
+  pairHistoryAttachments,
+  toStoredAttachment,
+  viewsFromSpecs,
+  type AttachmentView,
+} from './media';
 
 export interface ChatMessage {
   id: string;
@@ -63,6 +75,13 @@ export interface ChatMessage {
    * app restart.
    */
   toolCalls?: ToolCall[];
+  /**
+   * Media attachments of the message, in arrival order (user uploads from
+   * the send's specs, agent media from `backend://attachment` frames, media
+   * recovered from `get_attachments` history). Rendered inside the bubble;
+   * persisted with the thread snapshot so media survives a restart.
+   */
+  attachments?: AttachmentView[];
 }
 
 /** One foreground tool call of a turn (`tool_event` lifecycle). */
@@ -289,8 +308,9 @@ export class ChatState {
   /**
    * Media attachments (`backend://attachment`, `get_attachments` history and
    * the composer's upload affordance): a server-side advertisement on the
-   * ready handshake. Off (absent flag) hides the upload button entirely, so
-   * an older backend is never sent frames it would reject.
+   * ready handshake. Off (absent flag) hides the upload button entirely and
+   * detaches the attachment listener, so an older backend is never sent
+   * frames it would reject and never reaches the UI through one.
    */
   mediaEnabled = $state(false);
   /** Monotonic key source for tool-call list entries. */
@@ -305,6 +325,8 @@ export class ChatState {
   private orphanDeltas = new Map<string, string[]>();
   /** Tool events that raced ahead of the `send_request` ack. */
   private orphanToolEvents = new Map<string, ToolEventEvent[]>();
+  /** Attachment frames that raced ahead of the `send_request` ack. */
+  private orphanAttachments = new Map<string, AttachmentView[]>();
   /**
    * Request-to-message correlation that outlives the pending entry. Tool
    * events can arrive when the request is no longer in `pending`: the
@@ -345,11 +367,23 @@ export class ChatState {
    * own the stash.
    */
   private backgroundStreaming = $state<string[]>([]);
+  /**
+   * Media frames of scheduled/background turns (`request_id: null`): parked
+   * per thread until the thread's next background `message` frame lands (the
+   * backend delivers the media around the answer, order not guaranteed).
+   * A park whose message never arrives is recovered through the regular
+   * `get_attachments` history path instead. Capped FIFO, oldest dropped.
+   */
+  private backgroundAttachments = new Map<string, AttachmentView[]>();
+  /** Park cap per thread (frames a lost background message can strand). */
+  private static readonly BACKGROUND_ATTACHMENT_LIMIT = 50;
   private unlisten: (() => void)[] = [];
   /** The live `agent_event` subscription, present only while gated on. */
   private agentEventUnlisten: (() => void) | null = null;
   /** The live `tool_event` subscription, present only while gated on. */
   private toolEventUnlisten: (() => void) | null = null;
+  /** The live `attachment` subscription, present only while gated on. */
+  private attachmentUnlisten: (() => void) | null = null;
   /**
    * The default preselect is a one-shot per new chat: consumed by the first
    * application, by a manual pick (any `model` value) or by opening an
@@ -387,6 +421,7 @@ export class ChatState {
     this.unlisten = [];
     this.agentEventUnlisten = null;
     this.toolEventUnlisten = null;
+    this.attachmentUnlisten = null;
   }
 
   // ------------------------------------------------------------------
@@ -450,7 +485,7 @@ export class ChatState {
   private applyCapabilities(ready: ReadyInfo | null | undefined): void {
     this.applySubagentCapability(ready);
     this.applyToolEventCapability(ready);
-    this.mediaEnabled = ready?.media === true;
+    this.applyMediaCapability(ready);
   }
 
   private applySubagentCapability(ready: ReadyInfo | null | undefined): void {
@@ -476,6 +511,19 @@ export class ChatState {
       this.toolEventUnlisten();
       this.unlisten = this.unlisten.filter((off) => off !== this.toolEventUnlisten);
       this.toolEventUnlisten = null;
+    }
+  }
+
+  private applyMediaCapability(ready: ReadyInfo | null | undefined): void {
+    const enabled = ready?.media === true;
+    this.mediaEnabled = enabled;
+    if (enabled && this.attachmentUnlisten === null) {
+      this.unlisten.push(this.client.on(EVENT_ATTACHMENT, (e) => this.onAttachment(e)));
+      this.attachmentUnlisten = this.unlisten[this.unlisten.length - 1];
+    } else if (!enabled && this.attachmentUnlisten !== null) {
+      this.attachmentUnlisten();
+      this.unlisten = this.unlisten.filter((off) => off !== this.attachmentUnlisten);
+      this.attachmentUnlisten = null;
     }
   }
 
@@ -512,6 +560,9 @@ export class ChatState {
       streaming: false,
       lost: false,
       thoughts: m.thoughts ?? undefined,
+      attachments: m.attachments?.length
+        ? m.attachments.map(attachmentViewFromStored)
+        : undefined,
       toolCalls: m.toolCalls?.length
         ? m.toolCalls.map((call) => ({
             id: call.id,
@@ -569,6 +620,11 @@ export class ChatState {
     const restored = listed && listed.title !== stored.title ? listed.title : stored.title;
     this.titleOverride = restored === '' ? null : restored;
     this.groupOverride = stored.group?.trim() ? stored.group : null;
+    // Media history recovery (plan decision 11): pull the thread's persisted
+    // attachments and merge them into the freshly rehydrated messages, so
+    // past media renders after a restart. Best effort: a failed fetch (or an
+    // unadvertised capability) leaves the snapshot's own attachments.
+    void this.recoverAttachments();
     // The answer arrives as `backend://cwd_update`, not as the call's value;
     // a failed probe is best effort (the chip simply stays hidden).
     this.client.invoke('get_cwd', { threadId: id }).catch(() => {});
@@ -686,6 +742,9 @@ export class ChatState {
         createdAt: Date.now(),
         streaming: false,
         lost: false,
+        // The staged uploads render as the bubble's chips (the describe-copy
+        // entries are backend-internal and dropped by the view conversion).
+        attachments: viewsFromSpecs(attachments ?? []),
       },
       {
         id: newId(),
@@ -745,6 +804,12 @@ export class ChatState {
       for (const event of earlyTools) this.applyToolEvent(assistantRef, event);
       this.orphanToolEvents.delete(ack.requestId);
     }
+    // Attachment frames that raced the ack replay in arrival order.
+    const earlyAttachments = this.orphanAttachments.get(ack.requestId);
+    if (earlyAttachments) {
+      this.attachViews(assistantRef, earlyAttachments);
+      this.orphanAttachments.delete(ack.requestId);
+    }
     return true;
   }
 
@@ -757,6 +822,15 @@ export class ChatState {
       await this.client.invoke('cancel_request', { requestId: last.requestId });
     } catch {
       // Cancel is advisory; the terminal frame (or lost-marking) decides.
+    }
+  }
+
+  /** Display URI for one stored attachment path (the deep-link seam). */
+  async assetUri(path: string): Promise<string | null> {
+    try {
+      return await this.client.invoke('attachment_asset_uri', { path });
+    } catch {
+      return null;
     }
   }
 
@@ -1074,6 +1148,7 @@ export class ChatState {
       this.pending.delete(requestId);
       this.orphanDeltas.delete(requestId);
       this.orphanToolEvents.delete(requestId);
+      this.orphanAttachments.delete(requestId);
     }
     this.syncInFlight();
   }
@@ -1229,6 +1304,9 @@ export class ChatState {
         lost: false,
         thoughts: event.thoughts,
       };
+      // Media frames of the scheduled turn may have landed before the answer
+      // (order not guaranteed): they park per thread and drain here.
+      this.drainBackgroundAttachments(event.threadId, message);
       const retained = this.liveTurns.get(event.threadId);
       if (retained) {
         retained.messages.push(message);
@@ -1238,7 +1316,7 @@ export class ChatState {
       void this.persistBackgroundTurn(event.threadId);
       return;
     }
-    this.messages.push({
+    const message: ChatMessage = {
       id: newId(),
       role: 'assistant',
       content: event.content,
@@ -1247,7 +1325,9 @@ export class ChatState {
       streaming: false,
       lost: false,
       thoughts: event.thoughts,
-    });
+    };
+    this.drainBackgroundAttachments(this.threadId, message);
+    this.messages.push(message);
     void this.save();
   }
 
@@ -1516,6 +1596,9 @@ export class ChatState {
         model: raw.model ?? undefined,
         streaming: false,
         lost: false,
+        attachments: raw.attachments?.length
+          ? raw.attachments.map(attachmentViewFromStored)
+          : undefined,
         toolCalls: raw.toolCalls?.length
           ? raw.toolCalls.map((call) => ({
               id: call.id,
@@ -1595,6 +1678,117 @@ export class ChatState {
     }
   }
 
+  // ------------------------------------------------------------------
+  // Media attachments (backend://attachment + history recovery)
+  // ------------------------------------------------------------------
+
+  /** Merge views onto a message through a fresh array (reactivity rules). */
+  private attachViews(message: ChatMessage, views: readonly AttachmentView[]): void {
+    const merged = mergeAttachmentViews(message.attachments, views);
+    if (merged !== undefined && merged !== message.attachments) message.attachments = merged;
+  }
+
+  /**
+   * One media frame (`backend://attachment`). Request-scoped frames route
+   * like tool events (pending correlation, ack-race parking, late reattach
+   * through the retained request correlation); background frames
+   * (`request_id: null`, scheduled turns) park per thread until the thread's
+   * background answer lands. Unroutable frames drop: the backend has already
+   * persisted them, and `get_attachments` recovers them on the next open or
+   * reconnect.
+   */
+  private onAttachment(event: AttachmentEvent): void {
+    const view = attachmentViewFromWire(event);
+    const threadId = event.threadId ?? null;
+    if (event.requestId) {
+      const found = this.entry(event.requestId);
+      if (found) {
+        this.attachViews(found.message, [view]);
+        return;
+      }
+      if (threadId !== null && this.applyLateAttachment(event.requestId, threadId, view)) {
+        return;
+      }
+      if (threadId === null || threadId !== this.threadId) return;
+      const stash = this.orphanAttachments.get(event.requestId) ?? [];
+      stash.push(view);
+      this.orphanAttachments.set(event.requestId, stash);
+      return;
+    }
+    if (threadId === null) return;
+    const park = this.backgroundAttachments.get(threadId) ?? [];
+    park.push(view);
+    while (park.length > ChatState.BACKGROUND_ATTACHMENT_LIMIT) park.shift();
+    this.backgroundAttachments.set(threadId, park);
+  }
+
+  /**
+   * Correlate an attachment frame to its turn's message after the pending
+   * entry is gone (terminal frame processed first, or the request
+   * superseded). Background turns whose in-memory copy is already gone drop
+   * the frame: the backend persisted the media and the regular
+   * `get_attachments` recovery merges it on the next open.
+   */
+  private applyLateAttachment(requestId: string, threadId: string, view: AttachmentView): boolean {
+    const messageId = this.requestMessages.get(requestId);
+    if (messageId === undefined) return false;
+    const retained = this.liveTurns.get(threadId);
+    const message =
+      this.messages.find((m) => m.id === messageId) ??
+      retained?.messages.find((m) => m.id === messageId);
+    if (!message) return threadId === this.threadId;
+    this.attachViews(message, [view]);
+    // The turn may already be snapshotted (its terminal frame landed first):
+    // persist the media instead of waiting for the next turn, or a chat
+    // switch would rehydrate the message without it.
+    if (threadId === this.threadId) {
+      void this.save();
+    } else if (retained) {
+      void this.persistBackgroundTurn(threadId);
+    }
+    return true;
+  }
+
+  /** Drain a thread's parked background media onto a message. */
+  private drainBackgroundAttachments(threadId: string, message: ChatMessage): void {
+    const parked = this.backgroundAttachments.get(threadId);
+    if (!parked || parked.length === 0) return;
+    this.backgroundAttachments.delete(threadId);
+    this.attachViews(message, parked);
+  }
+
+  /**
+   * History recovery (plan decision 11, the single recovery path): fetch the
+   * thread's persisted attachments and merge them into the open thread's
+   * messages by role-ordinal pairing, then snapshot. Best effort on every
+   * failure: a missing capability, a failed command or a backend without
+   * history leaves the messages untouched. Open thread only: background
+   * threads recover on open.
+   */
+  async recoverAttachments(threadId: string = this.threadId): Promise<void> {
+    if (!this.mediaEnabled || threadId === '' || threadId !== this.threadId) return;
+    let entries: AttachmentWire[];
+    try {
+      entries = await this.client.invoke('get_attachments', { threadId });
+    } catch {
+      return;
+    }
+    if (entries.length === 0) return;
+    // A still-streaming assistant message has no backend counterpart yet;
+    // pairing walks only the settled ones.
+    const settled = this.messages.filter((m) => !m.streaming);
+    const pairing = pairHistoryAttachments(settled, entries);
+    let changed = false;
+    for (const [messageId, views] of pairing) {
+      const message = this.messages.find((m) => m.id === messageId);
+      if (!message) continue;
+      const before = message.attachments;
+      this.attachViews(message, views);
+      if (message.attachments !== before) changed = true;
+    }
+    if (changed) void this.save();
+  }
+
   private onConnection(event: { state: string }): void {
     if (event.state !== 'disconnected') return;
     const entries = [...this.pending.values()];
@@ -1620,6 +1814,7 @@ export class ChatState {
     this.pending.clear();
     this.orphanDeltas.clear();
     this.orphanToolEvents.clear();
+    this.orphanAttachments.clear();
     this.lostCount = openCount;
     this.lostPrompt = openPrompt;
     this.syncInFlight();
@@ -1669,6 +1864,9 @@ export class ChatState {
     // enumeration failed) can leave a non-empty but incomplete catalog stuck
     // for the whole session. The next full fetch replaces it, no merge.
     if (event.models) void this.refreshModels();
+    // A reconnect re-handshakes the backend: the open thread's persisted
+    // media may have grown in a previous session or on another surface.
+    if (event.media && this.threadId !== '') void this.recoverAttachments();
   }
 
   // ------------------------------------------------------------------
@@ -1740,6 +1938,12 @@ export class ChatState {
             resultPreview: call.resultPreview ?? null,
             running: call.running,
           }))
+        : null,
+      // The message's media rides the snapshot the same way (the thread
+      // store keeps the field verbatim in `StoredMessage.extra`), so media
+      // survives a chat switch, a reopen and an app restart.
+      attachments: message.attachments?.length
+        ? message.attachments.map(toStoredAttachment)
         : null,
     };
   }

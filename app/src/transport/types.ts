@@ -313,7 +313,7 @@ export interface UploadProgressEvent {
 }
 
 // ---------------------------------------------------------------------------
-// Commands (the 30 commands registered in `src-tauri/src/lib.rs`)
+// Commands (the command surface registered in `src-tauri/src/lib.rs`)
 // ---------------------------------------------------------------------------
 
 /** App-level settings (`AppSettings`, app_settings.rs). */
@@ -390,7 +390,9 @@ export interface StoredToolCall {
   running?: boolean;
 }
 
-/** One chat bubble (`thread_store::StoredMessage`). */
+/**
+ * One chat bubble (`thread_store::StoredMessage`).
+ */
 export interface StoredMessage {
   id: string;
   role: string;
@@ -402,6 +404,29 @@ export interface StoredMessage {
   usage?: StoredUsage | null;
   /** The turn's foreground tool calls, in arrival order; null when none. */
   toolCalls?: StoredToolCall[] | null;
+  /**
+   * Media attachments of the message (user uploads and agent media), in
+   * arrival order; null when none. The thread store keeps this field
+   * verbatim in `StoredMessage.extra` (additive format), so it survives a
+   * reopen and an app restart like `toolCalls`.
+   */
+  attachments?: StoredAttachment[] | null;
+}
+
+/**
+ * Persisted attachment metadata (the snapshot form of one media entry, the
+ * subset of `AttachmentWire` that rendering needs). `payload` is the backend
+ * storage path (or remote URL); the display URI is recomputed on render.
+ */
+export interface StoredAttachment {
+  kind: 'image' | 'video' | 'audio' | 'file';
+  mimeType: string;
+  filename: string;
+  size: number;
+  /** `file` (backend storage path) or `url`. */
+  source: 'file' | 'url';
+  payload: string;
+  caption?: string | null;
 }
 
 /** Full thread snapshot (`thread_store::StoredThread`). */
@@ -595,6 +620,16 @@ export interface CommandMap {
    * Cancel answers an empty list, never an error.
    */
   pick_upload_files: [{ title?: string | null }, string[]];
+  /**
+   * Native save-file picker for the attachment download flow: the user picks
+   * (or names) the destination and the answer is the chosen absolute path,
+   * `null` on cancel. The caller then copies the bytes with
+   * `download_attachment`.
+   */
+  pick_save_path: [
+    { title?: string | null; defaultName?: string | null },
+    string | null,
+  ];
   /**
    * Copy one picked file into the thread's uploads directory (lazy mkdir):
    * the answer names the staged absolute path and its byte size, which the

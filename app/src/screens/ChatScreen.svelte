@@ -15,7 +15,10 @@
   import type { ChatMessage } from './chat/state.svelte';
   import SubagentPanel from './chat/SubagentPanel.svelte';
   import Composer from './chat/Composer.svelte';
+  import AttachmentLightbox from './chat/AttachmentLightbox.svelte';
   import { formatToolArgs } from './chat/toolArgs';
+  import { lightbox } from './chat/lightbox.svelte';
+  import { parseLightboxDeepLink, parseLightboxThread } from './chat/media';
 
   const chat = new ChatState();
 
@@ -23,9 +26,39 @@
     const detach = chat.attach();
     // Startup behavior: resume the most recent thread instead of a blank
     // new chat. Best effort and once per launch (see ChatState).
-    void chat.openMostRecentThread();
+    void chat.openMostRecentThread().then(() => adoptLightboxDeepLink());
     return detach;
   });
+
+  /**
+   * Lightbox deep link (approved mockup: `#thread=<id>&lightbox=image|video`).
+   * Opens the requested pane on the named (or open) thread's most recent
+   * media of that kind, then strips the params from the hash (replaceState:
+   * no router adopt, no re-trigger).
+   */
+  async function adoptLightboxDeepLink(): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const kind = parseLightboxDeepLink(window.location.hash);
+    if (kind === null) return;
+    const threadId = parseLightboxThread(window.location.hash);
+    if (threadId !== null && threadId !== chat.threadId) {
+      try {
+        await chat.openThread(threadId);
+      } catch {
+        // An unknown thread id falls back to the open one.
+      }
+    }
+    for (let i = chat.messages.length - 1; i >= 0; i--) {
+      const view = (chat.messages[i].attachments ?? []).find((v) => v.kind === kind);
+      if (view !== undefined) {
+        const src =
+          view.source === 'url' ? view.payload : await chat.assetUri(view.payload);
+        if (src) lightbox.open(view, src);
+        break;
+      }
+    }
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/chat`);
+  }
 
   // Backend-advertised slash commands (detection, not assumption, §3.3).
   const advertised = $derived(connection.ready?.commands ?? []);
@@ -233,6 +266,8 @@
       onclose={closeMessageMenu}
     />
   {/if}
+
+  <AttachmentLightbox />
 </div>
 
 <style>

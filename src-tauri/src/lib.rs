@@ -137,6 +137,7 @@ pub fn run() {
             commands::get_attachments,
             commands::download_attachment,
             commands::pick_upload_files,
+            commands::pick_save_path,
             commands::stage_upload,
             commands::save_describe_copy,
             commands::discard_upload,

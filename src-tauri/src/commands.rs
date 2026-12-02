@@ -1175,6 +1175,34 @@ pub async fn pick_upload_files(
         .map_err(|_| CmdError::new(codes::FAILED, "file picker was dropped"))
 }
 
+/// Native save-file picker for the attachment download flow: `invoke(
+/// "pick_save_path", { title?, defaultName? })` opens the platform save
+/// dialog pre-named with the attachment's filename and answers the chosen
+/// absolute destination (the caller then copies the bytes with
+/// `download_attachment`). Cancel answers `null`, never an error.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn pick_save_path(
+    app: tauri::AppHandle,
+    title: Option<String>,
+    default_name: Option<String>,
+) -> Result<Option<String>, CmdError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    let mut builder = app.dialog().file();
+    if let Some(title) = title {
+        builder = builder.set_title(title);
+    }
+    if let Some(name) = default_name {
+        builder = builder.set_file_name(name);
+    }
+    builder.pick_file(move |file| {
+        let _ = tx.send(file.map(|picked| picked.to_string()));
+    });
+    rx.await
+        .map_err(|_| CmdError::new(codes::FAILED, "save picker was dropped"))
+}
+
 /// `encodeURIComponent`-equivalent byte encoding, so the asset URI the shell
 /// builds is exactly the one the webview's `convertFileSrc` would build
 /// (everything outside the unreserved-plus-sub-delims set is percent-escaped).
