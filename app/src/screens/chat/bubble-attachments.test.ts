@@ -223,3 +223,53 @@ describe('snapshot round trip of bubble media', () => {
     ]);
   });
 });
+
+describe('user attachment grid (mockup .att-grid)', () => {
+  it('renders multiple user images as the two-column grid', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/encoded');
+    const { message } = messageWith([
+      view({ id: 'a1', payload: '/data/media/first.png' }),
+      view({ id: 'a2', payload: '/data/media/second.png' }),
+    ]);
+    await mountBubble(message);
+
+    const grid = document.body.querySelector('[data-testid="att-grid"]');
+    expect(grid).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="att-set"]')).toBeNull();
+    expect(grid?.querySelectorAll('[data-testid="att-user-thumb"]').length).toBe(2);
+  });
+
+  it('keeps the flex strip for a single image and for mixed-kind sets', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/encoded');
+    const single = messageWith([view({})]);
+    await mountBubble(single.message);
+    expect(document.body.querySelector('[data-testid="att-set"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="att-grid"]')).toBeNull();
+
+    const mixed = messageWith([
+      view({ id: 'a1', payload: '/data/media/first.png' }),
+      view({ id: 'a2', kind: 'file', mimeType: 'application/pdf', filename: 'report.pdf', size: 1024, payload: '/data/media/report.pdf' }),
+    ]);
+    await mountBubble(mixed.message);
+    expect(document.body.querySelector('[data-testid="att-set"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="att-grid"]')).toBeNull();
+  });
+});
+
+describe('asset URI resolution cache', () => {
+  it('keeps a failed resolution failed across a remount with one command round trip', async () => {
+    mock().respond('attachment_asset_uri', new Error('invalid_value'));
+    const { message } = messageWith([view({ payload: '/data/media/gone-remount.png', filename: 'gone.png' })]);
+    await mountBubble(message);
+    expect(document.body.querySelector('[data-testid="att-broken"]')).not.toBeNull();
+
+    // A chat switch remounts the bubble for the same payload: the cached
+    // failed resolution answers without a second command, and the row still
+    // shows the placeholder (not a pending chip, not a broken image).
+    const firstCount = mock().invocations.filter((i) => i.cmd === 'attachment_asset_uri').length;
+    await mountBubble(message);
+    expect(document.body.querySelector('[data-testid="att-broken"]')).not.toBeNull();
+    const secondCount = mock().invocations.filter((i) => i.cmd === 'attachment_asset_uri').length;
+    expect(secondCount).toBe(firstCount);
+  });
+});

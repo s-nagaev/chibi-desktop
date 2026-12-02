@@ -43,10 +43,12 @@ import {
   attachmentViewFromStored,
   attachmentViewFromWire,
   mergeAttachmentViews,
+  mergeRecoveredViews,
   pairHistoryAttachments,
   toStoredAttachment,
   viewsFromSpecs,
   type AttachmentView,
+  type HistoryPairing,
 } from './media';
 
 export interface ChatMessage {
@@ -1257,6 +1259,9 @@ export class ChatState {
     if (this.subagentPanel.rows.every((r) => r.state !== 'running')) {
       this.subagentPanel = freshSubagentPanel();
     }
+    // The turn's uploads are now backend-persisted under their uuid names:
+    // refresh the chips so they keep rendering past the send.
+    this.refreshSettledTurnAttachments(entry);
     void this.save();
   }
 
@@ -1274,6 +1279,10 @@ export class ChatState {
     this.pending.delete(event.requestId);
     this.syncInFlight();
     if (entry.threadId === this.threadId) {
+      // A failed turn still consumed (and persisted) its staged uploads at
+      // request validation: refresh the chips the same way a settled turn
+      // does, so an errored send does not leave dead chips behind.
+      this.refreshSettledTurnAttachments(entry);
       void this.save();
     } else {
       this.markBackgroundStreaming(entry.threadId, false);
@@ -1760,12 +1769,22 @@ export class ChatState {
   /**
    * History recovery (plan decision 11, the single recovery path): fetch the
    * thread's persisted attachments and merge them into the open thread's
-   * messages by role-ordinal pairing, then snapshot. Best effort on every
-   * failure: a missing capability, a failed command or a backend without
-   * history leaves the messages untouched. Open thread only: background
-   * threads recover on open.
+   * messages, then snapshot. Best effort on every failure: a missing
+   * capability, a failed command or a backend without history leaves the
+   * messages untouched. Open thread only: background threads recover on
+   * open. The run is tracked on `recoverySettled`, so callers that need the
+   * merged media (the lightbox deep link) can await it.
    */
   async recoverAttachments(threadId: string = this.threadId): Promise<void> {
+    const run = this.runRecovery(threadId);
+    this.recoverySettled = run;
+    await run;
+  }
+
+  /** Settles when the latest history recovery of the open thread is done. */
+  recoverySettled: Promise<void> = Promise.resolve();
+
+  private async runRecovery(threadId: string): Promise<void> {
     if (!this.mediaEnabled || threadId === '' || threadId !== this.threadId) return;
     let entries: AttachmentWire[];
     try {
@@ -1782,11 +1801,49 @@ export class ChatState {
     for (const [messageId, views] of pairing) {
       const message = this.messages.find((m) => m.id === messageId);
       if (!message) continue;
-      const before = message.attachments;
-      this.attachViews(message, views);
-      if (message.attachments !== before) changed = true;
+      if (this.applyRecoveredPairing(message, views)) changed = true;
     }
     if (changed) void this.save();
+  }
+
+  /**
+   * Apply one message's recovery pairing: matched entries refresh the
+   * payload of the view they belong to (the backend moved the staged file to
+   * its uuid storage name), fresh entries append. Returns true when the
+   * message changed and needs a snapshot.
+   */
+  private applyRecoveredPairing(message: ChatMessage, pairing: HistoryPairing): boolean {
+    let changed = false;
+    if (pairing.matched.length > 0) {
+      const merged = mergeRecoveredViews(message.attachments, pairing.matched);
+      if (merged.changed && merged.views !== undefined) {
+        message.attachments = merged.views;
+        changed = true;
+      }
+    }
+    if (pairing.fresh.length > 0) {
+      const before = message.attachments;
+      this.attachViews(message, pairing.fresh);
+      changed ||= message.attachments !== before;
+    }
+    return changed;
+  }
+
+  /**
+   * Refresh the just-settled turn's user chips from history (one
+   * capability-gated command): the backend consumed the staged upload paths
+   * at request validation (`os.replace` to its uuid storage name), so the
+   * send-time views point at a file that no longer exists. The recovery
+   * merge matches the entries on kind + filename + size and adopts the
+   * backend path, which also keeps a later recovery from rendering the same
+   * upload twice. Best effort: a failed refresh leaves the chips to the next
+   * recovery (open, reconnect), which converges on the same merge.
+   */
+  private refreshSettledTurnAttachments(entry: PendingEntry): void {
+    const index = this.messages.findIndex((m) => m.id === entry.messageId);
+    const user = index > 0 ? this.messages[index - 1] : undefined;
+    if (user === undefined || user.role !== 'user' || (user.attachments?.length ?? 0) === 0) return;
+    void this.recoverAttachments(entry.threadId);
   }
 
   private onConnection(event: { state: string }): void {

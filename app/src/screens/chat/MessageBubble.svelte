@@ -24,6 +24,17 @@
   let bubble: HTMLDivElement | null = $state(null);
 
   /**
+   * Multiple user images render as the mockup's two-column grid (conv-t6);
+   * a single image, or any set mixing kinds, keeps the flex strip (chips
+   * and thumbs flow inline there).
+   */
+  const userAttachmentGrid = $derived(
+    message.role === 'user' &&
+      (message.attachments?.length ?? 0) > 1 &&
+      (message.attachments ?? []).every((v) => v.kind === 'image'),
+  );
+
+  /**
    * Grouped tool-call bubble: one visually-transparent container holding
    * every tool call of the message, capped at ~5 visible rows (194px, styles
    * in `styles.css`). Extra rows scroll inside the container, never the chat
@@ -158,7 +169,10 @@
   <div class="bubble md" bind:this={bubble}>
     {#if message.role === 'user' && message.attachments?.length}
       <!-- User attachment previews sit above the text, per the mockup. -->
-      <div class="att-set" data-testid="att-set">
+      <div
+        class={userAttachmentGrid ? 'att-grid' : 'att-set'}
+        data-testid={userAttachmentGrid ? 'att-grid' : 'att-set'}
+      >
         {#each message.attachments as view (view.id)}
           <AttachmentMedia {view} role="user" />
         {/each}
@@ -266,6 +280,20 @@
     align-items: flex-end;
     gap: var(--sp-2);
     margin: 0 0 var(--sp-2);
+  }
+
+  /* Multiple user images: the mockup's two-column grid (conv-t6). The thumb
+     itself is styled in AttachmentMedia (scoped), hence the :global hop. */
+  .att-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 200px));
+    gap: var(--sp-2);
+    margin: 0 0 var(--sp-2);
+  }
+
+  .att-grid :global(.att-thumb) {
+    width: 100%;
+    height: 128px;
   }
 
   /* Agent inline media blocks (mockup conv-t6 assistant message). */

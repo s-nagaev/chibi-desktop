@@ -1179,7 +1179,11 @@ pub async fn pick_upload_files(
 /// "pick_save_path", { title?, defaultName? })` opens the platform save
 /// dialog pre-named with the attachment's filename and answers the chosen
 /// absolute destination (the caller then copies the bytes with
-/// `download_attachment`). Cancel answers `null`, never an error.
+/// `download_attachment`). The save variant (not `pick_file`, the open
+/// panel) is what lets the user type a new name: an open dialog would force
+/// picking an existing file and silently overwrite it. The dialog answers a
+/// nonexistent destination by design; `copy_attachment` creates it. Cancel
+/// answers `null`, never an error.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn pick_save_path(
     app: tauri::AppHandle,
@@ -1196,7 +1200,7 @@ pub async fn pick_save_path(
     if let Some(name) = default_name {
         builder = builder.set_file_name(name);
     }
-    builder.pick_file(move |file| {
+    builder.save_file(move |file| {
         let _ = tx.send(file.map(|picked| picked.to_string()));
     });
     rx.await

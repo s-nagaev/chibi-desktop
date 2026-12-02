@@ -315,4 +315,86 @@ describe('history recovery (get_attachments)', () => {
     expect(gated.messages.some((m) => m.content === 'hello')).toBe(true);
     expect(mock().invocations.some((i) => i.cmd === 'thread_save')).toBe(false);
   });
+
+  it('renders a reopened upload as ONE item: the staged path adopts the backend uuid path', async () => {
+    // Regression (review blocker 2): the send-time chip points at the staged
+    // path, the backend moves the file at request validation, and the plain
+    // merge used to append the recovered uuid-path view as a second item.
+    const state = await readyState(true);
+    mock()
+      .respond('thread_load', storedThread([
+        {
+          id: 'm1',
+          role: 'user',
+          content: 'here you go',
+          attachments: [
+            {
+              kind: 'image',
+              mimeType: 'image/png',
+              filename: 'photo.png',
+              size: 340 * 1024,
+              source: 'file',
+              payload: '/uploads/photo-1.png',
+              caption: null,
+            },
+          ],
+        },
+        { id: 'm2', role: 'assistant', content: 'got it' },
+      ]))
+      .respond('get_cwd', undefined)
+      .respond('thread_save', { id: 't-1', title: 'history', createdAt: 0, updatedAt: 0, messageCount: 2 })
+      .respond('get_attachments', [
+        wireFrame({ messageId: 1, role: 'user', filename: 'photo.png', payload: '/data/uploads/9f8e7d.png' }),
+        // The describe-copy twin the backend persisted next to the original.
+        wireFrame({
+          messageId: 1,
+          role: 'user',
+          filename: 'photo.png',
+          mimeType: 'image/jpeg',
+          size: 1024,
+          payload: '/data/uploads/copy.jpeg',
+        }),
+      ] as AttachmentWire[]);
+
+    await state.openThread('t-1');
+    await settle();
+
+    const user = state.messages.find((m) => m.id === 'm1');
+    // One item, and it renders from the backend's live path, not the
+    // consumed staged one.
+    expect(user?.attachments).toHaveLength(1);
+    expect(user?.attachments?.[0]?.payload).toBe('/data/uploads/9f8e7d.png');
+    // A reconnect re-merge does not resurrect the staged path or add items.
+    await state.recoverAttachments();
+    await settle();
+    expect(state.messages.find((m) => m.id === 'm1')?.attachments).toHaveLength(1);
+    expect(state.messages.find((m) => m.id === 'm1')?.attachments?.[0]?.payload).toBe('/data/uploads/9f8e7d.png');
+  });
+
+  it('refreshes the sent chips from history when the turn settles', async () => {
+    const state = await readyState(true);
+    saveThread();
+    mock()
+      .respond('send_request', { requestId: 'r-6' })
+      .respond('get_attachments', [
+        wireFrame({ messageId: 1, role: 'user', filename: 'photo.png', payload: '/data/uploads/settled.png' }),
+      ] as AttachmentWire[]);
+    await state.sendUserMessage('here you go', [
+      { path: '/uploads/photo-1.png', filename: 'photo.png', mimeType: 'image/png', size: 340 * 1024 },
+    ]);
+
+    mock().emit('backend://result', {
+      requestId: 'r-6',
+      threadId: state.threadId,
+      content: 'done',
+    });
+    await settle();
+
+    const user = state.messages.find((m) => m.role === 'user');
+    expect(user?.attachments).toHaveLength(1);
+    // The chip adopted the backend's uuid path: no dead staged file, and the
+    // next recovery merge finds its match instead of appending.
+    expect(user?.attachments?.[0]?.payload).toBe('/data/uploads/settled.png');
+    expect(mock().invocations.some((i) => i.cmd === 'get_attachments')).toBe(true);
+  });
 });

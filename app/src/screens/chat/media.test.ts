@@ -6,6 +6,7 @@ import {
   attachmentViewFromWire,
   dropDescribeCopyTwins,
   mergeAttachmentViews,
+  mergeRecoveredViews,
   pairHistoryAttachments,
   parseLightboxDeepLink,
   parseLightboxThread,
@@ -109,6 +110,13 @@ describe('merge idempotency', () => {
 });
 
 describe('history pairing (attachments_result recovery)', () => {
+  /** Helper: all views paired onto one message, matched first then fresh. */
+  function paired(
+    pairing: { matched: AttachmentView[]; fresh: AttachmentView[] } | undefined,
+  ): string[] {
+    return [...(pairing?.matched ?? []), ...(pairing?.fresh ?? [])].map((v) => v.filename);
+  }
+
   it('pairs entries onto stored messages role-ordinally (integer backend ids)', () => {
     const messages = [
       { id: 'm1', role: 'user' },
@@ -123,9 +131,78 @@ describe('history pairing (attachments_result recovery)', () => {
     ];
     const pairing = pairHistoryAttachments(messages, entries);
     expect([...pairing.keys()].sort()).toEqual(['m1', 'm2', 'm3']);
-    expect(pairing.get('m1')?.map((v) => v.filename)).toEqual(['upload.png']);
-    expect(pairing.get('m2')?.[0]?.kind).toBe('video');
-    expect(pairing.get('m3')?.[0]?.filename).toBe('second.pdf');
+    expect(paired(pairing.get('m1'))).toEqual(['upload.png']);
+    expect(pairing.get('m2')?.fresh[0]?.kind).toBe('video');
+    expect(paired(pairing.get('m3'))).toEqual(['second.pdf']);
+  });
+
+  it('pairs a sparse history: media lands on the message that owns it, not the first of the role', () => {
+    // The review's repro: the entries list only carries the messages WITH
+    // attachments, so an image on the third user message must not land on
+    // the first one (the backend's Message.id is a nanosecond timestamp, so
+    // the id itself indexes nothing).
+    const messages = [
+      { id: 'm1', role: 'user' },
+      { id: 'm2', role: 'assistant' },
+      { id: 'm3', role: 'user' },
+      { id: 'm4', role: 'assistant' },
+      { id: 'm5', role: 'user' },
+      { id: 'm6', role: 'assistant' },
+    ];
+    const pairing = pairHistoryAttachments(messages, [
+      wire({ messageId: 5, role: 'user', filename: 'turn3.png' }),
+    ]);
+    expect(pairing.has('m1')).toBe(false);
+    expect(paired(pairing.get('m5'))).toEqual(['turn3.png']);
+  });
+
+  it('pairs a sparse mixed-role history when nothing content-matches', () => {
+    const messages = [
+      { id: 'u1', role: 'user' },
+      { id: 'a1', role: 'assistant' },
+      { id: 'u2', role: 'user' },
+      { id: 'a2', role: 'assistant' },
+      { id: 'u3', role: 'user' },
+      { id: 'a3', role: 'assistant' },
+    ];
+    const pairing = pairHistoryAttachments(messages, [
+      wire({ messageId: 11, role: 'user', filename: 'one.png' }),
+      wire({ messageId: 12, role: 'assistant', filename: 'two.mp4', kind: 'video', mimeType: 'video/mp4' }),
+    ]);
+    expect(paired(pairing.get('u3'))).toEqual(['one.png']);
+    expect(paired(pairing.get('a3'))).toEqual(['two.mp4']);
+  });
+
+  it('content-matches a send-time chip even in a sparse history and marks it matched', () => {
+    // The dominant reopen case: the desktop snapshot carries the send-time
+    // view (staged payload) on the right message; the history entry is the
+    // same logical upload under the backend's uuid path.
+    const messages: { id: string; role: string; attachments?: AttachmentView[] }[] = [
+      {
+        id: 'm1',
+        role: 'user',
+        attachments: [
+          {
+            id: 'att-1',
+            kind: 'image',
+            mimeType: 'image/png',
+            filename: 'photo.png',
+            size: 340 * 1024,
+            source: 'file',
+            payload: '/uploads/photo-1.png',
+            caption: null,
+          },
+        ],
+      },
+      { id: 'm2', role: 'assistant' },
+      { id: 'm3', role: 'user' },
+    ];
+    const pairing = pairHistoryAttachments(messages, [
+      wire({ messageId: 7, role: 'user', payload: '/data/uploads/9f8e.png' }),
+    ]);
+    expect(pairing.size).toBe(1);
+    expect(pairing.get('m1')?.matched.map((v) => v.payload)).toEqual(['/data/uploads/9f8e.png']);
+    expect(pairing.get('m1')?.fresh).toHaveLength(0);
   });
 
   it('lands leftovers on the last message of their role when histories drift', () => {
@@ -138,7 +215,7 @@ describe('history pairing (attachments_result recovery)', () => {
       wire({ messageId: 9, role: 'user', filename: 'orphan.png' }),
     ];
     const pairing = pairHistoryAttachments(messages, entries);
-    expect(pairing.get('m1')?.map((v) => v.filename)).toEqual(['first.png', 'orphan.png']);
+    expect(paired(pairing.get('m1'))).toEqual(['first.png', 'orphan.png']);
     expect(pairing.has('m2')).toBe(false);
   });
 
@@ -153,8 +230,9 @@ describe('history pairing (attachments_result recovery)', () => {
       wire({ messageId: 2, role: 'user', filename: 'big.png', size: 15 * 1024 * 1024 }),
     ];
     const pairing = pairHistoryAttachments(messages, entries);
-    expect(pairing.get('m1')).toHaveLength(1);
-    expect(pairing.get('m2')).toHaveLength(1);
+    expect(pairing.get('m1')?.matched).toHaveLength(0);
+    expect(pairing.get('m1')?.fresh).toHaveLength(1);
+    expect(pairing.get('m2')?.fresh).toHaveLength(1);
   });
 
   it('skips entries when the snapshot has no message of the entry role', () => {
@@ -162,6 +240,65 @@ describe('history pairing (attachments_result recovery)', () => {
       wire({ messageId: 1, role: 'user' }),
     ]);
     expect(pairing.size).toBe(0);
+  });
+});
+
+describe('recovery merge (same upload, backend path)', () => {
+  const staged: AttachmentView = {
+    id: 'att-1',
+    kind: 'image',
+    mimeType: 'image/png',
+    filename: 'photo.png',
+    size: 340 * 1024,
+    source: 'file',
+    payload: '/uploads/photo-1.png',
+    caption: null,
+  };
+
+  it('refreshes the payload of the matching view in place (id and position kept)', () => {
+    const { views, changed } = mergeRecoveredViews([staged], [
+      { ...staged, id: 'att-9', payload: '/data/uploads/9f8e.png' },
+    ]);
+    expect(changed).toBe(true);
+    expect(views).toHaveLength(1);
+    expect(views?.[0]?.id).toBe('att-1');
+    expect(views?.[0]?.payload).toBe('/data/uploads/9f8e.png');
+  });
+
+  it('adopts the backend caption and keeps the view when nothing differs', () => {
+    const backend = { ...staged, id: 'att-9', payload: '/data/uploads/9f8e.png', caption: 'ride trace' };
+    const once = mergeRecoveredViews([staged], [backend]);
+    expect(once.views?.[0]?.caption).toBe('ride trace');
+    // Idempotent: the re-delivered entry matches the refreshed view and
+    // changes nothing (the existing array comes back untouched).
+    const again = mergeRecoveredViews(once.views, [backend]);
+    expect(again.changed).toBe(false);
+    expect(again.views).toBe(once.views);
+  });
+
+  it('appends unmatched entries and dedupes them on a re-run', () => {
+    const fresh = { ...staged, id: 'att-2', filename: 'clip.mp4', mimeType: 'video/mp4', payload: '/data/media/clip.mp4' };
+    const first = mergeRecoveredViews([staged], [fresh]);
+    expect(first.views).toHaveLength(2);
+    const second = mergeRecoveredViews(first.views, [fresh]);
+    expect(second.views).toHaveLength(2);
+    expect(second.changed).toBe(false);
+  });
+
+  it('claims one existing view per incoming view (the same file sent twice)', () => {
+    const firstSend: AttachmentView = { ...staged, id: 'att-1', payload: '/uploads/one.png' };
+    const secondSend: AttachmentView = { ...staged, id: 'att-2', payload: '/uploads/two.png' };
+    const { views } = mergeRecoveredViews([firstSend, secondSend], [
+      { ...staged, id: 'x', payload: '/data/uploads/aaa.png' },
+      { ...staged, id: 'y', payload: '/data/uploads/bbb.png' },
+    ]);
+    expect(views?.map((v) => v.payload)).toEqual(['/data/uploads/aaa.png', '/data/uploads/bbb.png']);
+    expect(views?.map((v) => v.id)).toEqual(['att-1', 'att-2']);
+  });
+
+  it('leaves the existing set untouched when the incoming list is empty', () => {
+    expect(mergeRecoveredViews([staged], [])).toEqual({ views: [staged], changed: false });
+    expect(mergeRecoveredViews(undefined, [])).toEqual({ views: undefined, changed: false });
   });
 });
 

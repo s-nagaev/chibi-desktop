@@ -10,7 +10,6 @@
    * placeholder row with the filename, never a broken image.
    */
   import { errors } from '../../stores/errors.svelte';
-  import { transport } from '../../transport';
   import type { AttachmentView } from './media';
   import { lightbox } from './lightbox.svelte';
 
@@ -18,9 +17,8 @@
 
   /**
    * Display URI of the bytes: the remote URL itself, or the asset protocol
-   * URI the shell builds for a stored file. Resolved lazily (and cached per
-   * payload path); `null` while pending, `undefined` when resolution failed
-   * (the placeholder renders instead).
+   * URI the shell builds for a stored file. `null` while the resolution is
+   * in flight, `undefined` when it failed (the placeholder renders instead).
    */
   let src = $state<string | null | undefined>(null);
 
@@ -34,25 +32,20 @@
       src = view.payload;
       return;
     }
-    const cached = assetUriCache.get(view.payload);
-    if (cached !== undefined) {
-      src = cached;
-      return;
-    }
-    // Mark pending, then resolve: a failed command (missing file, path
-    // outside the storage root) lands in the placeholder state.
+    // The cache holds the resolution PROMISE, not the value: every bubble
+    // mounted for the same payload path shares one command round trip (and
+    // one in-flight state, so a concurrent second mount cannot hang), and a
+    // failed resolution stays failed across remounts (the placeholder never
+    // flaps back into a pending state).
+    let stale = false;
     src = null;
-    assetUriCache.set(view.payload, null);
-    transport
-      .invoke('attachment_asset_uri', { path: view.payload })
-      .then((uri) => {
-        assetUriCache.set(view.payload, uri);
-        if (view.payload === payloadNow) src = uri;
-      })
-      .catch(() => {
-        assetUriCache.set(view.payload, null);
-        if (view.payload === payloadNow) src = undefined;
-      });
+    resolveAssetUri(view.payload).then((uri) => {
+      if (stale || view.payload !== payloadNow) return;
+      src = uri ?? undefined;
+    });
+    return () => {
+      stale = true;
+    };
   });
 
   /** The user thumb has no natural-size info; the lightbox pane scales it. */
@@ -559,10 +552,26 @@
   }
 </style>
 <script module lang="ts">
+  import { transport } from '../../transport';
+
   /**
-   * Asset-URI cache shared by every bubble instance (one command round trip
-   * per stored payload path per session; a failed resolution is cached as
-   * null so the placeholder never flaps).
+   * Asset-URI cache shared by every bubble instance: one command round trip
+   * per stored payload path per session. The cached promise resolves to the
+   * URI, or to `null` when the resolution failed (missing file, path outside
+   * the storage root): the placeholder stays, never a broken image and never
+   * a pending hang.
    */
-  const assetUriCache = new Map<string, string | null>();
+  const assetUriCache = new Map<string, Promise<string | null>>();
+
+  function resolveAssetUri(payload: string): Promise<string | null> {
+    let pending = assetUriCache.get(payload);
+    if (pending === undefined) {
+      pending = transport
+        .invoke('attachment_asset_uri', { path: payload })
+        .then((uri) => uri)
+        .catch(() => null);
+      assetUriCache.set(payload, pending);
+    }
+    return pending;
+  }
 </script>

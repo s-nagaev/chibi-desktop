@@ -34,7 +34,10 @@
    * Lightbox deep link (approved mockup: `#thread=<id>&lightbox=image|video`).
    * Opens the requested pane on the named (or open) thread's most recent
    * media of that kind, then strips the params from the hash (replaceState:
-   * no router adopt, no re-trigger).
+   * no router adopt, no re-trigger). Waits for the open thread's history
+   * recovery first: `openThread` merges `get_attachments` in the background,
+   * and media that exists only in the backend history is not in the message
+   * list yet when the startup open resolves.
    */
   async function adoptLightboxDeepLink(): Promise<void> {
     if (typeof window === 'undefined') return;
@@ -48,6 +51,7 @@
         // An unknown thread id falls back to the open one.
       }
     }
+    await chat.recoverySettled;
     for (let i = chat.messages.length - 1; i >= 0; i--) {
       const view = (chat.messages[i].attachments ?? []).find((v) => v.kind === kind);
       if (view !== undefined) {
