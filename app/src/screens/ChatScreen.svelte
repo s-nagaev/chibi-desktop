@@ -8,6 +8,7 @@
   import { onMount } from 'svelte';
 
   import { connection } from '../stores/connection.svelte';
+  import PlaybackWidget from '../components/PlaybackWidget.svelte';
   import { ChatState } from './chat/state.svelte';
   import ThreadSidebar from './chat/ThreadSidebar.svelte';
   import MessageBubble from './chat/MessageBubble.svelte';
@@ -214,6 +215,12 @@
           </span>
         {/if}
       </div>
+      <!-- Global playback widget (approved placement: right edge of the
+           topbar, after the existing left group). Hidden entirely while no
+           channel is active, so no space is reserved for it. -->
+      <div class="topbar-group topbar-right">
+        <PlaybackWidget />
+      </div>
     </header>
 
     <div class="conversation" bind:this={conversation} data-testid="conversation">
@@ -318,6 +325,15 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* The playback slot hugs the right edge; the title group keeps the left.
+     A narrow window squeezes the title group first (it owns min-width: 0),
+     so the row never wraps. */
+  .topbar-right {
+    margin-left: auto;
+    justify-content: flex-end;
+    flex: none;
   }
 
   .chip {

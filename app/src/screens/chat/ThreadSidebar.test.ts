@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
 import { transport } from '../../transport';
+import { playback } from '../../stores/playback.svelte';
 import { threads } from '../../stores/threads.svelte';
 import type { MockTransport } from '../../transport/mock';
 import type { StoredThread, ThreadMeta } from '../../transport/types';
@@ -243,6 +244,57 @@ describe('ThreadSidebar working/unread markers', () => {
     expect(container.querySelectorAll('[data-testid="thread-working-ring"]').length).toBe(1);
     expect(container.querySelectorAll('[data-testid="thread-unread-dot"]').length).toBe(1);
     expect(row('t-both').querySelector('[data-testid="thread-working-status"]')?.textContent).toBe('working');
+
+    unmount(instance);
+  });
+});
+
+describe('ThreadSidebar sound anchor (global playback channel)', () => {
+  function anchor(id: string): HTMLElement | null {
+    return rowContainer(id).querySelector('[data-testid="thread-sound-anchor"]');
+  }
+
+  afterEach(() => {
+    playback.stop();
+  });
+
+  it('marks the owning chat, moves on take-over and disappears on stop', async () => {
+    seed();
+
+    const instance = await mountChat();
+    await republish([meta('t-snd-a', 1), meta('t-snd-b', 1)]);
+    expect(anchor('t-snd-a')).toBeNull();
+    expect(anchor('t-snd-b')).toBeNull();
+
+    // Playback starts in chat A (as a bubble would): the anchor appears there
+    // and only there, playing or paused.
+    playback.play('asset://localhost/voice', {
+      kind: 'audio',
+      label: 'voice.ogg',
+      ownerChatId: 't-snd-a',
+    });
+    flushSync();
+    expect(anchor('t-snd-a')).not.toBeNull();
+    expect(anchor('t-snd-b')).toBeNull();
+
+    playback.playing = false;
+    flushSync();
+    expect(anchor('t-snd-a')?.classList.contains('paused')).toBe(true);
+
+    // Chat B takes the channel over (latest-wins): the anchor moves.
+    playback.play('asset://localhost/clip', {
+      kind: 'video',
+      label: 'clip.mp4',
+      ownerChatId: 't-snd-b',
+    });
+    flushSync();
+    expect(anchor('t-snd-a')).toBeNull();
+    expect(anchor('t-snd-b')).not.toBeNull();
+    expect(anchor('t-snd-b')?.classList.contains('paused')).toBe(false);
+
+    playback.stop();
+    flushSync();
+    expect(anchor('t-snd-b')).toBeNull();
 
     unmount(instance);
   });
