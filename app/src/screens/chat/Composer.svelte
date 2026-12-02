@@ -24,6 +24,7 @@
   import type { ChatState } from './state.svelte';
   import { isLocalCommand, matchSlashCommands, parseSlash, SLASH_COMMANDS } from './slash';
   import {
+    MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_REFERENCE_IMAGE_BYTES,
     basename,
     blobToBase64,
@@ -70,6 +71,11 @@
    * per-message wire cap.
    */
   let pendingCopies = 0;
+  /**
+   * Visible budget notice: pick rejections (the wire budget is full) or a
+   * send-time invariant error. Never a silent drop.
+   */
+  let notice = $state<string | null>(null);
 
   /** Determinate copy progress: the command streams the file in chunks and
    * emits `upload://progress`; the chip keyed by the picked path updates. */
@@ -126,11 +132,19 @@
       attachments = [];
       value = '';
       highlight = -1;
+      notice = null;
       if (textarea) textarea.style.height = '';
       return;
     }
-    const requestAttachments: RequestAttachmentSpec[] | null =
-      buildRequestAttachments(readyAttachments);
+    let requestAttachments: RequestAttachmentSpec[] | null;
+    try {
+      requestAttachments = buildRequestAttachments(readyAttachments);
+    } catch (err) {
+      // Unreachable while the budget holds; if it ever fires, the user
+      // learns instead of losing attachments silently.
+      notice = err instanceof Error ? err.message : String(err);
+      return;
+    }
     const accepted = await chat.sendUserMessage(text, requestAttachments);
     // A failed submit keeps the draft (text + chips) so it can be retried;
     // an accepted send consumed the staged files (the backend renames them).
@@ -138,6 +152,7 @@
       attachments = [];
       value = '';
       highlight = -1;
+      notice = null;
       if (textarea) textarea.style.height = '';
     }
   }
@@ -176,15 +191,27 @@
   // Upload pipeline (media capability)
   // ---------------------------------------------------------------------
 
-  /** Open the native picker and stage what comes back (dedup + cap aware). */
+  /** Open the native picker and stage what comes back (dedup + budget aware). */
   async function pickFiles(): Promise<void> {
     if (picking || !chat.mediaEnabled) return;
     picking = true;
+    notice = null;
     try {
       const paths = await transport.invoke('pick_upload_files', { title: 'Attach files' });
       if (paths.length === 0) return;
       const threadId = chat.ensureThreadId();
-      const plan = planPicks(paths, attachments);
+      // Chips take priority over describe copies in the shared wire budget:
+      // the headroom left by already-admitted copies bounds the new chips,
+      // so the eventual entry list never grows past the cap.
+      const headroom = MAX_ATTACHMENTS_PER_MESSAGE - wireEntryCount(attachments);
+      const plan = planPicks(paths, attachments, headroom);
+      if (plan.rejected.length > 0) {
+        const first = plan.rejected[0];
+        notice =
+          plan.rejected.length === 1
+            ? `${basename(first.path)}: ${first.reason}`
+            : `${plan.rejected.length} files not attached: ${first.reason}`;
+      }
       for (const path of plan.accepted) {
         const entry: ComposerAttachment = {
           id: newChipId(),
@@ -267,7 +294,13 @@
           dataBase64,
           filename,
         });
-        updateChip(id, { describeCopy: { path: copy.path, size: copy.size } });
+        if (findChip(id)) {
+          updateChip(id, { describeCopy: { path: copy.path, size: copy.size } });
+        } else {
+          // The chip was removed while the save was in flight: discard the
+          // landing copy too (no orphaned files in the uploads dir).
+          void discardStaged(copy.path);
+        }
       } finally {
         pendingCopies -= 1;
       }
@@ -289,6 +322,13 @@
   /** Retry a failed copy: re-stage from the same picked source. */
   function retry(entry: ComposerAttachment): void {
     if (entry.state !== 'error') return;
+    // The retry turns the chip back into a live wire entry: refused when the
+    // budget is already full (the other chips hold every slot).
+    if (wireEntryCount(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE) {
+      notice = `at most ${MAX_ATTACHMENTS_PER_MESSAGE} attachments per message`;
+      return;
+    }
+    notice = null;
     const threadId = chat.ensureThreadId();
     updateChip(entry.id, { state: 'copying', error: undefined });
     void stageEntry(entry, threadId);
@@ -297,8 +337,11 @@
   /** Remove a chip before send; staged (or later landing) copies are discarded. */
   function remove(entry: ComposerAttachment): void {
     const stagedPath = entry.staged?.path;
+    const copyPath = entry.describeCopy?.path;
     attachments = attachments.filter((a) => a.id !== entry.id);
+    notice = null;
     if (stagedPath) void discardStaged(stagedPath);
+    if (copyPath) void discardStaged(copyPath);
   }
 
   /** Chip lookup: `$state` arrays must be read through the reactive proxy. */
@@ -496,6 +539,10 @@
     </div>
   </div>
 
+  {#if notice}
+    <p class="composer-notice" role="alert" data-testid="composer-notice">{notice}</p>
+  {/if}
+
   {#if hint}
     <p class="composer-hint" data-testid="slash-hint">{hint.name}: {hint.desc}</p>
   {:else}
@@ -674,6 +721,14 @@
     text-align: center;
     font-size: var(--fs-xs);
     color: var(--text-faint);
+  }
+
+  /* Budget notice (pick rejections, send-time invariant error). */
+  .composer-notice {
+    margin: var(--sp-2) auto 0;
+    text-align: center;
+    font-size: var(--fs-xs);
+    color: var(--danger);
   }
 
   /* Attachment chips (mockup conv-t6 composer states): a horizontal strip

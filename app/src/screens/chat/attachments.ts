@@ -177,27 +177,32 @@ export function basename(path: string): string {
 
 /**
  * How many entries a draft contributes to the `Request.attachments` wire
- * list: one per ready chip, plus one more for every describe-copy already
- * produced. The backend validates the raw list length against its own
- * `MAX_ATTACHMENTS_PER_MESSAGE` (the chips and the synthetic copies share
- * the same budget), so the composer counts entries, not chips.
+ * list: one per live chip (every non-error chip holds its slot from the
+ * moment it starts copying — a later pick is admitted against the slots the
+ * in-flight chips already reserved), plus one more for every describe-copy
+ * already produced. The backend validates the raw list length against its
+ * own `MAX_ATTACHMENTS_PER_MESSAGE` (the chips and the synthetic copies
+ * share the same budget), so the composer counts entries, not chips.
  */
 export function wireEntryCount(
   entries: readonly Pick<ComposerAttachment, 'state' | 'staged' | 'describeCopy'>[],
 ): number {
   let count = 0;
   for (const entry of entries) {
-    if (entry.state !== 'ready' || !entry.staged) continue;
+    if (entry.state === 'error') continue;
     count += 1;
-    if (entry.describeCopy) count += 1;
+    if (entry.state === 'ready' && entry.describeCopy) count += 1;
   }
   return count;
 }
 
 /**
  * Whether one more describe-copy entry still fits the per-message wire
- * budget: `wireEntryCount` plus the saves already committed to in flight
- * (they land after the copy is written) must stay at or under the cap.
+ * budget: `wireEntryCount` (live chips included) plus the saves already
+ * committed to in flight (they land after the copy is written) must stay at
+ * or under the cap. Describe copies are the lowest-priority consumers: when
+ * the live chips fill the budget, no copy is admitted (the image attaches
+ * without vision) — a chip the user sees is never dropped to make room.
  */
 export function canAddDescribeCopy(wireEntries: number, pendingSaves: number): boolean {
   return wireEntries + pendingSaves + 1 <= MAX_ATTACHMENTS_PER_MESSAGE;
@@ -222,25 +227,30 @@ export function progressLabel(progress: { copied: number; total: number }): stri
 
 /**
  * Decide which picked paths become new chips: a path already staged for this
- * draft is deduplicated (never copied or sent twice), and the per-message
- * cap bounds how many new chips open. Returns the accepted paths plus the
- * rejections with their human reasons (the composer surfaces them as
- * transient toast-less chip-less state — they are rare: the picker allows
- * multi-select beyond the cap).
+ * draft is deduplicated (never copied or sent twice), and two bounds share
+ * one rejection reason — the per-message chip cap, and the wire headroom
+ * left by the describe copies already admitted (each live chip holds a wire
+ * slot, so a pick that would push the eventual entry list past the cap is
+ * refused up front instead of being dropped at send time). Returns the
+ * accepted paths plus the rejections with their human reasons (the composer
+ * surfaces them as a visible notice — they are rare: the picker allows
+ * multi-select beyond the budget).
  */
 export function planPicks(
   paths: string[],
   existing: readonly { sourcePath: string }[],
+  wireHeadroom: number = MAX_ATTACHMENTS_PER_MESSAGE,
 ): { accepted: string[]; rejected: { path: string; reason: string }[] } {
   const staged = new Set(existing.map((entry) => entry.sourcePath));
   const accepted: string[] = [];
   const rejected: { path: string; reason: string }[] = [];
+  const room = Math.min(MAX_ATTACHMENTS_PER_MESSAGE - existing.length, wireHeadroom);
   for (const path of paths) {
     if (staged.has(path)) {
       rejected.push({ path, reason: 'already attached' });
       continue;
     }
-    if (existing.length + accepted.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
+    if (accepted.length >= room) {
       rejected.push({
         path,
         reason: `at most ${MAX_ATTACHMENTS_PER_MESSAGE} attachments per message`,
@@ -252,6 +262,7 @@ export function planPicks(
   }
   return { accepted, rejected };
 }
+
 
 /**
  * True when the backend's vision path cannot read the staged image directly
@@ -271,7 +282,10 @@ export function needsDescribeCopy(mimeType: string | undefined, size: number): b
  * deduplicated by staged path (a file already registered for this message is
  * never re-sent), plus the flagged describe-copy entry of every oversized
  * image so the backend's vision path consumes the copy while the original
- * keeps preview/lightbox. `null` when nothing is ready.
+ * keeps preview/lightbox. `null` when nothing is ready. Throws when the
+ * draft would exceed the per-message wire budget — the admission checks
+ * above make that unreachable, so a hit means a broken invariant and the
+ * composer surfaces the error instead of silently dropping chips.
  */
 export function buildRequestAttachments(
   entries: readonly ComposerAttachment[],
@@ -299,11 +313,18 @@ export function buildRequestAttachments(
       });
     }
   }
-  // Last-resort guard: the copy budget (canAddDescribeCopy) keeps every
-  // producer at or under the cap, but the send never exceeds it even if a
-  // future code path regresses — the backend would reject the whole turn.
-  return specs.length > 0 ? specs.slice(0, MAX_ATTACHMENTS_PER_MESSAGE) : null;
+  // The budget keeps every producer (picks, copies, retries) at or under
+  // the cap, so an over-budget list means a broken invariant, not a trim:
+  // the composer surfaces the error instead of shipping a shorter list than
+  // the chips on screen.
+  if (specs.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+    throw new Error(
+      `attachment draft exceeds the ${MAX_ATTACHMENTS_PER_MESSAGE}-entry per-message wire budget`,
+    );
+  }
+  return specs.length > 0 ? specs : null;
 }
+
 
 /** Read a Blob as the base64 payload `save_describe_copy` expects. */
 export async function blobToBase64(blob: Blob): Promise<string> {

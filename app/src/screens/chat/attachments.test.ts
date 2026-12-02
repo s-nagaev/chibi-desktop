@@ -245,14 +245,18 @@ describe('wire-entry budget', () => {
   const staged = { path: '/data/uploads/-10000000000000000/42/photo.png', size: 1024 };
   const copy = { path: '/data/uploads/-10000000000000000/42/photo-x.jpeg', size: 512 };
 
-  it('counts ready entries plus describe copies, never chips', () => {
+  it('counts every live chip plus saved describe copies (error chips excluded)', () => {
     expect(wireEntryCount([])).toBe(0);
-    // Copying and error chips contribute nothing until they are ready.
-    expect(wireEntryCount([chip({ state: 'copying' }), chip({ state: 'error' })])).toBe(0);
-    expect(wireEntryCount([chip()])).toBe(1);
+    // Only an error chip contributes nothing: it never reaches the wire
+    // unless retried (the retry is budget-guarded separately).
+    expect(wireEntryCount([chip({ state: 'error' })])).toBe(0);
+    // A copying chip already holds its wire slot from the moment it starts.
+    expect(wireEntryCount([chip({ state: 'copying' })])).toBe(1);
+    expect(wireEntryCount([chip({ state: 'copying' }), chip()])).toBe(2);
     expect(wireEntryCount([chip({ describeCopy: copy })])).toBe(2);
-    expect(wireEntryCount([chip({ describeCopy: copy }), chip()])).toBe(3);
+    expect(wireEntryCount([chip({ describeCopy: copy }), chip({ state: 'copying' })])).toBe(3);
   });
+
 
   it('admits a describe copy only while the wire list stays within the cap', () => {
     expect(canAddDescribeCopy(MAX_ATTACHMENTS_PER_MESSAGE - 1, 0)).toBe(true);
@@ -262,7 +266,23 @@ describe('wire-entry budget', () => {
     expect(canAddDescribeCopy(MAX_ATTACHMENTS_PER_MESSAGE - 2, 2)).toBe(false);
   });
 
-  it('trims the request metadata to the per-message cap as a last resort', () => {
+  it('refuses picks when admitted describe copies leave no wire headroom', () => {
+    const existing = Array.from({ length: 10 }, (_, i) => ({
+      sourcePath: `/picks/a-${i}.png`,
+    }));
+    // 10 chips + 10 admitted describe copies = 20 wire entries: the second
+    // batch holds no slot, so the whole pick is rejected up front.
+    const plan = planPicks(
+      Array.from({ length: 10 }, (_, i) => `/picks/b-${i}.png`),
+      existing,
+      0,
+    );
+    expect(plan.accepted).toEqual([]);
+    expect(plan.rejected).toHaveLength(10);
+    expect(plan.rejected[0].reason).toContain('at most 20 attachments');
+  });
+
+  it('throws instead of silently trimming an over-budget wire list', () => {
     const oversized = chip({
       staged: { path: '/data/uploads/-10000000000000000/42/photo-big.png', size: 15_728_640 },
       describeCopy: copy,
@@ -273,9 +293,12 @@ describe('wire-entry budget', () => {
         staged: { path: `/data/uploads/-10000000000000000/42/file-${i}.bin`, size: staged.size },
       }),
     );
-    const specs = buildRequestAttachments([...many, oversized])!;
-    expect(specs).toHaveLength(MAX_ATTACHMENTS_PER_MESSAGE);
-    expect(specs.filter((spec) => spec.describeCopy).length).toBeLessThanOrEqual(1);
+    // The budget makes this unreachable; if it ever happens, the composer
+    // surfaces the error instead of shipping a shorter list than the chips
+    // on screen.
+    expect(() => buildRequestAttachments([...many, oversized])).toThrow(
+      /per-message wire budget/,
+    );
   });
 });
 

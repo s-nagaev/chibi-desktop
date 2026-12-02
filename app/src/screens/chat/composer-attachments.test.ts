@@ -38,6 +38,49 @@ async function settle(): Promise<void> {
   }
 }
 
+/** jsdom lacks the canvas stack: stub the seams the describe-copy render uses. */
+function stubCanvasSeams(): void {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, blob: async () => new Blob([new Uint8Array(4)]) })));
+  vi.stubGlobal(
+    'createImageBitmap',
+    vi.fn(async () => ({ width: 6000, height: 4000, close: () => {} })),
+  );
+  class FakeOffscreenCanvas {
+    constructor(
+      public width: number,
+      public height: number,
+    ) {}
+    getContext(): { drawImage: () => void } | null {
+      return { drawImage: () => {} };
+    }
+    async convertToBlob(): Promise<Blob> {
+      return new Blob([new Uint8Array(1024)], { type: 'image/jpeg' });
+    }
+  }
+  vi.stubGlobal('OffscreenCanvas', FakeOffscreenCanvas);
+}
+
+/** The staged path the stage_upload script answers for a picked path. */
+function stagedFor(pick: string): string {
+  return `/Users/dev/chibi-bot/data/uploads/-10000000000000000/42/${pick.split('/').pop()}-abc.png`;
+}
+
+function describeCopyScripts(): ReturnType<MockTransport['respond']> {
+  return mock()
+    .respondWith('stage_upload', (args) => ({
+      path: stagedFor((args as { sourcePath: string }).sourcePath),
+      size: 15 * 1024 * 1024,
+    }))
+    .respondWith(
+      'attachment_asset_uri',
+      (args) => `asset://localhost/${encodeURIComponent(String(args))}`,
+    )
+    .respondWith('save_describe_copy', (args) => ({
+      path: `/Users/dev/chibi-bot/data/uploads/-10000000000000000/42/copy-${(args as { filename: string }).filename}.jpeg`,
+      size: 1024,
+    }));
+}
+
 async function mountComposer(media: boolean): Promise<ChatState> {
   const chat = new ChatState(transport);
   chat.mediaEnabled = media;
@@ -147,6 +190,33 @@ describe('staging pipeline', () => {
 
     expect(chips()).toHaveLength(0);
     expect(mock().invocations.some((i) => i.cmd === 'discard_upload')).toBe(true);
+  });
+
+  it('discards the describe copy together with the staged file when a chip is removed', async () => {
+    stubCanvasSeams();
+    mock()
+      .respond('pick_upload_files', ['/Users/dev/picks/huge.png'])
+      .respond('stage_upload', { path: STAGED_PATH, size: 15 * 1024 * 1024 })
+      .respond('attachment_asset_uri', 'asset://localhost/encoded')
+      .respond('save_describe_copy', { path: COPY_PATH, size: 1024 })
+      .respond('discard_upload', undefined);
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+    expect(chipState(0)).toBe('ready');
+    expect(chips()[0].textContent).toContain('vision copy');
+
+    (chips()[0].querySelector('[data-testid="att-remove"]') as HTMLButtonElement).click();
+    await settle();
+
+    expect(chips()).toHaveLength(0);
+    const discarded = mock()
+      .invocations.filter((i) => i.cmd === 'discard_upload')
+      .map((i) => (i.args as { path: string }).path);
+    expect(discarded).toContain(STAGED_PATH);
+    expect(discarded).toContain(COPY_PATH);
   });
 
   it('deduplicates a second pick of the same file', async () => {
@@ -371,6 +441,102 @@ describe('sending attachments', () => {
     expect(attachments).toHaveLength(20);
     expect(attachments.filter((entry) => entry.describeCopy)).toHaveLength(9);
     expect(chat.messages[0]?.content).toBe('big batch');
+  });
+
+  it('refuses a second pick once describe copies filled the budget and never trims at send', async () => {
+    // The reviewer's two-step repro: 10 oversized images, then 10 more. The
+    // first batch admits 10 describe copies (20 wire entries), so the second
+    // pick holds no slot and must be refused up front, visibly.
+    stubCanvasSeams();
+    const first = Array.from({ length: 10 }, (_, i) => `/Users/dev/picks/a-${i}.png`);
+    const second = Array.from({ length: 10 }, (_, i) => `/Users/dev/picks/b-${i}.png`);
+    describeCopyScripts().respond('pick_upload_files', first);
+    const chat = await mountComposer(true);
+    flushSync();
+
+    const attach = document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement;
+    attach.click();
+    await settle();
+    expect(chips()).toHaveLength(10);
+    expect(mock().invocations.filter((i) => i.cmd === 'save_describe_copy')).toHaveLength(10);
+
+    mock().respond('pick_upload_files', second);
+    attach.click();
+    await settle();
+
+    expect(chips()).toHaveLength(10);
+    expect(mock().invocations.filter((i) => i.cmd === 'save_describe_copy')).toHaveLength(10);
+    expect(document.body.querySelector('[data-testid="composer-notice"]')?.textContent).toContain(
+      '10 files not attached: at most 20 attachments per message',
+    );
+
+    // The send carries exactly what the chips show: no silent trim, no drops.
+    const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
+    input.value = 'two batches';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    const send = mock().invocations.find((i) => i.cmd === 'send_request');
+    const attachments = (send?.args as { attachments: { path: string; describeCopy?: boolean }[] })
+      .attachments;
+    expect(attachments).toHaveLength(20);
+    expect(attachments.filter((a) => a.describeCopy)).toHaveLength(10);
+    const originals = attachments.filter((a) => !a.describeCopy).map((a) => a.path);
+    expect(new Set(originals).size).toBe(10);
+    expect(chat.messages[0]?.content).toBe('two batches');
+  });
+
+  it('keeps the budget across staggered staging: chips outrank copies and nothing drops', async () => {
+    // The reviewer's staggered probe: one pick of 20 oversized images whose
+    // staging copies resolve one at a time. Every live chip holds its wire
+    // slot from the copying state, so the budget is already full and no
+    // describe copy is admitted (chips take priority over copies).
+    stubCanvasSeams();
+    const picks = Array.from({ length: 20 }, (_, i) => `/Users/dev/picks/big-${i}.png`);
+    const release = new Map<string, (value: unknown) => void>();
+    describeCopyScripts()
+      .respond('pick_upload_files', picks)
+      .respondWith('stage_upload', (args) => {
+        const sourcePath = (args as { sourcePath: string }).sourcePath;
+        return new Promise((resolve) => {
+          release.set(sourcePath, resolve);
+        }) as unknown as StagedUpload;
+      });
+    await mountComposer(true);
+    flushSync();
+
+    (document.body.querySelector('[data-testid="attach-btn"]') as HTMLButtonElement).click();
+    await settle();
+    expect(chips()).toHaveLength(20);
+
+    for (const pick of picks) {
+      release.get(pick)!({ path: stagedFor(pick), size: 15 * 1024 * 1024 });
+      await settle();
+    }
+
+    expect(mock().invocations.filter((i) => i.cmd === 'save_describe_copy')).toHaveLength(0);
+    expect(chips()).toHaveLength(20);
+
+    const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
+    input.value = 'staggered';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    await settle();
+
+    const send = mock().invocations.find((i) => i.cmd === 'send_request');
+    const attachments = (send?.args as { attachments: { filename: string; describeCopy?: boolean }[] })
+      .attachments;
+    // The wire list matches the chips one to one: nothing dropped, nothing
+    // silently trimmed.
+    expect(attachments).toHaveLength(20);
+    expect(attachments.every((a) => !a.describeCopy)).toBe(true);
+    expect(attachments.map((a) => a.filename)).toEqual(
+      picks.map((pick) => pick.split('/').pop()),
+    );
+    expect(chips()).toHaveLength(0);
   });
 });
 

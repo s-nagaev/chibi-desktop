@@ -1406,8 +1406,9 @@ pub(crate) async fn stage_upload_file_with(
             }
             writer.write_all(&buffer[..read])?;
             copied += read as u64;
-            // An empty source still answers one (100%, 0 B) event; a large
-            // one emits at most once per percent step.
+            // A zero-byte source emits no event (the loop breaks before the
+            // first percent step, so the chip stays indeterminate until it
+            // goes ready); a large one emits at most once per percent step.
             let percent = copied.saturating_mul(100).checked_div(total).unwrap_or(100);
             if Some(percent) != last_percent {
                 last_percent = Some(percent);
