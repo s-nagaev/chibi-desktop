@@ -595,6 +595,20 @@ export class ChatState {
     this.messages = rehydrated;
     this.model = stored.lastModel ?? undefined;
     this.cwd = null;
+    // The stored title is the persisted view of the override (the getter
+    // prefers it), so restoring it keeps backend renames across restarts.
+    // A rename event that has not landed in the store yet is already visible
+    // in the sidebar list: that patch is the fresher copy, so it wins when
+    // the two disagree (otherwise the reopen resurrects the old name).
+    // Restored in the same synchronous block that sets `threadId`: the
+    // switch-time snapshot save below reads `this.title` and the group
+    // override, so a later restore would persist the outgoing thread's
+    // title and group into the incoming thread's snapshot (the
+    // cross-contamination bug).
+    const listed = threads.list.find((t) => t.id === stored.id);
+    const restored = listed && listed.title !== stored.title ? listed.title : stored.title;
+    this.titleOverride = restored === '' ? null : restored;
+    this.groupOverride = stored.group?.trim() ? stored.group : null;
     // An existing thread keeps its stored model (including "none"): the
     // default preselect is a new-chat-only behavior (roadmap item 4).
     this.defaultApplied = true;
@@ -613,15 +627,6 @@ export class ChatState {
     // successful save: snapshot it right away instead of waiting for the
     // next turn.
     if (retained?.messages.some((m) => !m.streaming)) void this.save();
-    // The stored title is the persisted view of the override (the getter
-    // prefers it), so restoring it keeps backend renames across restarts.
-    // A rename event that has not landed in the store yet is already visible
-    // in the sidebar list: that patch is the fresher copy, so it wins when
-    // the two disagree (otherwise the reopen resurrects the old name).
-    const listed = threads.list.find((t) => t.id === stored.id);
-    const restored = listed && listed.title !== stored.title ? listed.title : stored.title;
-    this.titleOverride = restored === '' ? null : restored;
-    this.groupOverride = stored.group?.trim() ? stored.group : null;
     // Media history recovery (plan decision 11): pull the thread's persisted
     // attachments and merge them into the freshly rehydrated messages, so
     // past media renders after a restart. Best effort: a failed fetch (or an
@@ -868,10 +873,13 @@ export class ChatState {
   async rename(newTitle: string): Promise<void> {
     const title = newTitle.trim();
     if (title === '' || this.threadId === '') return;
+    // Captured before the await: a thread switch while the save is in
+    // flight must not retarget the backend rename to the newly open thread.
+    const id = this.threadId;
     this.titleOverride = title;
-    threads.applyRename(this.threadId, title);
+    threads.applyRename(id, title);
     await this.save();
-    void threads.persistBackendRename(this.threadId, title);
+    void threads.persistBackendRename(id, title);
   }
 
   /**
