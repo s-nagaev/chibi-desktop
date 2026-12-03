@@ -187,6 +187,56 @@ function newId(): string {
 }
 
 /**
+ * Merge retained live rows into a stored snapshot without inverting the
+ * order. The stash holds the live list (arrival order); the snapshot holds
+ * everything that was settled at the last save, so rows that streamed then
+ * are missing from it. A tail append (the old `openThread` merge and the old
+ * `persistBackgroundTurn` Map merge) dropped such a row below every later
+ * message, on screen and, in the background path, on disk.
+ *
+ * Id-anchored and cursor-based, never `createdAt`-anchored: same-millisecond
+ * `Date.now()` ties and legacy `createdAt: 0` serde defaults make timestamps
+ * unusable for ordering. Known stash ids only advance the cursor; an unknown
+ * id is inserted right after its live predecessor; a stash with no known ids
+ * rides the tail; duplicate stash ids cannot double-insert.
+ */
+export function mergeStash<T extends { id: string }>(snapshot: T[], stash: readonly T[]): T[] {
+  const out = snapshot.slice();
+  const known = new Map(out.map((m, i) => [m.id, i] as const));
+  const placed = new Set<string>();
+  // Index in `out` of the last stash row the snapshot already holds; -1
+  // while no stash row is known yet.
+  let cursor = -1;
+  for (const message of stash) {
+    const idx = known.get(message.id);
+    if (idx !== undefined) {
+      cursor = Math.max(cursor, idx);
+      continue;
+    }
+    if (placed.has(message.id)) continue;
+    placed.add(message.id);
+    if (cursor < 0) {
+      // Nothing in the snapshot anchors this row: a whole-new stash is a
+      // turn that started after the last save, so it appends at the tail.
+      out.push(message);
+      cursor = out.length - 1;
+    } else {
+      cursor += 1;
+      out.splice(cursor, 0, message);
+      // The splice shifted every snapshot row at or after the insertion
+      // point; without this re-index a later known id would resolve to a
+      // stale (too small) index and pull the cursor backwards, letting the
+      // next unknown row land before a known row that follows it in the
+      // stash ([p1, bg1] + [p1, A1, bg1, bg2] would yield [p1, A1, bg2, bg1]).
+      for (const [shiftId, i] of known) {
+        if (i >= cursor) known.set(shiftId, i + 1);
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Client-side bound for the fork outcome wait (the frontend mirror of the
  * bridge's per-request deadlines, e.g. `MODELS_ANSWER_TIMEOUT`): a backend
  * that accepts `fork_thread` and never answers must release `forking` and
@@ -594,13 +644,13 @@ export class ChatState {
     }));
     // A turn that ran (or is still running) while this thread was in the
     // background carries messages the snapshot has never seen: splice them
-    // back in, in arrival order, before the view adopts the list.
+    // back in right after their live predecessors, before the view adopts
+    // the list (a tail append would drop a row that streamed at the
+    // switch-time save below every later message).
     const retained = this.liveTurns.get(id);
+    let merged = rehydrated;
     if (retained) {
-      const known = new Set(rehydrated.map((m) => m.id));
-      for (const message of retained.messages) {
-        if (!known.has(message.id)) rehydrated.push(message);
-      }
+      merged = mergeStash(rehydrated, retained.messages);
       this.liveTurns.delete(id);
       // The stash is consumed: the thread is open now, its status comes from
       // the live message list (the streaming flag rides the messages).
@@ -608,7 +658,7 @@ export class ChatState {
     }
     this.threadId = stored.id;
     this.threadCreatedAt = stored.createdAt ?? Date.now();
-    this.messages = rehydrated;
+    this.messages = merged;
     this.model = stored.lastModel ?? undefined;
     this.cwd = null;
     // The stored title is the persisted view of the override (the getter
@@ -1357,15 +1407,21 @@ export class ChatState {
       const stored = await threads.load(threadId);
       // Opened meanwhile: the regular save owns the snapshot now.
       if (this.threadId === threadId) return;
-      // The retained copies are the live truth for their turns: overlay them
-      // onto the stored list by id, so a late tool-call outcome that landed
-      // after the previous save replaces the stale stored entry, while new
-      // messages append in arrival order.
-      const merged = new Map(stored.messages.map((m) => [m.id, m]));
-      for (const m of finished) merged.set(m.id, this.toStoredMessage(m));
+      // The retained copies are the live truth for their turns: overlay
+      // them onto the stored list by id, so a late tool-call outcome that
+      // landed after the previous save replaces the stale stored entry,
+      // then let the merge splice the rows the snapshot has never seen
+      // right after their live predecessors (the full live list is the
+      // stash: the known rows anchor the cursor, the unknown ones move).
+      // The old Map merge tail-appended new rows, which wrote an inverted
+      // order to disk whenever the snapshot missed an earlier streaming
+      // placeholder.
+      const finishedStored = finished.map((m) => this.toStoredMessage(m));
+      const overlay = new Map(finishedStored.map((m) => [m.id, m] as const));
+      const snapshot = stored.messages.map((m) => overlay.get(m.id) ?? m);
       await threads.save({
         ...stored,
-        messages: [...merged.values()],
+        messages: mergeStash(snapshot, finishedStored),
         updatedAt: Date.now(),
       });
       // A re-switch replaced the stash with a fresh record: leave that one.
