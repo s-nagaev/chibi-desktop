@@ -201,6 +201,54 @@ MODELS_DEFAULT = {"provider": "openai", "model": "gpt-example"}
 GLOBAL_ERROR_CODE = "backend_error"
 GLOBAL_ERROR_MESSAGE = "overloaded"
 
+# Media attachment payloads (--with-attachments / --with-background-attachment
+# and the `get_attachments` history answer). Deterministic shapes mirroring
+# the real backend's attachment wire contract: live pushes carry the owning
+# request id (or `null` for background), history entries carry the integer
+# `message_id` (`Message.id: int`)/`role`.
+ATTACHMENT_LIVE_PAYLOAD = {
+    "kind": "image",
+    "mime_type": "image/png",
+    "filename": "cover.png",
+    "size": 123456,
+    "source": "file",
+    "payload": "/home/dev/chibi-bot/data/media/1/42/uuid.png",
+    "caption": None,
+}
+ATTACHMENT_BACKGROUND_PAYLOAD = {
+    "kind": "audio",
+    "mime_type": "audio/mpeg",
+    "filename": "song.mp3",
+    "size": 654321,
+    "source": "url",
+    "payload": "https://example.com/song.mp3",
+    "caption": "Made for you",
+}
+ATTACHMENTS_HISTORY = [
+    {
+        "message_id": 1,
+        "role": "assistant",
+        "kind": "image",
+        "mime_type": "image/png",
+        "filename": "cover.png",
+        "size": 123456,
+        "source": "file",
+        "payload": "/home/dev/chibi-bot/data/media/1/42/uuid.png",
+        "caption": None,
+    },
+    {
+        "message_id": 2,
+        "role": "user",
+        "kind": "file",
+        "mime_type": "application/pdf",
+        "filename": "report.pdf",
+        "size": 4096,
+        "source": "file",
+        "payload": "/home/dev/chibi-bot/data/uploads/1/42/uuid",
+        "caption": "the report",
+    },
+]
+
 
 def cap_thoughts(thoughts: str) -> str:
     """Cap reasoning text at MAX_THOUGHTS_BYTES with a truncation marker.
@@ -236,7 +284,7 @@ def emit(obj):
         print(json.dumps(obj), flush=True)
 
 
-def ready_frame(with_models_capability: bool = True):
+def ready_frame(with_models_capability: bool = True, with_media_capability: bool = True):
     capabilities = {
         "commands": [
             "/reset",
@@ -252,6 +300,8 @@ def ready_frame(with_models_capability: bool = True):
     }
     if with_models_capability:
         capabilities["models"] = True
+    if with_media_capability:
+        capabilities["media"] = True
     return {
         "type": "ready",
         "protocol_version": 1,
@@ -369,6 +419,27 @@ def main() -> int:
         "after the statuses (desktop bridge backend_error event mapping)",
     )
     parser.add_argument(
+        "--with-attachments",
+        action="store_true",
+        help="emit one live attachment frame mid-turn when the client opted "
+        "in via capabilities.media (request-scoped, drained before the "
+        "result frame, like the real backend)",
+    )
+    parser.add_argument(
+        "--with-background-attachment",
+        action="store_true",
+        help="after the result frame, emit one attachment frame with "
+        "request_id: null (scheduled/background shape) when the client "
+        "opted in via capabilities.media",
+    )
+    parser.add_argument(
+        "--without-media-capability",
+        action="store_true",
+        help="withhold capabilities.media from the ready frame, so a "
+        "client's capability gate (no get_attachments frame on the wire) "
+        "is exercised against a backend that lacks the feature",
+    )
+    parser.add_argument(
         "--without-models-capability",
         action="store_true",
         help="withhold capabilities.models from the ready frame, so a "
@@ -411,6 +482,7 @@ def main() -> int:
     caps_streaming = False
     caps_cwd_updates = False
     caps_models = False
+    caps_media = False
     # request id -> model the client selected for that request: the result
     # frame names the model that answered, so a test can prove an override
     # travelled the whole way (the real backend reports the same way).
@@ -581,10 +653,60 @@ def main() -> int:
             }
         )
 
+    def handle_get_attachments(obj) -> None:
+        """Protocol ``get_attachments``: one thread's attachment history.
+
+        Mirrors the real backend's contract: gated on ``capabilities.media``
+        (a client that never opted in gets the global ``unknown_message``
+        error), the mandatory ``request_id`` correlates the
+        ``attachments_result`` answer, and a non-negative integer
+        ``thread_id`` is validated as ``malformed_request``.
+        """
+        if not caps_media:
+            emit(
+                {
+                    "type": "error",
+                    "request_id": None,
+                    "code": "unknown_message",
+                    "message": "Unknown message type: get_attachments.",
+                }
+            )
+            return
+        request_id = obj.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            emit(
+                {
+                    "type": "error",
+                    "request_id": None,
+                    "code": "malformed_request",
+                    "message": "Missing required request_id.",
+                }
+            )
+            return
+        thread_id = obj.get("thread_id")
+        if not isinstance(thread_id, int) or thread_id < 0:
+            emit(
+                {
+                    "type": "error",
+                    "request_id": None,
+                    "code": "malformed_request",
+                    "message": "get_attachments requires a non-negative integer thread_id.",
+                }
+            )
+            return
+        emit(
+            {
+                "type": "attachments_result",
+                "request_id": request_id,
+                "thread_id": thread_id,
+                "attachments": [dict(entry) for entry in ATTACHMENTS_HISTORY],
+            }
+        )
+
     def handle_initialize(obj) -> None:
         nonlocal initialized, caps_thoughts, caps_subagents
         nonlocal caps_background_messages, caps_streaming, caps_cwd_updates
-        nonlocal caps_models
+        nonlocal caps_models, caps_media
         version = obj.get("protocol_version")
         if version != 1:
             emit(
@@ -612,8 +734,9 @@ def main() -> int:
         # (--without-models-capability withholds it, so the client-side gate
         # is provable).
         caps_models = not args.without_models_capability
+        caps_media = not args.without_media_capability
 
-        emit(ready_frame(caps_models))
+        emit(ready_frame(caps_models, caps_media))
         if args.garbage_on_start:
             print("this is not json", flush=True)
         initialized = True
@@ -823,9 +946,30 @@ def main() -> int:
                     }
                 )
                 time.sleep(0.05)
+        if args.with_attachments and caps_media:
+            # Live media push: request-scoped like tool_event, drained before
+            # the terminal result frame (the backend's drain order).
+            frame = {"type": "attachment", "request_id": request_id, "thread_id": obj["thread_id"], "message_id": None}
+            frame.update(ATTACHMENT_LIVE_PAYLOAD)
+            emit(frame)
         schedule_result(request_id)
         if args.with_deltas and caps_streaming:
             schedule_late_delta(request_id)
+        if args.with_background_attachment and caps_media:
+            def emit_background_attachment() -> None:
+                frame = {
+                    "type": "attachment",
+                    "request_id": None,
+                    "thread_id": last_request_thread,
+                    "message_id": None,
+                }
+                frame.update(ATTACHMENT_BACKGROUND_PAYLOAD)
+                emit(frame)
+
+            timer = threading.Timer(0.45, emit_background_attachment)
+            timer.daemon = True
+            finish_timers.append(timer)
+            timer.start()
         if args.with_background_message and caps_background_messages:
             timer = threading.Timer(0.40, emit_background_message)
             timer.daemon = True
@@ -891,6 +1035,8 @@ def main() -> int:
                 handle_get_cwd(obj)
             elif message_type == "models":
                 handle_models(obj)
+            elif message_type == "get_attachments":
+                handle_get_attachments(obj)
             elif message_type == "shutdown":
                 sys.stdout.flush()
                 return 0

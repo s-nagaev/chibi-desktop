@@ -8,6 +8,8 @@
   import { onMount } from 'svelte';
 
   import { connection } from '../stores/connection.svelte';
+  import { playback, type PlaybackQueueEntry } from '../stores/playback.svelte';
+  import PlaybackWidget from '../components/PlaybackWidget.svelte';
   import { ChatState } from './chat/state.svelte';
   import ThreadSidebar from './chat/ThreadSidebar.svelte';
   import MessageBubble from './chat/MessageBubble.svelte';
@@ -15,7 +17,11 @@
   import type { ChatMessage } from './chat/state.svelte';
   import SubagentPanel from './chat/SubagentPanel.svelte';
   import Composer from './chat/Composer.svelte';
+  import AttachmentLightbox from './chat/AttachmentLightbox.svelte';
   import { formatToolArgs } from './chat/toolArgs';
+  import { lightbox } from './chat/lightbox.svelte';
+  import { parseLightboxDeepLink, parseLightboxThread } from './chat/media';
+  import { audioTracksInMessageOrder } from './chat/audioQueue';
 
   const chat = new ChatState();
 
@@ -23,9 +29,43 @@
     const detach = chat.attach();
     // Startup behavior: resume the most recent thread instead of a blank
     // new chat. Best effort and once per launch (see ChatState).
-    void chat.openMostRecentThread();
+    void chat.openMostRecentThread().then(() => adoptLightboxDeepLink());
     return detach;
   });
+
+  /**
+   * Lightbox deep link (approved mockup: `#thread=<id>&lightbox=image|video`).
+   * Opens the requested pane on the named (or open) thread's most recent
+   * media of that kind, then strips the params from the hash (replaceState:
+   * no router adopt, no re-trigger). Waits for the open thread's history
+   * recovery first: `openThread` merges `get_attachments` in the background,
+   * and media that exists only in the backend history is not in the message
+   * list yet when the startup open resolves.
+   */
+  async function adoptLightboxDeepLink(): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const kind = parseLightboxDeepLink(window.location.hash);
+    if (kind === null) return;
+    const threadId = parseLightboxThread(window.location.hash);
+    if (threadId !== null && threadId !== chat.threadId) {
+      try {
+        await chat.openThread(threadId);
+      } catch {
+        // An unknown thread id falls back to the open one.
+      }
+    }
+    await chat.recoverySettled;
+    for (let i = chat.messages.length - 1; i >= 0; i--) {
+      const view = (chat.messages[i].attachments ?? []).find((v) => v.kind === kind);
+      if (view !== undefined) {
+        const src =
+          view.source === 'url' ? view.payload : await chat.assetUri(view.payload);
+        if (src) lightbox.open(view, src);
+        break;
+      }
+    }
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/chat`);
+  }
 
   // Backend-advertised slash commands (detection, not assumption, §3.3).
   const advertised = $derived(connection.ready?.commands ?? []);
@@ -109,6 +149,34 @@
   });
 
   // --- Message copy context menu (roadmap item 6, Copy / Copy as Markdown) ---
+  // Audio auto-advance queue (global playback): the ordered audio list of
+  // the open thread, registered with the playback store. The store advances
+  // to the next track on a natural audio end; a video never queues. The
+  // registration re-runs when the messages (or their attachments) change and
+  // when the channel clears (a stop() wipes the queue state), so the open
+  // thread's list stays current. Resolutions are per-path cached in the
+  // state, so the re-runs cost no extra command round trips. A stale run (a
+  // thread switch or a newer registration while one is in flight) is
+  // dropped by token.
+  let queueToken = 0;
+  $effect(() => {
+    const chatId = chat.threadId;
+    const tracks = audioTracksInMessageOrder(chat.messages);
+    void playback.src;
+    if (chatId === '') return;
+    const token = ++queueToken;
+    void (async () => {
+      const entries: PlaybackQueueEntry[] = [];
+      for (const view of tracks) {
+        const uri = view.source === 'url' ? view.payload : await chat.assetUri(view.payload);
+        if (token !== queueToken) return;
+        if (uri !== null) entries.push({ src: uri, label: view.filename });
+      }
+      playback.setQueue(chatId, entries);
+    })();
+  });
+
+  // --- Message copy context menu (roadmap item 6, Copy / Copy as Markdown) ---
 
   let menuMessage = $state<ChatMessage | null>(null);
   let menuX = $state(0);
@@ -177,6 +245,12 @@
           </span>
         {/if}
       </div>
+      <!-- Global playback widget (approved placement: right edge of the
+           topbar, after the existing left group). Hidden entirely while no
+           channel is active, so no space is reserved for it. -->
+      <div class="topbar-group topbar-right">
+        <PlaybackWidget />
+      </div>
     </header>
 
     <div class="conversation" bind:this={conversation} data-testid="conversation">
@@ -185,7 +259,7 @@
           <p class="empty" data-testid="chat-empty">Start a new conversation, or pick a thread from the sidebar.</p>
         {/if}
         {#each chat.messages as message (message.id)}
-          <MessageBubble {message} />
+          <MessageBubble {message} ownerChatId={chat.threadId} />
         {/each}
       </div>
     </div>
@@ -233,6 +307,8 @@
       onclose={closeMessageMenu}
     />
   {/if}
+
+  <AttachmentLightbox />
 </div>
 
 <style>
@@ -279,6 +355,15 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* The playback slot hugs the right edge; the title group keeps the left.
+     A narrow window squeezes the title group first (it owns min-width: 0),
+     so the row never wraps. */
+  .topbar-right {
+    margin-left: auto;
+    justify-content: flex-end;
+    flex: none;
   }
 
   .chip {

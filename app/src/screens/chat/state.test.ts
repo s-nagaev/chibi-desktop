@@ -1142,6 +1142,47 @@ describe('ChatState.rename (user-initiated)', () => {
     // The invocation log is a file-wide singleton: assert on deltas.
     expect(mock().invocations.filter((i) => i.cmd === 'rename_thread').length).toBe(renamesBefore);
   });
+
+  it('targets the backend rename at the thread the rename started on, even after a switch', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set('thread-b', {
+      id: 'thread-b', title: 'Beta', createdAt: 2, messages: [],
+    });
+    mock()
+      .respond('thread_list', [])
+      .respond('get_cwd', undefined)
+      .respond('rename_thread', { requestId: 'rt-defer' });
+
+    // Hold the rename's snapshot save in flight.
+    let releaseSave: () => void = () => {};
+    const saved = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    mock().respondWith('thread_save', () =>
+      saved.then(() => ({
+        id: threadA, title: 'X', createdAt: 0, updatedAt: 0, messageCount: 0,
+      })),
+    );
+
+    const renaming = state.rename('X');
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'thread_save')).toBe(true),
+    );
+    // Switch while the save is in flight: the open thread id moves to B,
+    // the backend rename must still carry A's id.
+    await state.openThread('thread-b');
+    expect(state.threadId).toBe('thread-b');
+    releaseSave();
+    await renaming;
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'rename_thread')).toBe(true),
+    );
+    const call = mock().invocations.filter((i) => i.cmd === 'rename_thread').pop();
+    expect(call?.args).toEqual({ threadId: threadA, name: 'X' });
+  });
 });
 
 /** `list_models` calls so far (the transport singleton outlives one test). */
@@ -2027,6 +2068,53 @@ function scriptThreadStore(): { store: Map<string, StoredThread> } {
 }
 
 describe('In-flight turns across chat switches', () => {
+  it('persists the incoming thread title on the switch-time save, not the outgoing one', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'Alpha', createdAt: 1, messages: [],
+    });
+    store.set('thread-b', {
+      id: 'thread-b', title: 'Beta', createdAt: 2, messages: [],
+    });
+    mock()
+      .respond('thread_list', [])
+      .respond('get_cwd', undefined)
+      .respond('send_request', { requestId: 'r-b' });
+
+    // A carries a rename and a group: the exact overrides that used to bleed
+    // into the incoming thread's switch-time snapshot save.
+    mock().emit('backend://thread_renamed', { threadId: threadA, name: 'Alpha' });
+    await state.moveToGroup('Group A');
+    expect(state.title).toBe('Alpha');
+
+    // Start a live turn in B, then switch away: the turn stays retained.
+    await state.openThread('thread-b');
+    const send = state.sendUserMessage('b prompt');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://delta', { requestId: 'r-b', threadId: 'thread-b', text: 'ans' });
+    flushSync();
+    await state.openThread(threadA);
+
+    // Back into the running thread: the switch-time snapshot save (a
+    // restored background message needs persisting) must carry B's own
+    // title and no group, never A's overrides.
+    const savesBefore = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+    await state.openThread('thread-b');
+    const saves = mock().invocations.filter((i) => i.cmd === 'thread_save');
+    const first = saves[savesBefore];
+    expect(first).toBeDefined();
+    const stored = (first?.args as { thread: StoredThread }).thread;
+    expect(stored.id).toBe('thread-b');
+    expect(stored.title).toBe('Beta');
+    expect(stored.group).toBeNull();
+
+    mock().emit('backend://result', { requestId: 'r-b', threadId: 'thread-b', content: 'answered' });
+    await send;
+  });
+
   it('delivers the response of a turn that streamed while its thread was in the background', async () => {
     const state = seededState();
     state.attach();

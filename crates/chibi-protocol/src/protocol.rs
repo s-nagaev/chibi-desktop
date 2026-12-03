@@ -102,6 +102,14 @@ pub struct Capabilities {
     /// Advertises support for `models` requests answered by `models_result`.
     #[serde(default)]
     pub models: bool,
+    /// Advertises support for `attachment` frames and `get_attachments`
+    /// requests (the media feature pair). `default` keeps a `ready` frame
+    /// from a backend that predates the flag parsing as `false`, so a media
+    /// client gates instead of sending frames a backend would reject. An
+    /// unadvertised flag stays off the wire (`skip_serializing_if`), keeping
+    /// the frozen fixture bytes byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub media: bool,
 }
 
 /// Feature flags the client advertises during the handshake. The backend
@@ -152,6 +160,13 @@ pub struct ClientCapabilities {
     /// safe to always send.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tool_events: bool,
+    /// Opts in to the media pair: out-of-band `attachment` frames (live push
+    /// for interactive turns, `request_id: null` for scheduled/background
+    /// turns) and the `get_attachments`/`attachments_result` history
+    /// command. Old backends ignore the unknown flag, so the field is safe
+    /// to always send.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub media: bool,
 }
 
 /// `skip_serializing_if` predicate: a capability flag that stays "off" is
@@ -221,6 +236,102 @@ pub struct CursorPosition {
     pub character: u64,
 }
 
+/// Presentation kind of an attachment (`attachment.kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Video,
+    Audio,
+    File,
+}
+
+/// Where an attachment's bytes live (`attachment.source`): `file` payloads
+/// name an absolute path in the backend attachment storage the client reads
+/// itself; `url` payloads name a remote URL the media came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentSource {
+    File,
+    Url,
+}
+
+/// One media attachment: the body of an `attachment` frame and one entry of
+/// an `attachments_result` listing.
+///
+/// The bytes never travel on the wire; `payload` is an absolute path in the
+/// backend storage (`source: file`) or a remote URL (`source: url`). All
+/// correlation fields parse leniently: a live push carries `request_id` and
+/// `thread_id`, a history entry carries `message_id`/`role` and rides on the
+/// `attachments_result` frame's own `thread_id`, and the unknown-extra
+/// tolerance lets either shape parse the other's absent fields as `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct Attachment {
+    /// Owning request id for an interactive turn; `null`/absent for
+    /// scheduled and background turns (correlation then happens by thread).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Wire thread id the media was produced on. Always present on live
+    /// pushes; history entries leave it to the top-level frame (absent
+    /// parses as `0`, a value no consumer reads on that path).
+    #[serde(default)]
+    pub thread_id: i64,
+    /// Backend message id the attachment metadata is persisted on. `null` in
+    /// v1 live pushes (the assistant message is persisted after the turn
+    /// completes); present on history entries. The backend emits an integer
+    /// (`Message.id: int`), so the wire type is a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<u64>,
+    /// Role of the owning message (history entries only, e.g. `assistant`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Presentation kind: image, video, audio or file.
+    pub kind: AttachmentKind,
+    /// MIME type of the media.
+    pub mime_type: String,
+    /// Original filename (metadata only; the on-disk name is a backend uuid).
+    pub filename: String,
+    /// File size in bytes (`0` for `url` sources the backend did not fetch).
+    pub size: u64,
+    /// Whether `payload` is a local storage path or a remote URL.
+    pub source: AttachmentSource,
+    /// The path-or-url the bytes can be loaded from.
+    pub payload: String,
+    /// Optional display caption supplied with the media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+/// One user-upload registration inside a `request` frame (desktop media
+/// capability): the absolute path of the file the desktop copied into the
+/// uploads directory, plus display metadata. The backend treats the path as
+/// untrusted input (canonicalize, prefix assert, symlink rejection, uuid
+/// rename); the original filename survives as metadata only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct RequestAttachment {
+    /// Absolute path of the uploaded file inside the backend uploads dir.
+    pub path: String,
+    /// Original filename, kept as metadata only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    /// Known MIME type hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// File size in bytes, as the desktop measured it at copy time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Marks this entry as the downscaled describe-copy of a larger image
+    /// (media vision feature): the desktop also uploads a ≤10 MB jpeg copy
+    /// next to an oversized original, flagged with this field, so the
+    /// backend's vision path describes the copy while the original keeps
+    /// preview/lightbox. Omitted (absent = false) on ordinary uploads; a
+    /// backend that predates the flag ignores the unknown per-item field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub describe_copy: Option<bool>,
+}
+
 /// Messages the IDE writes to the backend's stdin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -258,6 +369,12 @@ pub enum ClientMessage {
         /// frame without a selection stays exactly as it was.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// User uploads registered for this turn (opt-in via
+        /// `capabilities.media`). Omitted on serialize when empty so a
+        /// request without attachments stays byte-identical to the pre-media
+        /// wire shape; the backend validates every path on receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<Vec<RequestAttachment>>,
     },
     /// Structured model catalog request, answered by one `models_result`
     /// frame. Advertised by `ready.capabilities.models` (a backend that does
@@ -277,6 +394,15 @@ pub enum ClientMessage {
     /// otherwise, which the reader tolerates). Lets a client resync without
     /// the backend tracking re-emission state.
     GetCwd { thread_id: i64 },
+    /// History recovery for the media feature (opt-in via
+    /// `capabilities.media`): ask the backend for one thread's persisted
+    /// attachment metadata, answered by one `attachments_result` frame.
+    /// This is the single recovery path for history: live `attachment`
+    /// pushes are best-effort only, and background/scheduled media has no
+    /// terminal frame to drain at all. `request_id` is mandatory: the answer
+    /// is correlated to it. Advertised by `ready.capabilities.media` (a
+    /// backend without the flag answers `unknown_message`).
+    GetAttachments { request_id: String, thread_id: i64 },
     /// Cancel one in-flight request, targeted by id.
     Cancel { request_id: String },
     /// Graceful termination.
@@ -471,6 +597,31 @@ pub enum ServerMessage {
         models: Vec<ModelEntry>,
         #[serde(default)]
         default: Option<DefaultModel>,
+    },
+    /// Live-push media attachment for a thread (opt-in via
+    /// `capabilities.media` at handshake). NON-terminal, thread-scoped like
+    /// `tool_event`: it must never end a request's lifecycle. For an
+    /// interactive turn the body carries the owning `request_id` (the
+    /// correlation rule is the tool-event one); for scheduled and background
+    /// turns the `request_id` is `null` and the frame correlates by
+    /// `thread_id` alone. The backend drains these before the terminal
+    /// `result` frame, exactly like `tool_event`. The full body shape is
+    /// [`Attachment`]; history entries of the same shape arrive on
+    /// [`ServerMessage::AttachmentsResult`].
+    Attachment {
+        #[serde(flatten)]
+        attachment: Attachment,
+    },
+    /// Answer to one `get_attachments` request: one flat entry per persisted
+    /// attachment of the thread, each carrying the owning `message_id` and
+    /// `role` (the live-push fields `request_id`/`thread_id` ride on this
+    /// frame instead). Correlated by `request_id` like `models_result`; the
+    /// frame never resolves or consumes a request's lifecycle.
+    AttachmentsResult {
+        request_id: String,
+        thread_id: i64,
+        #[serde(default)]
+        attachments: Vec<Attachment>,
     },
     /// Failure for a request or a global failure (`request_id: null`).
     Error {
@@ -692,6 +843,7 @@ mod tests {
                 streaming: true,
                 thread_renames: true,
                 tool_events: true,
+                media: true,
             }),
         };
         let line = serde_json::to_string(&msg).expect("initialize serializes");
@@ -718,6 +870,7 @@ mod tests {
                         streaming: true,
                         thread_renames: true,
                         tool_events: true,
+                        media: true,
                     })
                 );
             }
@@ -743,6 +896,7 @@ mod tests {
             cursor_position: None,
             language_id: None,
             model: None,
+            attachments: None,
         };
         let line = serde_json::to_string(&msg).expect("request serializes");
         assert!(
@@ -1455,6 +1609,303 @@ mod tests {
                 assert!(capabilities.expect("caps present").models);
             }
             other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
+    /// The live `attachment` frame parses in both correlation shapes: the
+    /// request-scoped interactive push (with an owning `request_id`) and the
+    /// scheduled/background push (`request_id: null`, routed by thread).
+    #[test]
+    fn attachment_frame_parses_live_and_background_shapes() {
+        let live = r#"{
+            "type": "attachment",
+            "request_id": "r1",
+            "thread_id": 42,
+            "message_id": null,
+            "kind": "image",
+            "mime_type": "image/png",
+            "filename": "cover.png",
+            "size": 123456,
+            "source": "file",
+            "payload": "/home/u/chibi-bot/data/media/1/42/uuid.png",
+            "caption": null
+        }"#;
+        match serde_json::from_str::<ServerMessage>(live).expect("live attachment parses") {
+            ServerMessage::Attachment { attachment } => {
+                assert_eq!(attachment.request_id.as_deref(), Some("r1"));
+                assert_eq!(attachment.thread_id, 42);
+                assert_eq!(attachment.message_id, None);
+                assert_eq!(attachment.kind, AttachmentKind::Image);
+                assert_eq!(attachment.mime_type, "image/png");
+                assert_eq!(attachment.filename, "cover.png");
+                assert_eq!(attachment.size, 123456);
+                assert_eq!(attachment.source, AttachmentSource::File);
+                assert_eq!(attachment.caption, None);
+            }
+            other => panic!("expected Attachment, got {other:?}"),
+        }
+
+        let background = r#"{
+            "type": "attachment",
+            "request_id": null,
+            "thread_id": 7,
+            "message_id": null,
+            "kind": "audio",
+            "mime_type": "audio/mpeg",
+            "filename": "song.mp3",
+            "size": 1,
+            "source": "url",
+            "payload": "https://example.com/song.mp3",
+            "caption": "Made for you"
+        }"#;
+        match serde_json::from_str::<ServerMessage>(background).expect("background parses") {
+            ServerMessage::Attachment { attachment } => {
+                assert_eq!(attachment.request_id, None);
+                assert_eq!(attachment.thread_id, 7);
+                assert_eq!(attachment.kind, AttachmentKind::Audio);
+                assert_eq!(attachment.source, AttachmentSource::Url);
+                assert_eq!(attachment.caption.as_deref(), Some("Made for you"));
+            }
+            other => panic!("expected Attachment, got {other:?}"),
+        }
+    }
+
+    /// The `attachments_result` history shape parses: entries carry the
+    /// owning `message_id`/`role` as the backend emits them (integer
+    /// `Message.id`), no `request_id`, and unknown extras are tolerated
+    /// (the backend may grow fields without breaking the client).
+    #[test]
+    fn attachments_result_history_entries_parse() {
+        let frame = r#"{
+            "type": "attachments_result",
+            "request_id": "ga1",
+            "thread_id": 42,
+            "attachments": [
+                {
+                    "message_id": 101,
+                    "role": "assistant",
+                    "kind": "image",
+                    "mime_type": "image/jpeg",
+                    "filename": "art.jpg",
+                    "size": 2048,
+                    "source": "file",
+                    "payload": "/data/media/1/42/uuid.jpg",
+                    "caption": null,
+                    "some_future_field": {"nested": true}
+                },
+                {
+                    "message_id": 102,
+                    "role": "user",
+                    "kind": "file",
+                    "mime_type": "application/pdf",
+                    "filename": "report.pdf",
+                    "size": 4096,
+                    "source": "file",
+                    "payload": "/data/uploads/1/42/uuid",
+                    "caption": "the report"
+                }
+            ]
+        }"#;
+        match serde_json::from_str::<ServerMessage>(frame).expect("attachments_result parses") {
+            ServerMessage::AttachmentsResult {
+                request_id,
+                thread_id,
+                attachments,
+            } => {
+                assert_eq!(request_id, "ga1");
+                assert_eq!(thread_id, 42);
+                assert_eq!(attachments.len(), 2);
+                assert_eq!(attachments[0].message_id, Some(101));
+                assert_eq!(attachments[0].role.as_deref(), Some("assistant"));
+                assert_eq!(attachments[0].kind, AttachmentKind::Image);
+                assert_eq!(attachments[1].message_id, Some(102));
+                assert_eq!(attachments[1].kind, AttachmentKind::File);
+                assert_eq!(attachments[1].caption.as_deref(), Some("the report"));
+            }
+            other => panic!("expected AttachmentsResult, got {other:?}"),
+        }
+    }
+
+    /// Regression (review iteration 1): the backend emits `message_id` as an
+    /// integer (`Message.id: int`, asserted numeric in the backend's own
+    /// `test_get_attachments_returns_thread_history`), so the desktop must
+    /// parse the exact `attachments_result` payload the real backend writes.
+    #[test]
+    fn attachments_result_parses_backend_integer_message_ids() {
+        let frame = r#"{
+            "type": "attachments_result",
+            "request_id": "r1",
+            "thread_id": 42,
+            "attachments": [
+                {
+                    "message_id": 1,
+                    "role": "user",
+                    "kind": "image",
+                    "mime_type": "image/png",
+                    "filename": "photo.png",
+                    "size": 10,
+                    "source": "file",
+                    "payload": "/data/uploads/a/b.png",
+                    "caption": null
+                }
+            ]
+        }"#;
+        match serde_json::from_str::<ServerMessage>(frame)
+            .expect("backend attachments_result with integer message_id parses")
+        {
+            ServerMessage::AttachmentsResult {
+                request_id,
+                thread_id,
+                attachments,
+            } => {
+                assert_eq!(request_id, "r1");
+                assert_eq!(thread_id, 42);
+                assert_eq!(attachments.len(), 1);
+                assert_eq!(attachments[0].message_id, Some(1));
+                assert_eq!(attachments[0].role.as_deref(), Some("user"));
+                assert_eq!(attachments[0].kind, AttachmentKind::Image);
+                assert_eq!(attachments[0].mime_type, "image/png");
+                assert_eq!(attachments[0].filename, "photo.png");
+                assert_eq!(attachments[0].size, 10);
+                assert_eq!(attachments[0].source, AttachmentSource::File);
+                assert_eq!(attachments[0].payload, "/data/uploads/a/b.png");
+                assert_eq!(attachments[0].caption, None);
+            }
+            other => panic!("expected AttachmentsResult, got {other:?}"),
+        }
+    }
+
+    /// The `get_attachments` client frame serializes with the exact wire
+    /// field names, and the media capability round-trips: a client that
+    /// declares it spells `media: true`, a legacy frame without the flag
+    /// parses as off, and the backend's `ready` advertisement parses.
+    #[test]
+    fn get_attachments_frame_and_media_capability_round_trip() {
+        let frame = ClientMessage::GetAttachments {
+            request_id: "ga1".to_owned(),
+            thread_id: 42,
+        };
+        let line = serde_json::to_string(&frame).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(value["type"], "get_attachments");
+        assert_eq!(value["request_id"], "ga1");
+        assert_eq!(value["thread_id"], 42);
+
+        let declaring =
+            r#"{"type":"initialize","protocol_version":1,"capabilities":{"media":true}}"#;
+        match serde_json::from_str::<ClientMessage>(declaring).expect("parses") {
+            ClientMessage::Initialize {
+                capabilities: Some(caps),
+                ..
+            } => assert!(caps.media),
+            other => panic!("expected Initialize, got {other:?}"),
+        }
+        // The frozen-bytes rule: a flag that stays off stays off the wire.
+        let legacy = r#"{"type":"initialize","protocol_version":1,"capabilities":{}}"#;
+        match serde_json::from_str::<ClientMessage>(legacy).expect("parses") {
+            ClientMessage::Initialize {
+                capabilities: Some(caps),
+                ..
+            } => {
+                assert!(!caps.media);
+                let line = serde_json::to_string(&ClientMessage::Initialize {
+                    protocol_version: ProtocolVersion::CURRENT,
+                    client: None,
+                    capabilities: Some(caps),
+                })
+                .expect("serializes");
+                let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+                assert!(
+                    value["capabilities"].get("media").is_none(),
+                    "an off media flag is omitted, not spelled false"
+                );
+            }
+            other => panic!("expected Initialize, got {other:?}"),
+        }
+        let advertised = r#"{"type":"ready","protocol_version":1,"capabilities":{"commands":[],"models":true,"media":true}}"#;
+        match serde_json::from_str::<ServerMessage>(advertised).expect("parses") {
+            ServerMessage::Ready { capabilities, .. } => {
+                let caps = capabilities.expect("caps present");
+                assert!(caps.media);
+                assert!(caps.models);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
+    /// `request.attachments` is omitted when empty and carries the upload
+    /// registrations when present (field names per the protocol contract).
+    #[test]
+    fn request_attachments_field_round_trips() {
+        let without = r#"{"type":"request","request_id":"r1","thread_id":1,"prompt":"p","workspace_root":"/w"}"#;
+        match serde_json::from_str::<ClientMessage>(without).expect("parses") {
+            ClientMessage::Request { attachments, .. } => assert_eq!(attachments, None),
+            other => panic!("expected Request, got {other:?}"),
+        }
+
+        let msg = ClientMessage::Request {
+            request_id: "r1".to_owned(),
+            thread_id: 1,
+            prompt: "p".to_owned(),
+            workspace_root: "/w".to_owned(),
+            active_file: None,
+            selection: None,
+            cursor_position: None,
+            language_id: None,
+            model: None,
+            attachments: Some(vec![RequestAttachment {
+                path: "/data/uploads/1/1/uuid".to_owned(),
+                filename: Some("x.pdf".to_owned()),
+                mime_type: Some("application/pdf".to_owned()),
+                size: Some(123),
+                describe_copy: None,
+            }]),
+        };
+        let line = serde_json::to_string(&msg).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(value["attachments"][0]["path"], "/data/uploads/1/1/uuid");
+        assert_eq!(value["attachments"][0]["filename"], "x.pdf");
+        assert_eq!(value["attachments"][0]["mime_type"], "application/pdf");
+        assert_eq!(value["attachments"][0]["size"], 123);
+        assert!(
+            value["attachments"][0].get("describe_copy").is_none(),
+            "an absent describe_copy flag must stay off the wire"
+        );
+    }
+
+    /// A request attachment may carry the `describe_copy` flag (media vision
+    /// feature): it serializes as a snake_case boolean and parses back, while
+    /// an ordinary upload without the flag stays byte-identical.
+    #[test]
+    fn request_attachment_describe_copy_flag_round_trips() {
+        let msg = ClientMessage::Request {
+            request_id: "r1".to_owned(),
+            thread_id: 1,
+            prompt: "p".to_owned(),
+            workspace_root: "/w".to_owned(),
+            active_file: None,
+            selection: None,
+            cursor_position: None,
+            language_id: None,
+            model: None,
+            attachments: Some(vec![RequestAttachment {
+                path: "/data/uploads/1/1/uuid.jpeg".to_owned(),
+                filename: Some("photo.png".to_owned()),
+                mime_type: Some("image/jpeg".to_owned()),
+                size: Some(4_000_000),
+                describe_copy: Some(true),
+            }]),
+        };
+        let line = serde_json::to_string(&msg).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        assert_eq!(value["attachments"][0]["describe_copy"], true);
+        match serde_json::from_str::<ClientMessage>(&line).expect("parses back") {
+            ClientMessage::Request { attachments, .. } => {
+                let entry = &attachments.expect("attachments")[0];
+                assert_eq!(entry.describe_copy, Some(true));
+                assert_eq!(entry.path, "/data/uploads/1/1/uuid.jpeg");
+            }
+            other => panic!("expected Request, got {other:?}"),
         }
     }
 

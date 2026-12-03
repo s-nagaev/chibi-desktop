@@ -26,6 +26,7 @@ fn client_frames() -> Vec<ClientMessage> {
                 streaming: true,
                 thread_renames: true,
                 tool_events: true,
+                media: true,
             }),
         },
         ClientMessage::Request {
@@ -45,6 +46,7 @@ fn client_frames() -> Vec<ClientMessage> {
             }),
             language_id: Some("rust".into()),
             model: Some("gpt-example".into()),
+            attachments: None,
         },
         // Same request without a model selection: the optional field stays
         // off the wire and round-trips through `None`.
@@ -58,6 +60,7 @@ fn client_frames() -> Vec<ClientMessage> {
             cursor_position: None,
             language_id: None,
             model: None,
+            attachments: None,
         },
         ClientMessage::Models {
             request_id: "01HXY9K5MODELS0".into(),
@@ -89,6 +92,7 @@ fn server_frames() -> Vec<ServerMessage> {
             capabilities: Some(Capabilities {
                 commands: vec!["/reset".into(), "/model".into()],
                 models: true,
+                media: true,
             }),
         },
         ServerMessage::Status {
@@ -320,6 +324,7 @@ fn request_model_field_serializes_only_when_selected() {
         cursor_position: None,
         language_id: None,
         model: Some("gpt-example".into()),
+        attachments: None,
     };
     let without_model = ClientMessage::Request {
         request_id: "R".into(),
@@ -331,6 +336,7 @@ fn request_model_field_serializes_only_when_selected() {
         cursor_position: None,
         language_id: None,
         model: None,
+        attachments: None,
     };
 
     let value = serde_json::to_value(&with_model).unwrap();

@@ -99,9 +99,12 @@ mirror in `app/src/transport/types.ts`: `ready` → `backend://ready`,
 `backend://result`, request-scoped `error` → `backend://error`, global
 `error` (`request_id: null`) → `backend://backend_error`, `message` →
 `backend://message`, `agent_event` → `backend://agent_event`, `cwd_update`
-→ `backend://cwd_update`, `thread_renamed` → `backend://thread_renamed`.
-The bridge annotates every event with the local thread uuid and resolves
-wire thread ids; unknown ids drop with a diagnostics event, never forward.
+→ `backend://cwd_update`, `thread_renamed` → `backend://thread_renamed`,
+`attachment` → `backend://attachment` (live media push, opt-in via the
+backend's `capabilities.media`; request-scoped for interactive turns,
+thread-scoped for scheduled/background ones). The bridge annotates every
+event with the local thread uuid and resolves wire thread ids; unknown ids
+drop with a diagnostics event, never forward.
 
 `README.md` is user-facing and intentionally brief. Do not learn behavior
 from it — this file, the design doc (`design/design-doc.md`) and the code
@@ -177,11 +180,16 @@ summary drifts.
 ## Wire frames (protocol v1)
 
 Client → server: `initialize` (client info + capabilities),
-`request`, `cancel`, `shutdown`. Server → client: `ready`, `status`,
-`agent_event`, `delta` (streaming partial text), `result` (optional
-`model` / `provider` / `usage` / `thoughts`), `message` (out-of-band
-background continuation, routed by `thread_id`), `cwd_update`,
-`thread_renamed`, `error` (`request_id: null` = global). Wire
+`request` (plus optional per-request `attachments` upload registrations),
+`cancel`, `get_cwd`, `models`, `get_attachments`, `shutdown`. Server →
+client: `ready`, `status`, `agent_event`, `delta` (streaming partial text),
+`result` (optional `model` / `provider` / `usage` / `thoughts`), `message`
+(out-of-band background continuation, routed by `thread_id`), `cwd_update`,
+`thread_renamed`, `attachment` (media live push; `request_id: null` for
+scheduled/background turns), `models_result`, `attachments_result`
+(answer to `get_attachments`; the single history-recovery path for media:
+the frontend calls it on `thread_load` and after every reconnect),
+`error` (`request_id: null` = global). Wire
 `request_id`s are client-chosen UUID strings; the wire `thread_id` is a
 deterministic i64 hash of the thread's stable uuid, resolved by the bridge
 to the local uuid before any event reaches the webview. `crates/

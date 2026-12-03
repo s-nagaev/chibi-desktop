@@ -13,14 +13,29 @@
   import { handleCodeCopyClick, renderMarkdown, renderUserMarkdown } from './markdown';
   import { renderMermaidPlaceholders } from './mermaid-render';
   import { formatToolArgs } from './toolArgs';
+  import AttachmentMedia from './AttachmentMedia.svelte';
 
-  let { message }: { message: ChatMessage } = $props();
+  let {
+    message,
+    ownerChatId = '',
+  }: { message: ChatMessage; ownerChatId?: string } = $props();
 
   const html = $derived(
     message.role === 'user' ? renderUserMarkdown(message.content) : renderMarkdown(message.content),
   );
 
   let bubble: HTMLDivElement | null = $state(null);
+
+  /**
+   * Multiple user images render as the mockup's two-column grid (conv-t6);
+   * a single image, or any set mixing kinds, keeps the flex strip (chips
+   * and thumbs flow inline there).
+   */
+  const userAttachmentGrid = $derived(
+    message.role === 'user' &&
+      (message.attachments?.length ?? 0) > 1 &&
+      (message.attachments ?? []).every((v) => v.kind === 'image'),
+  );
 
   /**
    * Grouped tool-call bubble: one visually-transparent container holding
@@ -155,11 +170,33 @@
   {/if}
 
   <div class="bubble md" bind:this={bubble}>
+    {#if message.role === 'user' && message.attachments?.length}
+      <!-- User attachment previews sit above the text, per the mockup. -->
+      <div
+        class={userAttachmentGrid ? 'att-grid' : 'att-set'}
+        data-testid={userAttachmentGrid ? 'att-grid' : 'att-set'}
+      >
+        {#each message.attachments as view (view.id)}
+          <AttachmentMedia {view} role="user" {ownerChatId} />
+        {/each}
+      </div>
+    {/if}
     {@html html}
     {#if message.streaming}
       <span class="caret" aria-hidden="true" data-testid="stream-caret"></span>
     {/if}
   </div>
+
+  {#if message.role === 'assistant' && message.attachments?.length}
+    <!-- Agent media renders inline per the mockup: below the answer text,
+         one block per attachment (image with lightbox, video player, audio
+         player, file download row). -->
+    <div class="att-media" data-testid="att-media">
+      {#each message.attachments as view (view.id)}
+        <AttachmentMedia {view} role="assistant" {ownerChatId} />
+      {/each}
+    </div>
+  {/if}
 
   {#if message.streaming}
     <span class="generating-pill" data-testid="generating-pill">
@@ -237,6 +274,34 @@
     border-radius: var(--r-lg);
     padding: var(--sp-3) var(--sp-4);
     color: var(--text-primary);
+  }
+
+  /* Attachment strip inside the user bubble (mockup `.att-set`). */
+  .att-set {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--sp-2);
+    margin: 0 0 var(--sp-2);
+  }
+
+  /* Multiple user images: the mockup's two-column grid (conv-t6). The thumb
+     itself is styled in AttachmentMedia (scoped), hence the :global hop. */
+  .att-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 200px));
+    gap: var(--sp-2);
+    margin: 0 0 var(--sp-2);
+  }
+
+  .att-grid :global(.att-thumb) {
+    width: 100%;
+    height: 128px;
+  }
+
+  /* Agent inline media blocks (mockup conv-t6 assistant message). */
+  .att-media {
+    margin-top: var(--sp-2);
   }
 
   .caret {

@@ -12,6 +12,7 @@
   import { partitionByFolder } from '../../stores/folderGroups';
   import { groupThreadsByAge } from '../../stores/groupThreads';
   import { groups } from '../../stores/groups.svelte';
+  import { playback } from '../../stores/playback.svelte';
   import { threads } from '../../stores/threads.svelte';
   import type { ThreadMeta } from '../../transport/types';
   import {
@@ -516,7 +517,7 @@
         class:working={status !== null}
         class:unread={unread}
         class:has-count={thread.messageCount > 0}
-        class:has-flags={status !== null || unread}
+        class:has-flags={playback.ownerChatId === thread.id || status !== null || unread}
       >
         <button
           type="button"
@@ -551,8 +552,34 @@
               >{/if}
           </span>
         </button>
-        {#if thread.messageCount > 0 || status !== null || unread}
+        {#if playback.ownerChatId === thread.id || thread.messageCount > 0 || status !== null || unread}
           <span class="t-flags">
+            {#if playback.ownerChatId === thread.id}
+              <!-- Sound anchor (approved mockup): marks the chat that owns the
+                   global playback channel. Purely store-driven, it follows the
+                   channel on take-over and disappears on stop; dimmed while
+                   the channel is paused. -->
+              <span
+                class="t-sound"
+                class:paused={!playback.playing}
+                aria-hidden="true"
+                title={playback.playing ? 'Playing audio' : 'Playback paused'}
+                data-testid="thread-sound-anchor"
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                  <path
+                    d="M1.5 4.5h1.8L6 2v8L3.3 7.5H1.5z"
+                    fill="currentColor"
+                  />
+                  <path
+                    d="M8 4a2.6 2.6 0 010 4M9.6 2.8a4.6 4.6 0 010 6.4"
+                    stroke="currentColor"
+                    stroke-width="1.1"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </span>
+            {/if}
             {#if thread.messageCount > 0}
               <span
                 class="t-count"
@@ -1157,6 +1184,19 @@
     flex: none;
     color: var(--accent-text);
     font-weight: 500;
+  }
+
+  /* Sound anchor icon (global playback channel owner): sits at the front of
+     the flags lane, dimmed while the channel is paused. */
+  .t-sound {
+    flex: none;
+    display: flex;
+    align-items: center;
+    color: var(--accent);
+  }
+
+  .t-sound.paused {
+    opacity: 0.45;
   }
 
   .t-work::before {

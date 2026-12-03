@@ -31,8 +31,13 @@ export class MockTransport implements ChibiTransport {
     return this;
   }
 
-  /** Script a result computed from the invoke args (e.g. thread_load by id). */
-  respondWith<K extends BackendCommand>(cmd: K, fn: (args: unknown) => CommandMap[K][1]): this {
+  /** Script a result computed from the invoke args (e.g. thread_load by id).
+   * The factory may return a promise: `invoke` awaits it, which lets tests
+   * hold a reply back (a late-landing copy, a slow backend) until released. */
+  respondWith<K extends BackendCommand>(
+    cmd: K,
+    fn: (args: unknown) => CommandMap[K][1] | Promise<CommandMap[K][1]>,
+  ): this {
     this.commandScripts.set(cmd, fn as ScriptedCommand);
     return this;
   }

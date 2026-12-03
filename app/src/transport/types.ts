@@ -24,7 +24,10 @@ export const EVENT_TOOL_EVENT = 'backend://tool_event';
 export const EVENT_CWD_UPDATE = 'backend://cwd_update';
 export const EVENT_THREAD_RENAMED = 'backend://thread_renamed';
 export const EVENT_MODELS = 'backend://models';
+export const EVENT_ATTACHMENT = 'backend://attachment';
 export const EVENT_INSTALL_PROGRESS = 'backend://install_progress';
+/** Staging-copy progress (`commands.rs` `stage_upload`, NOT a backend frame). */
+export const EVENT_UPLOAD_PROGRESS = 'upload://progress';
 
 export type BackendEventName =
   | typeof EVENT_CONNECTION
@@ -40,7 +43,9 @@ export type BackendEventName =
   | typeof EVENT_CWD_UPDATE
   | typeof EVENT_THREAD_RENAMED
   | typeof EVENT_MODELS
-  | typeof EVENT_INSTALL_PROGRESS;
+  | typeof EVENT_ATTACHMENT
+  | typeof EVENT_INSTALL_PROGRESS
+  | typeof EVENT_UPLOAD_PROGRESS;
 
 /** `backend://connection` payload (`ConnectionState` + the stalled advisory extras). */
 export interface ConnectionEvent {
@@ -87,6 +92,15 @@ export interface ReadyInfo {
    * older bridge; absent means off, keeping the tool-call UI fully inert.
    */
   toolEvents?: boolean;
+  /**
+   * Media feature pair (`backend://attachment` live pushes and the
+   * `get_attachments` history command). Unlike `subagents`/`toolEvents` this
+   * is a server-side advertisement: the backend's ready frame carries
+   * `capabilities.media` and an older backend omits it (absent means off),
+   * so the UI must gate the upload affordance on it instead of sending
+   * `get_attachments` frames the backend would reject.
+   */
+  media?: boolean;
 }
 
 export type StatusEvent = { requestId: string; threadId: string; state: 'queued' | 'running' };
@@ -196,6 +210,37 @@ export interface ThreadRenamedEvent {
   name: string;
 }
 
+/** One media attachment (`AttachmentWire` in bridge.rs). */
+export interface AttachmentWire {
+  /** Owning request id; absent for scheduled/background turns. */
+  requestId?: string;
+  /** Local thread uuid the media belongs to (annotated by the bridge). */
+  threadId?: string | null;
+  /** Backend message id the metadata is persisted on (history entries only);
+   * the backend emits an integer (`Message.id`). */
+  messageId?: number | null;
+  /** Role of the owning message (history entries only). */
+  role?: string | null;
+  /** Presentation kind: image, video, audio or file. */
+  kind: 'image' | 'video' | 'audio' | 'file';
+  mimeType: string;
+  filename: string;
+  size: number;
+  /** `file` (backend storage path) or `url`. */
+  source: 'file' | 'url';
+  /** Path-or-url the bytes load from. */
+  payload: string;
+  caption?: string | null;
+}
+
+/**
+ * Live-push media attachment (`backend://attachment`), gated on the backend's
+ * `media` capability. Request-scoped for interactive turns (`requestId`
+ * present, routed like a tool event); plain thread-scoped updates for
+ * scheduled/background turns (`requestId` absent, correlated by `threadId`).
+ */
+export type AttachmentEvent = AttachmentWire;
+
 /** One entry of the model catalog (`ModelWire` in bridge.rs). */
 export interface ModelEntry {
   /** The model id a `send_request` selects. */
@@ -253,8 +298,22 @@ export type InstallProgressEvent = {
   };
 };
 
+/**
+ * One step of a staging copy (`upload://progress`, emitted by the
+ * `stage_upload` command while it streams the file into the uploads dir).
+ * `sourcePath` is the user's picked path (the composer chip's key), `copied`
+ * the running byte count and `total` the source size. Events ride the same
+ * global Tauri event bus as the `backend://*` frames; an upload without
+ * progress events yet simply shows its indeterminate copying state.
+ */
+export interface UploadProgressEvent {
+  sourcePath: string;
+  copied: number;
+  total: number;
+}
+
 // ---------------------------------------------------------------------------
-// Commands (the 30 commands registered in `src-tauri/src/lib.rs`)
+// Commands (the command surface registered in `src-tauri/src/lib.rs`)
 // ---------------------------------------------------------------------------
 
 /** App-level settings (`AppSettings`, app_settings.rs). */
@@ -331,7 +390,9 @@ export interface StoredToolCall {
   running?: boolean;
 }
 
-/** One chat bubble (`thread_store::StoredMessage`). */
+/**
+ * One chat bubble (`thread_store::StoredMessage`).
+ */
 export interface StoredMessage {
   id: string;
   role: string;
@@ -343,6 +404,29 @@ export interface StoredMessage {
   usage?: StoredUsage | null;
   /** The turn's foreground tool calls, in arrival order; null when none. */
   toolCalls?: StoredToolCall[] | null;
+  /**
+   * Media attachments of the message (user uploads and agent media), in
+   * arrival order; null when none. The thread store keeps this field
+   * verbatim in `StoredMessage.extra` (additive format), so it survives a
+   * reopen and an app restart like `toolCalls`.
+   */
+  attachments?: StoredAttachment[] | null;
+}
+
+/**
+ * Persisted attachment metadata (the snapshot form of one media entry, the
+ * subset of `AttachmentWire` that rendering needs). `payload` is the backend
+ * storage path (or remote URL); the display URI is recomputed on render.
+ */
+export interface StoredAttachment {
+  kind: 'image' | 'video' | 'audio' | 'file';
+  mimeType: string;
+  filename: string;
+  size: number;
+  /** `file` (backend storage path) or `url`. */
+  source: 'file' | 'url';
+  payload: string;
+  caption?: string | null;
 }
 
 /** Full thread snapshot (`thread_store::StoredThread`). */
@@ -424,6 +508,27 @@ export interface SendRequestArgs {
   model?: string | null;
   workspaceRoot?: string | null;
   editorContext?: EditorContext | null;
+  /**
+   * User uploads registered for this turn (media capability). Each path is a
+   * file the composer already copied into the backend uploads directory
+   * (`stage_upload`); the backend validates every path on receipt and
+   * renames it to its own uuid. Omitted when the turn carries no uploads.
+   */
+  attachments?: RequestAttachmentSpec[] | null;
+}
+
+/**
+ * One registered upload of a request (`RequestAttachment` on the wire, the
+ * frontend's camelCase mirror). `describeCopy` marks a downscaled ≤10 MB jpeg
+ * the composer rendered for an oversized image: the backend's vision path
+ * describes the copy while the original keeps preview/lightbox.
+ */
+export interface RequestAttachmentSpec {
+  path: string;
+  filename?: string | null;
+  mimeType?: string | null;
+  size?: number | null;
+  describeCopy?: boolean | null;
 }
 
 export interface EditorContext {
@@ -435,6 +540,14 @@ export interface EditorContext {
 
 export interface SendRequestAck {
   requestId: string;
+}
+
+/** Answer of `stage_upload` / `save_describe_copy` (commands.rs `StagedUpload`). */
+export interface StagedUpload {
+  /** Absolute path of the staged file inside the backend uploads dir. */
+  path: string;
+  /** Staged size in bytes, measured at write time. */
+  size: number;
 }
 
 /**
@@ -486,6 +599,61 @@ export interface CommandMap {
    * does not advertise `models` fails instead of answering a catalog.
    */
   list_models: [{ threadId?: string | null }, ModelsCatalog];
+  /**
+   * Persisted attachment history of one thread (the media feature's single
+   * recovery path; called on thread_load and after every reconnect).
+   * Capability-gated: a backend whose ready frame does not advertise
+   * `media` fails instead of answering a history.
+   */
+  get_attachments: [{ threadId: string }, AttachmentWire[]];
+  /**
+   * Copy one stored attachment to a user-chosen destination (the save flow
+   * of file/media bubbles). The source is validated against the backend
+   * attachment storage; the answer names the saved path.
+   */
+  download_attachment: [
+    { sourcePath: string; destinationPath: string },
+    { savedPath: string },
+  ];
+  /**
+   * Native multi-select file picker for the composer's upload affordance.
+   * Cancel answers an empty list, never an error.
+   */
+  pick_upload_files: [{ title?: string | null }, string[]];
+  /**
+   * Native save-file picker for the attachment download flow: the user picks
+   * (or names) the destination and the answer is the chosen absolute path,
+   * `null` on cancel. The caller then copies the bytes with
+   * `download_attachment`.
+   */
+  pick_save_path: [
+    { title?: string | null; defaultName?: string | null },
+    string | null,
+  ];
+  /**
+   * Copy one picked file into the thread's uploads directory (lazy mkdir):
+   * the answer names the staged absolute path and its byte size, which the
+   * composer needs for the kind caps and the request metadata.
+   */
+  stage_upload: [{ sourcePath: string; threadId: string }, StagedUpload];
+  /**
+   * Write the downscaled describe-copy the webview rendered for an oversized
+   * image into the same uploads directory. The bytes travel base64-encoded
+   * (the webview cannot write files itself); the answer names the copy's
+   * path and size.
+   */
+  save_describe_copy: [
+    { threadId: string; dataBase64: string; filename: string },
+    StagedUpload,
+  ];
+  /** Delete one staged upload the composer no longer needs. */
+  discard_upload: [{ path: string }, void];
+  /**
+   * Displayable `asset://` URI for one stored attachment, so the webview can
+   * load local media from the backend storage. Paths outside the backend
+   * attachment storage fail with `invalid_value`.
+   */
+  attachment_asset_uri: [{ path: string }, string];
   shutdown_backend: [undefined, void];
   reconnect: [undefined, void];
   get_connection_state: [undefined, ConnectionEvent];
@@ -567,7 +735,9 @@ export type EventPayloadMap = {
   [EVENT_CWD_UPDATE]: CwdUpdateEvent;
   [EVENT_THREAD_RENAMED]: ThreadRenamedEvent;
   [EVENT_MODELS]: ModelsCatalog;
+  [EVENT_ATTACHMENT]: AttachmentEvent;
   [EVENT_INSTALL_PROGRESS]: InstallProgressEvent;
+  [EVENT_UPLOAD_PROGRESS]: UploadProgressEvent;
 };
 
 export type InferEventPayload<K extends BackendEventName> = EventPayloadMap[K];
