@@ -1845,6 +1845,14 @@ export class ChatState {
     } catch {
       return;
     }
+    // The staleness check ran before the await: a thread switch during the
+    // history round trip leaves `this.messages` holding the newly open
+    // thread's conversation, and pairing the fetched media into it (plus the
+    // snapshot save that follows) would land the original thread's
+    // attachments in the other thread's snapshot. Discard: recovery is
+    // open-thread-only (see `recoverAttachments`), so the original thread
+    // re-runs the merge on its next open or reconnect.
+    if (this.threadId !== threadId) return;
     if (entries.length === 0) return;
     // A still-streaming assistant message has no backend counterpart yet;
     // pairing walks only the settled ones.

@@ -292,6 +292,71 @@ describe('history recovery (get_attachments)', () => {
     expect(state.messages.find((m) => m.id === 'm2')?.attachments).toHaveLength(1);
   });
 
+  it('discards recovered media when the thread switched during the history round trip', async () => {
+    // Regression: the staleness check ran before the await, so thread A's
+    // history landing after a switch paired into the newly open thread's
+    // messages and snapshot.
+    const state = await readyState(true);
+    const storedA: StoredThread = {
+      id: 't-A',
+      title: 'with media',
+      createdAt: 0,
+      updatedAt: 0,
+      messages: [
+        { id: 'm1', role: 'user', content: 'ride data' },
+        { id: 'm2', role: 'assistant', content: 'previews below' },
+      ],
+    };
+    const storedB: StoredThread = {
+      id: 't-B',
+      title: 'other',
+      createdAt: 0,
+      updatedAt: 0,
+      messages: [
+        { id: 'n1', role: 'user', content: 'plain text' },
+        { id: 'n2', role: 'assistant', content: 'other answer' },
+      ],
+    };
+    let releaseA: (wires: AttachmentWire[]) => void = () => {};
+    const threadOf = (args: unknown): string => (args as { threadId: string }).threadId;
+    mock()
+      .respond('get_cwd', undefined)
+      .respond('thread_save', { id: 'x', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 1 })
+      .respondWith('thread_load', (args) => (threadOf(args) === 't-A' ? storedA : storedB))
+      .respondWith('get_attachments', (args) =>
+        threadOf(args) === 't-A'
+          ? new Promise<AttachmentWire[]>((resolve) => {
+              releaseA = resolve;
+            })
+          : [],
+      );
+
+    await state.openThread('t-A');
+    // The history round trip for thread A is still in flight: switch away.
+    await state.openThread('t-B');
+    await settle();
+    releaseA([
+      wireFrame({
+        threadId: 't-A',
+        messageId: 2,
+        role: 'assistant',
+        kind: 'video',
+        mimeType: 'video/mp4',
+        filename: 'clip.mp4',
+      }),
+    ]);
+    await settle();
+
+    // The late history belongs to thread A: nothing lands in the open
+    // thread's view, and its snapshot stays clean.
+    expect(state.messages.every((m) => !m.attachments?.length)).toBe(true);
+    const saves = mock()
+      .invocations.filter((i) => i.cmd === 'thread_save')
+      .map((i) => (i.args as { thread: StoredThread }).thread)
+      .filter((t) => t.id === 't-B');
+    expect(saves.every((t) => t.messages.every((m) => !m.attachments?.length))).toBe(true);
+  });
+
   it('is capability-gated and tolerates a failed fetch', async () => {
     const state = await readyState(false);
     saveThread();
