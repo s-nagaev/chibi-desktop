@@ -827,13 +827,24 @@ export class ChatState {
     }
   }
 
-  /** Display URI for one stored attachment path (the deep-link seam). */
-  async assetUri(path: string): Promise<string | null> {
-    try {
-      return await this.client.invoke('attachment_asset_uri', { path });
-    } catch {
-      return null;
+  /**
+   * Display URI for one stored attachment path (the deep-link seam and the
+   * audio-queue registration). Resolutions are cached per path (the promise,
+   * not the value): every caller of the same path shares one command round
+   * trip, and a failed resolution stays failed instead of flapping.
+   */
+  #assetUriCache = new Map<string, Promise<string | null>>();
+
+  assetUri(path: string): Promise<string | null> {
+    let pending = this.#assetUriCache.get(path);
+    if (pending === undefined) {
+      pending = this.client
+        .invoke('attachment_asset_uri', { path })
+        .then((uri) => uri)
+        .catch(() => null);
+      this.#assetUriCache.set(path, pending);
     }
+    return pending;
   }
 
   /** §9.2 re-submit offer: re-send the last lost prompt as a new request. */

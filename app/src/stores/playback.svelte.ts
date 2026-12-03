@@ -18,6 +18,14 @@ export interface PlaybackMeta {
   startPosition?: number;
 }
 
+/** One queued audio track of a chat, in message order (top-to-bottom). */
+export interface PlaybackQueueEntry {
+  /** Resolved display URI, the same space `play()` takes. */
+  src: string;
+  /** Filename or label for the widget title. */
+  label: string;
+}
+
 export class PlaybackStore {
   /** null = no channel, the widget is hidden. */
   kind = $state<PlaybackKind | null>(null);
@@ -30,6 +38,15 @@ export class PlaybackStore {
   /** Total seconds, 0 until known. */
   duration = $state(0);
   playing = $state(false);
+
+  /**
+   * Ordered audio tracks per chat, registered by the chat screen from the
+   * thread's messages (top-to-bottom, audio only: videos never queue). Keyed
+   * by chat id, so a queue only ever advances that chat's own playback and a
+   * take-over from another chat uses that chat's list. A plain map: the
+   * queue never renders, only the advance decision reads it.
+   */
+  #queues = new Map<string, PlaybackQueueEntry[]>();
 
   /**
    * Start or replace the channel, latest-wins: calling play while anything
@@ -72,6 +89,46 @@ export class PlaybackStore {
     this.position = t;
   }
 
+  /**
+   * Register the ordered audio queue of one chat (message order). Always
+   * overwrites: the chat screen re-registers whenever the messages change,
+   * so the stored list is the thread's current audio inventory.
+   */
+  setQueue(chatId: string, entries: PlaybackQueueEntry[]): void {
+    this.#queues.set(chatId, [...entries]);
+  }
+
+  /** Registered queue of one chat (empty when none): an inspection seam. */
+  queueFor(chatId: string): readonly PlaybackQueueEntry[] {
+    return this.#queues.get(chatId) ?? [];
+  }
+
+  /**
+   * Natural end of the channel media, reported by the playback channel
+   * element. A video never advances: it stops exactly as before. An audio
+   * track continues with the next queued track of its chat, from position 0
+   * and as the channel owner track of the same chat; with no next entry
+   * (last track, stale queue, unregistered chat) it stops.
+   */
+  handleEnded(): void {
+    if (this.kind !== 'audio' || this.ownerChatId === null) {
+      this.stop();
+      return;
+    }
+    const entries = this.#queues.get(this.ownerChatId);
+    const index = entries?.findIndex((entry) => entry.src === this.src) ?? -1;
+    const next = entries !== undefined && index >= 0 ? entries[index + 1] : undefined;
+    if (next === undefined) {
+      this.stop();
+      return;
+    }
+    this.play(next.src, {
+      kind: 'audio',
+      label: next.label,
+      ownerChatId: this.ownerChatId,
+    });
+  }
+
   /** Clear the whole channel; this is what makes the widget disappear. */
   stop(): void {
     this.kind = null;
@@ -81,6 +138,7 @@ export class PlaybackStore {
     this.position = 0;
     this.duration = 0;
     this.playing = false;
+    this.#queues.clear();
   }
 }
 

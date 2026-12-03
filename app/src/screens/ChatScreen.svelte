@@ -8,6 +8,7 @@
   import { onMount } from 'svelte';
 
   import { connection } from '../stores/connection.svelte';
+  import { playback, type PlaybackQueueEntry } from '../stores/playback.svelte';
   import PlaybackWidget from '../components/PlaybackWidget.svelte';
   import { ChatState } from './chat/state.svelte';
   import ThreadSidebar from './chat/ThreadSidebar.svelte';
@@ -20,6 +21,7 @@
   import { formatToolArgs } from './chat/toolArgs';
   import { lightbox } from './chat/lightbox.svelte';
   import { parseLightboxDeepLink, parseLightboxThread } from './chat/media';
+  import { audioTracksInMessageOrder } from './chat/audioQueue';
 
   const chat = new ChatState();
 
@@ -144,6 +146,34 @@
     lastThreadId = threadId;
 
     if (ownSend || switched || pinned) conversation.scrollTop = conversation.scrollHeight;
+  });
+
+  // --- Message copy context menu (roadmap item 6, Copy / Copy as Markdown) ---
+  // Audio auto-advance queue (global playback): the ordered audio list of
+  // the open thread, registered with the playback store. The store advances
+  // to the next track on a natural audio end; a video never queues. The
+  // registration re-runs when the messages (or their attachments) change and
+  // when the channel clears (a stop() wipes the queue state), so the open
+  // thread's list stays current. Resolutions are per-path cached in the
+  // state, so the re-runs cost no extra command round trips. A stale run (a
+  // thread switch or a newer registration while one is in flight) is
+  // dropped by token.
+  let queueToken = 0;
+  $effect(() => {
+    const chatId = chat.threadId;
+    const tracks = audioTracksInMessageOrder(chat.messages);
+    void playback.src;
+    if (chatId === '') return;
+    const token = ++queueToken;
+    void (async () => {
+      const entries: PlaybackQueueEntry[] = [];
+      for (const view of tracks) {
+        const uri = view.source === 'url' ? view.payload : await chat.assetUri(view.payload);
+        if (token !== queueToken) return;
+        if (uri !== null) entries.push({ src: uri, label: view.filename });
+      }
+      playback.setQueue(chatId, entries);
+    })();
   });
 
   // --- Message copy context menu (roadmap item 6, Copy / Copy as Markdown) ---

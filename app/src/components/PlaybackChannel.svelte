@@ -37,7 +37,9 @@
   }
 
   function onEnded(): void {
-    playback.stop();
+    // The store decides: an audio track advances to the next queued track
+    // of its chat, everything else (and a queue-less audio) stops.
+    playback.handleEnded();
   }
 
   function release(el: HTMLMediaElement): void {

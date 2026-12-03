@@ -184,6 +184,44 @@ describe('playback channel element', () => {
     expect(pauseSpy).toHaveBeenCalled();
   });
 
+  it('advances the element to the next queued audio on a natural end', () => {
+    instance = mount(PlaybackChannel, { target: target() });
+    const audio = audioEl();
+    const playSpy = vi.spyOn(audio, 'play').mockImplementation(() => Promise.resolve());
+    const NEXT_URI = 'asset://localhost/next';
+    playback.play(AUDIO_URI, { kind: 'audio', label: 'voice.ogg', ownerChatId: 't-1' });
+    playback.setQueue('t-1', [
+      { src: AUDIO_URI, label: 'voice.ogg' },
+      { src: NEXT_URI, label: 'next.ogg' },
+    ]);
+    flushSync();
+    expect(playSpy).toHaveBeenCalledTimes(1);
+
+    fire(audio, 'ended');
+    flushSync();
+
+    expect(playback.src).toBe(NEXT_URI);
+    expect(playback.label).toBe('next.ogg');
+    expect(playback.position).toBe(0);
+    expect(audio.getAttribute('src')).toBe(NEXT_URI);
+    expect(playSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops instead of advancing a finished video, queue or not', () => {
+    instance = mount(PlaybackChannel, { target: target() });
+    const video = videoEl();
+    vi.spyOn(video, 'play').mockImplementation(() => Promise.resolve());
+    playback.play(VIDEO_URI, { kind: 'video', label: 'clip.mp4', ownerChatId: 't-1' });
+    playback.setQueue('t-1', [{ src: AUDIO_URI, label: 'voice.ogg' }]);
+    flushSync();
+
+    fire(video, 'ended');
+    flushSync();
+
+    expect(playback.kind).toBeNull();
+    expect(playback.src).toBe('');
+  });
+
   it('stops the previous element when the kind switches from audio to video', () => {
     instance = mount(PlaybackChannel, { target: target() });
     const audio = audioEl();
