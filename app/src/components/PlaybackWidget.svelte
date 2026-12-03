@@ -94,15 +94,14 @@
 {/if}
 
 <style>
+  /* No card of its own: the widget dissolves into the titlebar, which
+     already paints --bg-app and the bottom border. Zero vertical padding
+     keeps the whole thing inside the topbar row. */
   .pb-widget {
     display: flex;
     align-items: center;
     gap: var(--sp-2);
     max-width: 340px;
-    padding: 3px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
-    background: var(--bg-panel);
   }
 
   .pb-btn {
@@ -110,18 +109,18 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
     border: none;
     border-radius: var(--r-sm);
     background: none;
-    color: var(--text-secondary);
+    color: var(--text-faint);
     cursor: pointer;
   }
 
   .pb-btn:hover {
     background: var(--bg-elevated);
-    color: var(--text-primary);
+    color: var(--text-secondary);
   }
 
   .pb-stop:hover {
@@ -131,13 +130,14 @@
   .pb-info {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 1px;
     flex: 1;
     min-width: 0;
   }
 
   .pb-label {
     font-size: var(--fs-xs);
+    line-height: 1.2;
     color: var(--text-muted);
     white-space: nowrap;
     overflow: hidden;
@@ -158,15 +158,55 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* Thin hairline track with a small round thumb instead of the default
+     pill; both engines are styled because the app runs in WebKit (Tauri)
+     and the tests may snapshot Mozilla-compatible rules too. */
   .pb-seek {
     width: 110px;
-    height: 4px;
+    height: 10px;
     appearance: none;
     -webkit-appearance: none;
-    border-radius: 2px;
-    background: var(--bg-elevated);
+    background: none;
     outline: none;
     cursor: pointer;
-    accent-color: var(--accent);
+  }
+
+  .pb-seek::-webkit-slider-runnable-track {
+    height: 3px;
+    border-radius: 2px;
+    background: var(--border-strong);
+  }
+
+  .pb-seek::-webkit-slider-thumb {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 9px;
+    height: 9px;
+    margin-top: -3px;
+    border: none;
+    border-radius: 50%;
+    background: var(--text-secondary);
+  }
+
+  .pb-seek:hover::-webkit-slider-thumb {
+    background: var(--accent-text);
+  }
+
+  .pb-seek::-moz-range-track {
+    height: 3px;
+    border-radius: 2px;
+    background: var(--border-strong);
+  }
+
+  .pb-seek::-moz-range-thumb {
+    width: 9px;
+    height: 9px;
+    border: none;
+    border-radius: 50%;
+    background: var(--text-secondary);
+  }
+
+  .pb-seek:hover::-moz-range-thumb {
+    background: var(--accent-text);
   }
 </style>
