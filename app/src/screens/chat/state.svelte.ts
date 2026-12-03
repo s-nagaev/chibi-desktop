@@ -1349,7 +1349,16 @@ export class ChatState {
     model?: string;
     thoughts?: string;
   }): void {
-    if (event.threadId !== undefined && event.threadId !== this.threadId) {
+    if (event.threadId === undefined) {
+      // An untagged background frame names no thread: neither the live-turn
+      // registry (keyed by id) nor any other client state can identify the
+      // originating turn. Writing the answer into the open thread would
+      // plant thread A's response in whatever thread B the user has since
+      // switched to, so the frame is dropped for snapshot purposes instead.
+      console.warn('[chat] background message without a thread id: origin unknown, dropped');
+      return;
+    }
+    if (event.threadId !== this.threadId) {
       // A background continuation completed while its thread was not focused:
       // park the answer on that thread's live turn and persist it there (Bug
       // C). Without this the frame is dropped outright: the answer never

@@ -2661,3 +2661,62 @@ describe('Prompt dispatch pinned across a mid-save switch', () => {
     expect(state.inFlight).toBe(false);
   });
 });
+
+describe('Background message without a thread id', () => {
+  it('does not write an untagged background answer into the open thread', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'Alpha', createdAt: 1, messages: [],
+    });
+    store.set('thread-b', {
+      id: 'thread-b', title: 'Beta', createdAt: 2, messages: [],
+    });
+    mock().respond('send_request', { requestId: 'r-bg' }).respond('get_cwd', undefined);
+
+    // A live turn runs on A: send, then move the view to B while it runs.
+    const send = state.sendUserMessage('hello');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://delta', { requestId: 'r-bg', threadId: threadA, text: 'Hel' });
+    flushSync();
+    await state.openThread('thread-b');
+    expect(state.threadId).toBe('thread-b');
+    expect(state.messages).toHaveLength(0);
+
+    // An untagged background frame arrives (no thread id): the origin cannot
+    // be identified, so it must not land in whatever thread is open.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mock().emit('backend://message', { content: 'stray answer' });
+      flushSync();
+
+      expect(state.messages).toHaveLength(0);
+      const savedB = store.get('thread-b');
+      expect(savedB?.messages ?? []).toHaveLength(0);
+      // The drop is diagnosable, not silent.
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+
+    // The tagged path is unchanged: A's real answer still lands on A.
+    mock().emit('backend://result', {
+      requestId: 'r-bg',
+      threadId: threadA,
+      content: 'Hello, world.',
+    });
+    await send;
+    await vi.waitFor(() => {
+      const savedA = store.get(threadA);
+      expect(savedA?.messages.map((m) => m.content)).toEqual(['hello', 'Hello, world.']);
+    });
+    await state.openThread(threadA);
+    expect(state.messages.map((m) => [m.role, m.content, m.streaming])).toEqual([
+      ['user', 'hello', false],
+      ['assistant', 'Hello, world.', false],
+    ]);
+    expect(state.inFlight).toBe(false);
+  });
+});
