@@ -162,6 +162,10 @@
   const audioMax = $derived(
     active && shownDuration > 0 ? shownDuration : Math.max(shownPosition, 1),
   );
+  /** Fill percent for the compact slider's `--att-fill` custom property. */
+  const audioFill = $derived(
+    audioMax > 0 ? Math.min(100, Math.max(0, (shownPosition / audioMax) * 100)) : 0,
+  );
   /** Video progress fill percent for the thin store-driven bar. */
   const videoFill = $derived(
     active && shownDuration > 0 ? Math.min(100, (shownPosition / shownDuration) * 100) : 0,
@@ -314,6 +318,7 @@
         <input
           type="range"
           class="att-progress"
+          style="--att-fill: {audioFill}%"
           min="0"
           max={audioMax}
           step="0.1"
@@ -718,12 +723,67 @@
     text-overflow: ellipsis;
   }
 
+  /* Compact seek slider (mockup variant 2): 4px rounded rail, 10px round
+     thumb, constant 18px hit area. The element stays a plain `<input
+     type="range">`; both engines are styled because the app runs in WebKit
+     (Tauri) and tests may snapshot Mozilla-compatible rules too. WebKit has
+     no native paint for the played range once `appearance` is dropped, so
+     the fill is a gradient clipped to the `--att-fill` custom property;
+     Firefox uses the native `::-moz-range-progress` instead. */
   .att-progress {
+    appearance: none;
+    -webkit-appearance: none;
     width: 100%;
-    height: 12px;
+    height: 18px;
     margin: 0;
-    accent-color: var(--accent);
+    background: none;
+    outline: none;
     cursor: pointer;
+  }
+
+  .att-progress::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(
+      to right,
+      var(--accent) 0,
+      var(--accent) var(--att-fill, 0%),
+      var(--border-strong) var(--att-fill, 0%),
+      var(--border-strong) 100%
+    );
+  }
+
+  .att-progress::-webkit-slider-thumb {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 10px;
+    height: 10px;
+    margin-top: -3px;
+    border: none;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+  }
+
+  .att-progress::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--border-strong);
+  }
+
+  .att-progress::-moz-range-progress {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .att-progress::-moz-range-thumb {
+    width: 10px;
+    height: 10px;
+    border: none;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
   }
 
   .att-progress:disabled {
