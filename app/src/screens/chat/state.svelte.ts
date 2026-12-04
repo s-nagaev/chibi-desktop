@@ -187,6 +187,56 @@ function newId(): string {
 }
 
 /**
+ * Merge retained live rows into a stored snapshot without inverting the
+ * order. The stash holds the live list (arrival order); the snapshot holds
+ * everything that was settled at the last save, so rows that streamed then
+ * are missing from it. A tail append (the old `openThread` merge and the old
+ * `persistBackgroundTurn` Map merge) dropped such a row below every later
+ * message, on screen and, in the background path, on disk.
+ *
+ * Id-anchored and cursor-based, never `createdAt`-anchored: same-millisecond
+ * `Date.now()` ties and legacy `createdAt: 0` serde defaults make timestamps
+ * unusable for ordering. Known stash ids only advance the cursor; an unknown
+ * id is inserted right after its live predecessor; a stash with no known ids
+ * rides the tail; duplicate stash ids cannot double-insert.
+ */
+export function mergeStash<T extends { id: string }>(snapshot: T[], stash: readonly T[]): T[] {
+  const out = snapshot.slice();
+  const known = new Map(out.map((m, i) => [m.id, i] as const));
+  const placed = new Set<string>();
+  // Index in `out` of the last stash row the snapshot already holds; -1
+  // while no stash row is known yet.
+  let cursor = -1;
+  for (const message of stash) {
+    const idx = known.get(message.id);
+    if (idx !== undefined) {
+      cursor = Math.max(cursor, idx);
+      continue;
+    }
+    if (placed.has(message.id)) continue;
+    placed.add(message.id);
+    if (cursor < 0) {
+      // Nothing in the snapshot anchors this row: a whole-new stash is a
+      // turn that started after the last save, so it appends at the tail.
+      out.push(message);
+      cursor = out.length - 1;
+    } else {
+      cursor += 1;
+      out.splice(cursor, 0, message);
+      // The splice shifted every snapshot row at or after the insertion
+      // point; without this re-index a later known id would resolve to a
+      // stale (too small) index and pull the cursor backwards, letting the
+      // next unknown row land before a known row that follows it in the
+      // stash ([p1, bg1] + [p1, A1, bg1, bg2] would yield [p1, A1, bg2, bg1]).
+      for (const [shiftId, i] of known) {
+        if (i >= cursor) known.set(shiftId, i + 1);
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Client-side bound for the fork outcome wait (the frontend mirror of the
  * bridge's per-request deadlines, e.g. `MODELS_ANSWER_TIMEOUT`): a backend
  * that accepts `fork_thread` and never answers must release `forking` and
@@ -344,6 +394,17 @@ export class ChatState {
   /** Correlation cap (requests whose tool events can still be reattached). */
   private static readonly REQUEST_MESSAGE_LIMIT = 200;
   /**
+   * Requests the pre-send reset superseded and whose terminal frame has not
+   * landed yet. Membership is the recovery gate for their late frames: the
+   * placeholder settled as superseded, and deltas/results/errors still route
+   * into it through `requestMessages` instead of parking in the orphan maps.
+   * Cleared when the late terminal frame settles the message. Bounded FIFO:
+   * a superseded request whose frames never come drops at the cap.
+   */
+  private supersededRequests = new Set<string>();
+  /** Supersede cap (requests whose late frames can still recover). */
+  private static readonly SUPERSEDED_LIMIT = 200;
+  /**
    * Live turns retained across chat switches, keyed by thread id (see
    * `LiveTurn`). Owned by `retainLiveTurn` / `openThread` /
    * `persistBackgroundTurn`. Plain bookkeeping: the reactive projection the
@@ -441,6 +502,11 @@ export class ChatState {
   /** Number of requests awaiting a terminal frame (also a test seam). */
   get pendingCount(): number {
     return this.pending.size;
+  }
+
+  /** Number of orphan delta stashes still parked (also a test seam). */
+  get orphanDeltaCount(): number {
+    return this.orphanDeltas.size;
   }
 
   /** The open thread's panel rows (read-only view for components and tests). */
@@ -578,13 +644,13 @@ export class ChatState {
     }));
     // A turn that ran (or is still running) while this thread was in the
     // background carries messages the snapshot has never seen: splice them
-    // back in, in arrival order, before the view adopts the list.
+    // back in right after their live predecessors, before the view adopts
+    // the list (a tail append would drop a row that streamed at the
+    // switch-time save below every later message).
     const retained = this.liveTurns.get(id);
+    let merged = rehydrated;
     if (retained) {
-      const known = new Set(rehydrated.map((m) => m.id));
-      for (const message of retained.messages) {
-        if (!known.has(message.id)) rehydrated.push(message);
-      }
+      merged = mergeStash(rehydrated, retained.messages);
       this.liveTurns.delete(id);
       // The stash is consumed: the thread is open now, its status comes from
       // the live message list (the streaming flag rides the messages).
@@ -592,7 +658,7 @@ export class ChatState {
     }
     this.threadId = stored.id;
     this.threadCreatedAt = stored.createdAt ?? Date.now();
-    this.messages = rehydrated;
+    this.messages = merged;
     this.model = stored.lastModel ?? undefined;
     this.cwd = null;
     // The stored title is the persisted view of the override (the getter
@@ -1201,11 +1267,128 @@ export class ChatState {
     for (const [requestId, entry] of [...this.pending]) {
       if (entry.threadId !== threadId) continue;
       this.pending.delete(requestId);
-      this.orphanDeltas.delete(requestId);
-      this.orphanToolEvents.delete(requestId);
-      this.orphanAttachments.delete(requestId);
+      this.settleSuperseded(requestId, entry);
     }
     this.syncInFlight();
+  }
+
+  /**
+   * Settle a request the newer send superseded instead of orphaning it. The
+   * backend never saw a cancel: it keeps computing and its terminal frame
+   * still arrives. The placeholder therefore settles right here (no spinner
+   * forever, the snapshot can carry it) with a visible superseded marker,
+   * whatever already streamed stays in the bubble, and the correlation in
+   * `requestMessages` (recorded at the ack) routes the late frames back into
+   * the same message (`applyLateDelta` / `settleLateTerminal`) instead of
+   * parking them in the orphan maps forever. The turn's stash placement is
+   * untouched: settlement mutates whichever structure holds the message, so
+   * a turn parked in `liveTurns` by a chat switch settles there and reaches
+   * disk through the regular background-turn persistence.
+   */
+  private settleSuperseded(requestId: string, entry: PendingEntry): void {
+    const retained = this.liveTurns.get(entry.threadId);
+    const message =
+      this.messages.find((m) => m.id === entry.messageId) ??
+      retained?.messages.find((m) => m.id === entry.messageId);
+    // Drop the orphan state either way: without a placeholder the late
+    // frames recover through the correlation, parking would only leak.
+    const parked = this.orphanDeltas.get(requestId);
+    const parkedTools = this.orphanToolEvents.get(requestId);
+    const parkedAttachments = this.orphanAttachments.get(requestId);
+    this.orphanDeltas.delete(requestId);
+    this.orphanToolEvents.delete(requestId);
+    this.orphanAttachments.delete(requestId);
+    if (!message) return;
+    // Whatever streamed before the supersede stays visible in the bubble.
+    if (parked) message.content += parked.join('');
+    if (parkedTools) {
+      for (const event of parkedTools) this.applyToolEvent(message, event);
+    }
+    if (parkedAttachments) this.attachViews(message, parkedAttachments);
+    message.streaming = false;
+    message.error = { code: 'superseded', message: 'Superseded by a newer prompt' };
+    this.markSuperseded(requestId);
+  }
+
+  /** Record a superseded request, evicting the oldest at the cap. */
+  private markSuperseded(requestId: string): void {
+    this.supersededRequests.add(requestId);
+    while (this.supersededRequests.size > ChatState.SUPERSEDED_LIMIT) {
+      const oldest = this.supersededRequests.values().next().value;
+      if (oldest === undefined) break;
+      this.supersededRequests.delete(oldest);
+    }
+  }
+
+  /**
+   * The message a settled request still owns, resolved through the retained
+   * request correlation (`requestMessages`). Only a superseded request
+   * recovers late frames: a message whose terminal frame was processed
+   * normally has no supersede record, and a lagged frame behind it must not
+   * append onto (or overwrite) the authoritative answer. The gate rides the
+   * in-memory supersede record, so it survives a chat switch: the
+   * rehydrated placeholder keeps its id and the correlation outlives the
+   * switch (the session-only error marker on the message does not).
+   */
+  private supersededMessage(requestId: string, threadId: string): ChatMessage | null {
+    if (!this.supersededRequests.has(requestId)) return null;
+    const messageId = this.requestMessages.get(requestId);
+    if (messageId === undefined) return null;
+    const retained = this.liveTurns.get(threadId);
+    const message =
+      this.messages.find((m) => m.id === messageId) ??
+      retained?.messages.find((m) => m.id === messageId);
+    return message ?? null;
+  }
+
+  /**
+   * Route a delta of a superseded request into its settled placeholder
+   * (returns false when the delta does not recover, leaving the ack-race
+   * parking in charge). The streaming answer keeps filling the bubble until
+   * the late terminal frame replaces the partial with the authoritative
+   * content and clears the marker.
+   */
+  private applyLateDelta(event: { requestId: string; threadId: string; text: string }): boolean {
+    const message = this.supersededMessage(event.requestId, event.threadId);
+    if (!message) return false;
+    message.content += event.text;
+    return true;
+  }
+
+  /**
+   * Terminal frame (`result`/`error`) for a request without a pending entry:
+   * it either settled earlier (the regular path ran) or was superseded. A
+   * superseded placeholder carries the marker: fill it with the authoritative
+   * outcome and clear the marker, so the computed answer is not silently
+   * discarded. Returns false when nothing recovers (unknown correlation, no
+   * marker), leaving the frame unhandled exactly like before.
+   */
+  private settleLateTerminal(
+    requestId: string,
+    threadId: string,
+    apply: (message: ChatMessage) => void,
+  ): boolean {
+    const message = this.supersededMessage(requestId, threadId);
+    if (!message) return false;
+    apply(message);
+    message.streaming = false;
+    message.error = undefined;
+    // The late terminal frame retires the supersede record and whatever
+    // still races the request.
+    this.supersededRequests.delete(requestId);
+    this.orphanDeltas.delete(requestId);
+    this.orphanToolEvents.delete(requestId);
+    this.orphanAttachments.delete(requestId);
+    if (threadId === this.threadId) {
+      void this.save();
+    } else {
+      const retained = this.liveTurns.get(threadId);
+      if (retained) {
+        this.markBackgroundStreaming(threadId, retained.messages.some((m) => m.streaming));
+        void this.persistBackgroundTurn(threadId);
+      }
+    }
+    return true;
   }
 
   /**
@@ -1224,15 +1407,21 @@ export class ChatState {
       const stored = await threads.load(threadId);
       // Opened meanwhile: the regular save owns the snapshot now.
       if (this.threadId === threadId) return;
-      // The retained copies are the live truth for their turns: overlay them
-      // onto the stored list by id, so a late tool-call outcome that landed
-      // after the previous save replaces the stale stored entry, while new
-      // messages append in arrival order.
-      const merged = new Map(stored.messages.map((m) => [m.id, m]));
-      for (const m of finished) merged.set(m.id, this.toStoredMessage(m));
+      // The retained copies are the live truth for their turns: overlay
+      // them onto the stored list by id, so a late tool-call outcome that
+      // landed after the previous save replaces the stale stored entry,
+      // then let the merge splice the rows the snapshot has never seen
+      // right after their live predecessors (the full live list is the
+      // stash: the known rows anchor the cursor, the unknown ones move).
+      // The old Map merge tail-appended new rows, which wrote an inverted
+      // order to disk whenever the snapshot missed an earlier streaming
+      // placeholder.
+      const finishedStored = finished.map((m) => this.toStoredMessage(m));
+      const overlay = new Map(finishedStored.map((m) => [m.id, m] as const));
+      const snapshot = stored.messages.map((m) => overlay.get(m.id) ?? m);
       await threads.save({
         ...stored,
-        messages: [...merged.values()],
+        messages: mergeStash(snapshot, finishedStored),
         updatedAt: Date.now(),
       });
       // A re-switch replaced the stash with a fresh record: leave that one.
@@ -1256,6 +1445,10 @@ export class ChatState {
   private onDelta(event: { requestId: string; threadId: string; text: string }): void {
     const found = this.entry(event.requestId);
     if (!found) {
+      // A superseded request keeps streaming (no cancel was sent): recover
+      // the delta into its settled placeholder through the retained
+      // correlation instead of parking it forever.
+      if (this.applyLateDelta(event)) return;
       // Unknown traffic from another thread is not ours to keep; only the
       // open thread's racing deltas are parked for the ack flush.
       if (event.threadId !== this.threadId) return;
@@ -1276,7 +1469,21 @@ export class ChatState {
     thoughts?: string;
   }): void {
     const found = this.entry(event.requestId);
-    if (!found) return;
+    if (!found) {
+      // No pending entry: a superseded request's late answer recovers into
+      // its settled placeholder; anything else was already settled and stays
+      // untouched.
+      this.settleLateTerminal(event.requestId, event.threadId, (message) => {
+        message.content = event.content;
+        message.model = event.model;
+        // Terminal-only: thoughts never stream, they arrive whole with the
+        // result.
+        message.thoughts = event.thoughts;
+        // The superseded turn is an older one: its model never touches the
+        // open thread's selector and its usage never feeds the meter.
+      });
+      return;
+    }
     const { entry, message } = found;
     message.content = event.content;
     message.model = event.model;
@@ -1325,7 +1532,15 @@ export class ChatState {
     message: string;
   }): void {
     const found = this.entry(event.requestId);
-    if (!found) return;
+    if (!found) {
+      // No pending entry: a superseded request's late failure settles its
+      // placeholder with the real error (the marker goes); anything else was
+      // already settled and stays untouched.
+      this.settleLateTerminal(event.requestId, event.threadId, (message) => {
+        message.error = { code: event.code, message: event.message };
+      });
+      return;
+    }
     const { entry, message } = found;
     message.error = { code: event.code, message: event.message };
     message.streaming = false;
@@ -1942,6 +2157,9 @@ export class ChatState {
     this.orphanDeltas.clear();
     this.orphanToolEvents.clear();
     this.orphanAttachments.clear();
+    // A new connection means a fresh backend process: no superseded request
+    // will ever deliver its late terminal frame anymore.
+    this.supersededRequests.clear();
     this.lostCount = openCount;
     this.lostPrompt = openPrompt;
     this.syncInFlight();

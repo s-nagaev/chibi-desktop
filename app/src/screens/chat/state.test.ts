@@ -7,7 +7,7 @@ import type { AgentEventEvent, StoredThread, ThreadMeta, ToolEventEvent } from '
 import { errors } from '../../stores/errors.svelte';
 import { threads } from '../../stores/threads.svelte';
 import { groupThreadsByAge } from '../../stores/groupThreads';
-import { ChatState } from './state.svelte';
+import { ChatState, mergeStash } from './state.svelte';
 
 const mock = () => transport as MockTransport;
 
@@ -2718,5 +2718,327 @@ describe('Background message without a thread id', () => {
       ['assistant', 'Hello, world.', false],
     ]);
     expect(state.inFlight).toBe(false);
+  });
+});
+
+describe('Superseded turns settle instead of orphaning', () => {
+  /** Common wiring: two scripted request ids and a second thread to switch to. */
+  function scriptSupersede(): {
+    state: ChatState;
+    threadA: string;
+    store: Map<string, StoredThread>;
+  } {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    let sendSeq = 0;
+    mock().respondWith('send_request', () => ({ requestId: `r-${++sendSeq}` }));
+    return { state, threadA, store };
+  }
+
+  it('keeps the final message order when the second prompt supersedes a streaming answer', async () => {
+    const { state, threadA } = scriptSupersede();
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    // Second prompt while the first answer still streams: supersedes r-1.
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+
+    // Switch away and back while the second answer still streams.
+    await state.openThread('thread-b');
+    await state.openThread(threadA);
+
+    // The late answers land in their own placeholders.
+    mock().emit('backend://result', { requestId: 'r-1', threadId: threadA, content: 'first answer' });
+    mock().emit('backend://result', { requestId: 'r-2', threadId: threadA, content: 'second answer' });
+    flushSync();
+    expect(state.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', 'p1'],
+      ['assistant', 'first answer'],
+      ['user', 'p2'],
+      ['assistant', 'second answer'],
+    ]);
+    expect(state.messages.every((m) => !m.streaming)).toBe(true);
+    // The supersede marker retires once the authoritative answer lands.
+    expect(state.messages[1].error).toBeUndefined();
+    expect(state.messages[3].error).toBeUndefined();
+  });
+
+  it('recovers the superseded answer through the retained correlation, deltas and result included', async () => {
+    const { state, threadA } = scriptSupersede();
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'Hel' });
+    flushSync();
+    expect(state.messages[1].content).toBe('Hel');
+
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+    flushSync();
+    // Settled at supersede: the streamed partial stays in the bubble, the
+    // spinner stops and the marker names the reason.
+    expect(state.messages[1].streaming).toBe(false);
+    expect(state.messages[1].content).toBe('Hel');
+    expect(state.messages[1].error?.code).toBe('superseded');
+
+    // r-1 keeps streaming backend-side: the deltas follow the correlation.
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'lo' });
+    flushSync();
+    expect(state.messages[1].content).toBe('Hello');
+    expect(state.orphanDeltaCount).toBe(0);
+
+    // The terminal frame replaces the partial with the authoritative answer.
+    mock().emit('backend://result', { requestId: 'r-1', threadId: threadA, content: 'Hello, world.' });
+    flushSync();
+    expect(state.messages[1].content).toBe('Hello, world.');
+    expect(state.messages[1].streaming).toBe(false);
+    expect(state.messages[1].error).toBeUndefined();
+    expect(state.orphanDeltaCount).toBe(0);
+
+    // The recovered answer survives a switch away and back.
+    await state.openThread('thread-b');
+    await state.openThread(threadA);
+    mock().emit('backend://result', { requestId: 'r-2', threadId: threadA, content: 'second answer' });
+    flushSync();
+    expect(state.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', 'p1'],
+      ['assistant', 'Hello, world.'],
+      ['user', 'p2'],
+      ['assistant', 'second answer'],
+    ]);
+  });
+
+  it('persists the superseded turn with the second prompt and parks no orphan deltas', async () => {
+    const { state, threadA, store } = scriptSupersede();
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'Hel' });
+    flushSync();
+
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+    // More r-1 deltas arrive after the supersede: they must not park.
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'lo' });
+    flushSync();
+
+    expect(state.messages[1].streaming).toBe(false);
+    // The late delta recovers into the placeholder instead of parking.
+    expect(state.messages[1].content).toBe('Hello');
+    expect(state.orphanDeltaCount).toBe(0);
+    // The snapshot after the second send carries the settled turn: the
+    // superseded answer is no longer filtered out as a stuck placeholder.
+    await vi.waitFor(() => {
+      const stored = store.get(threadA);
+      expect(stored?.messages.map((m) => m.content)).toEqual(['p1', 'Hel', 'p2']);
+    });
+  });
+});
+
+
+describe('Order-preserving stash merge', () => {
+  it('merges unknown rows that straddle a known row in live stash order', () => {
+    // The reviewer-cited shape, as a direct unit test (the harness cannot
+    // produce it end to end: every background frame saves itself, so a second
+    // unsaved background row never reaches the disk snapshot). The stored
+    // snapshot holds [p1, bg1] while the streaming placeholder A1 and the
+    // not-yet-persisted bg2 are missing from it, so the live stash is
+    // [p1, A1, bg1, bg2]. The splice shifts the stored rows after the
+    // insertion point: without the re-index, bg1's stale index (1) pulls the
+    // cursor backwards and bg2 lands before bg1, yielding [p1, A1, bg2, bg1].
+    expect(
+      mergeStash(
+        [
+          { id: 'p1', role: 'user', content: 'p1' },
+          { id: 'bg1', role: 'assistant', content: 'bg1' },
+        ],
+        [
+          { id: 'p1', role: 'user', content: 'p1' },
+          { id: 'A1', role: 'assistant', content: 'A1' },
+          { id: 'bg1', role: 'assistant', content: 'bg1' },
+          { id: 'bg2', role: 'assistant', content: 'bg2' },
+        ],
+      ).map((m) => m.id),
+    ).toEqual(['p1', 'A1', 'bg1', 'bg2']);
+
+    // Same failure shape without a streaming row: two unknown rows
+    // straddling a known one must keep their relative stash order.
+    expect(
+      mergeStash(
+        [
+          { id: 'u1', role: 'user', content: 'u1' },
+          { id: 'u2', role: 'user', content: 'u2' },
+        ],
+        [
+          { id: 'u1', role: 'user', content: 'u1' },
+          { id: 'a1', role: 'assistant', content: 'a1' },
+          { id: 'u2', role: 'user', content: 'u2' },
+          { id: 'a2', role: 'assistant', content: 'a2' },
+        ],
+      ).map((m) => m.id),
+    ).toEqual(['u1', 'a1', 'u2', 'a2']);
+  });
+
+  // These tests emit `backend://message` frames, which every ChatState left
+  // attached by an earlier test in this file also receives (states from
+  // finished tests are never detached, and a background frame makes each of
+  // them run its own load-merge-save against the currently scripted thread
+  // store). Their ghost rows only ever append at the tail, so the
+  // assertions below check the relative order of the rows this test owns
+  // (unique contents) instead of exact whole-snapshot equality. Each test
+  // detaches its own state at the end so it cannot haunt later tests.
+
+  /** Common wiring: one scripted request id, a second thread to switch to. */
+  function scriptSwitch(): {
+    state: ChatState;
+    detach: () => void;
+    threadA: string;
+    threadB: string;
+    store: Map<string, StoredThread>;
+  } {
+    const state = seededState();
+    const detach = state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    // A unique companion id: ghost states left attached by earlier tests in
+    // this file react to every `backend://message` frame. The scripted
+    // thread store answers any thread_load, so each ghost still loads this
+    // test's snapshot and still writes it back via thread_save (last writer
+    // wins; this test's own state, attached last, wins that race, and the
+    // residual ghost rows land at the tail). What the unique id prevents is
+    // the open-thread branch: a ghost whose own threadId equals a shared
+    // literal id would take the frame as its own open-thread message (push
+    // + save) and write its stale list over the snapshot.
+    const threadB = `switch-b-${Math.random().toString(36).slice(2, 10)}`;
+    store.set(threadB, { id: threadB, title: 'B', createdAt: 2, messages: [] });
+    mock().respond('send_request', { requestId: 'r-1' }).respond('get_cwd', undefined);
+    return { state, detach, threadA, threadB, store };
+  }
+
+  it('appends a whole-new-turn stash at the tail, never before the first stored row', async () => {
+    const state = seededState();
+    const detach = state.attach();
+    const { store } = scriptThreadStore();
+    const threadB = `tail-b-${Math.random().toString(36).slice(2, 10)}`;
+    store.set(threadB, {
+      id: threadB,
+      title: 'B',
+      createdAt: 2,
+      messages: [
+        { id: 'old-u', role: 'user', content: 'old q' },
+        { id: 'old-a', role: 'assistant', content: 'old a' },
+      ],
+    });
+
+    // A background continuation lands for the closed thread: the whole stash
+    // is new, nothing in it is known to the stored snapshot.
+    mock().emit('backend://message', { threadId: threadB, content: 'bg answer' });
+    await vi.waitFor(() => {
+      const rows = store.get(threadB)?.messages.map((m) => m.content) ?? [];
+      expect(rows[0]).toBe('old q');
+      expect(rows[1]).toBe('old a');
+      expect(rows.indexOf('bg answer')).toBeGreaterThan(1);
+    });
+
+    // Reopening keeps the same tail order in memory.
+    await state.openThread(threadB);
+    const rows = state.messages.map((m) => m.content);
+    expect(rows[0]).toBe('old q');
+    expect(rows[1]).toBe('old a');
+    expect(rows.indexOf('bg answer')).toBeGreaterThan(1);
+
+    detach();
+  });
+
+  it('keeps the streaming placeholder above later rows when a background turn persists', async () => {
+    const { state, detach, threadA, threadB, store } = scriptSwitch();
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'Hel' });
+    flushSync();
+
+    // Switch away mid-stream: the switch-time save filters the streaming
+    // placeholder out, so the disk snapshot is [p1] while the stash holds
+    // [U1, A1].
+    await state.openThread(threadB);
+
+    // An unrelated settled row of the same thread completes in the
+    // background and persists: the snapshot grows past [p1] with the
+    // placeholder still missing.
+    mock().emit('backend://message', { threadId: threadA, content: 'bg answer' });
+    await vi.waitFor(() => {
+      const rows = store.get(threadA)?.messages.map((m) => m.content) ?? [];
+      expect(rows[0]).toBe('p1');
+      expect(rows).toContain('bg answer');
+    });
+
+    // Now the placeholder settles: its disk row must splice back between its
+    // user message and the later background row, not tail-append below it.
+    mock().emit('backend://result', { requestId: 'r-1', threadId: threadA, content: 'Hello, world.' });
+    await send1;
+    await vi.waitFor(() => {
+      const rows = store.get(threadA)?.messages.map((m) => m.content) ?? [];
+      expect(rows[0]).toBe('p1');
+      expect(rows[1]).toBe('Hello, world.');
+      expect(rows.indexOf('bg answer')).toBeGreaterThan(1);
+    });
+
+    detach();
+  });
+
+  it('keeps the order when a background frame lands in the open thread mid-stream and the chat switches', async () => {
+    const { state, detach, threadA, threadB, store } = scriptSwitch();
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'Hel' });
+    flushSync();
+
+    // A tagged background (scheduler) frame lands in the open thread while
+    // the answer streams: it renders below the placeholder and saves that
+    // order (the placeholder itself is filtered out of the snapshot).
+    mock().emit('backend://message', { threadId: threadA, content: 'bg answer' });
+    flushSync();
+    expect(state.messages.map((m) => [m.role, m.content, m.streaming])).toEqual([
+      ['user', 'p1', false],
+      ['assistant', 'Hel', true],
+      ['assistant', 'bg answer', false],
+    ]);
+
+    // Switch away and back while the answer still streams: the reopen merge
+    // must splice the placeholder back between its user message and the
+    // background row instead of tail-appending it below.
+    await state.openThread(threadB);
+    await state.openThread(threadA);
+    expect(state.messages.map((m) => [m.role, m.content])[0]).toEqual(['user', 'p1']);
+    expect(state.messages[1]).toMatchObject({ role: 'assistant', content: 'Hel', streaming: true });
+    expect(
+      state.messages.map((m) => m.content).indexOf('bg answer'),
+    ).toBeGreaterThan(1);
+
+    mock().emit('backend://result', { requestId: 'r-1', threadId: threadA, content: 'Hello, world.' });
+    await send1;
+    flushSync();
+    expect(state.messages.map((m) => m.content)[1]).toBe('Hello, world.');
+    // The settled order persists to disk the same way.
+    await vi.waitFor(() => {
+      const rows = store.get(threadA)?.messages.map((m) => m.content) ?? [];
+      expect(rows[0]).toBe('p1');
+      expect(rows[1]).toBe('Hello, world.');
+      expect(rows.indexOf('bg answer')).toBeGreaterThan(1);
+    });
+
+    detach();
   });
 });
