@@ -2720,3 +2720,127 @@ describe('Background message without a thread id', () => {
     expect(state.inFlight).toBe(false);
   });
 });
+
+describe('Superseded turns settle instead of orphaning', () => {
+  /** Common wiring: two scripted request ids and a second thread to switch to. */
+  function scriptSupersede(): {
+    state: ChatState;
+    threadA: string;
+    store: Map<string, StoredThread>;
+  } {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    let sendSeq = 0;
+    mock().respondWith('send_request', () => ({ requestId: `r-${++sendSeq}` }));
+    return { state, threadA, store };
+  }
+
+  it('keeps the final message order when the second prompt supersedes a streaming answer', async () => {
+    const { state, threadA } = scriptSupersede();
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    // Second prompt while the first answer still streams: supersedes r-1.
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+
+    // Switch away and back while the second answer still streams.
+    await state.openThread('thread-b');
+    await state.openThread(threadA);
+
+    // The late answers land in their own placeholders.
+    mock().emit('backend://result', { requestId: 'r-1', threadId: threadA, content: 'first answer' });
+    mock().emit('backend://result', { requestId: 'r-2', threadId: threadA, content: 'second answer' });
+    flushSync();
+    expect(state.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', 'p1'],
+      ['assistant', 'first answer'],
+      ['user', 'p2'],
+      ['assistant', 'second answer'],
+    ]);
+    expect(state.messages.every((m) => !m.streaming)).toBe(true);
+    // The supersede marker retires once the authoritative answer lands.
+    expect(state.messages[1].error).toBeUndefined();
+    expect(state.messages[3].error).toBeUndefined();
+  });
+
+  it('recovers the superseded answer through the retained correlation, deltas and result included', async () => {
+    const { state, threadA } = scriptSupersede();
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'Hel' });
+    flushSync();
+    expect(state.messages[1].content).toBe('Hel');
+
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+    flushSync();
+    // Settled at supersede: the streamed partial stays in the bubble, the
+    // spinner stops and the marker names the reason.
+    expect(state.messages[1].streaming).toBe(false);
+    expect(state.messages[1].content).toBe('Hel');
+    expect(state.messages[1].error?.code).toBe('superseded');
+
+    // r-1 keeps streaming backend-side: the deltas follow the correlation.
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'lo' });
+    flushSync();
+    expect(state.messages[1].content).toBe('Hello');
+    expect(state.orphanDeltaCount).toBe(0);
+
+    // The terminal frame replaces the partial with the authoritative answer.
+    mock().emit('backend://result', { requestId: 'r-1', threadId: threadA, content: 'Hello, world.' });
+    flushSync();
+    expect(state.messages[1].content).toBe('Hello, world.');
+    expect(state.messages[1].streaming).toBe(false);
+    expect(state.messages[1].error).toBeUndefined();
+    expect(state.orphanDeltaCount).toBe(0);
+
+    // The recovered answer survives a switch away and back.
+    await state.openThread('thread-b');
+    await state.openThread(threadA);
+    mock().emit('backend://result', { requestId: 'r-2', threadId: threadA, content: 'second answer' });
+    flushSync();
+    expect(state.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', 'p1'],
+      ['assistant', 'Hello, world.'],
+      ['user', 'p2'],
+      ['assistant', 'second answer'],
+    ]);
+  });
+
+  it('persists the superseded turn with the second prompt and parks no orphan deltas', async () => {
+    const { state, threadA, store } = scriptSupersede();
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'Hel' });
+    flushSync();
+
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+    // More r-1 deltas arrive after the supersede: they must not park.
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'lo' });
+    flushSync();
+
+    expect(state.messages[1].streaming).toBe(false);
+    // The late delta recovers into the placeholder instead of parking.
+    expect(state.messages[1].content).toBe('Hello');
+    expect(state.orphanDeltaCount).toBe(0);
+    // The snapshot after the second send carries the settled turn: the
+    // superseded answer is no longer filtered out as a stuck placeholder.
+    await vi.waitFor(() => {
+      const stored = store.get(threadA);
+      expect(stored?.messages.map((m) => m.content)).toEqual(['p1', 'Hel', 'p2']);
+    });
+  });
+});
