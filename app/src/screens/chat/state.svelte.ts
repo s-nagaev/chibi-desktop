@@ -741,6 +741,15 @@ export class ChatState {
     }
     this.newThreadIfNeeded();
 
+    // Captured before the awaits (the same pinning as `rename`): a thread
+    // switch while the snapshot save or the dispatch round trip is in flight
+    // must not retarget the prompt to the newly open thread. The model rides
+    // the capture too: `openThread` restores the incoming thread's stored
+    // model, and dispatching the original thread's turn with it would run
+    // the wrong selection.
+    const id = this.threadId;
+    const model = this.model ?? null;
+
     this.messages.push(
       {
         id: newId(),
@@ -765,11 +774,16 @@ export class ChatState {
     // Keep the reactive proxy, not the raw literal: mutations must land on
     // the proxied instance the UI reads.
     const assistantRef = this.messages[this.messages.length - 1];
+    // Keep the turn's own array reference: if the user switches away while
+    // the save is in flight, the open view is rehydrated and these bubbles
+    // leave `this.messages`; the stale branch below stashes this array as
+    // the thread's live turn so the turn still renders on switch-back.
+    const turnMessages = this.messages;
     this.lostCount = 0;
     this.lostPrompt = null;
     // A new send supersedes this thread's earlier in-flight requests; other
     // threads' live turns are untouched.
-    this.dropThreadRequests(this.threadId);
+    this.dropThreadRequests(id);
     this.inFlight = true;
     await this.save();
 
@@ -777,15 +791,24 @@ export class ChatState {
     try {
       ack = await this.client.invoke('send_request', {
         prompt: text,
-        threadId: this.threadId,
+        threadId: id,
         // No selection keeps the backend default (the frame omits the field).
-        model: this.model ?? null,
+        model,
         attachments: attachments ?? null,
       });
     } catch (err) {
       assistantRef.streaming = false;
       const cmdError = asCmdError(err);
       assistantRef.error = cmdError ?? { code: 'send_failed', message: String(err) };
+      if (this.threadId !== id) {
+        // The dispatch failed and the user has already moved on: park the
+        // failed turn on its own thread (the stash survives via needsPersist)
+        // instead of snapshotting the newly open one.
+        this.liveTurns.set(id, { messages: turnMessages, needsPersist: true });
+        this.markBackgroundStreaming(id, false);
+        this.syncInFlight();
+        return false;
+      }
       this.inFlight = false;
       await this.save();
       return false;
@@ -796,7 +819,7 @@ export class ChatState {
       requestId: ack.requestId,
       messageId: assistantRef.id,
       prompt: text,
-      threadId: this.threadId,
+      threadId: id,
     });
     this.trackRequestMessage(ack.requestId, assistantRef.id);
     // Deltas that arrived before the ack resolve.
@@ -816,6 +839,17 @@ export class ChatState {
     if (earlyAttachments) {
       this.attachViews(assistantRef, earlyAttachments);
       this.orphanAttachments.delete(ack.requestId);
+    }
+    if (this.threadId !== id) {
+      // The user switched while the save or the dispatch round trip was in
+      // flight: the prompt still belongs to the thread it was typed into,
+      // and the ack targets it. Park the turn on that thread's live-turn
+      // stash (the same background flow a mid-stream switch takes): deltas
+      // resolve through the retained messages, the terminal frame persists
+      // via `persistBackgroundTurn`, and the sidebar flags the working row.
+      this.liveTurns.set(id, { messages: turnMessages, needsPersist: false });
+      this.markBackgroundStreaming(id, assistantRef.streaming);
+      this.syncInFlight();
     }
     return true;
   }
@@ -1315,7 +1349,16 @@ export class ChatState {
     model?: string;
     thoughts?: string;
   }): void {
-    if (event.threadId !== undefined && event.threadId !== this.threadId) {
+    if (event.threadId === undefined) {
+      // An untagged background frame names no thread: neither the live-turn
+      // registry (keyed by id) nor any other client state can identify the
+      // originating turn. Writing the answer into the open thread would
+      // plant thread A's response in whatever thread B the user has since
+      // switched to, so the frame is dropped for snapshot purposes instead.
+      console.warn('[chat] background message without a thread id: origin unknown, dropped');
+      return;
+    }
+    if (event.threadId !== this.threadId) {
       // A background continuation completed while its thread was not focused:
       // park the answer on that thread's live turn and persist it there (Bug
       // C). Without this the frame is dropped outright: the answer never
@@ -1811,6 +1854,14 @@ export class ChatState {
     } catch {
       return;
     }
+    // The staleness check ran before the await: a thread switch during the
+    // history round trip leaves `this.messages` holding the newly open
+    // thread's conversation, and pairing the fetched media into it (plus the
+    // snapshot save that follows) would land the original thread's
+    // attachments in the other thread's snapshot. Discard: recovery is
+    // open-thread-only (see `recoverAttachments`), so the original thread
+    // re-runs the merge on its next open or reconnect.
+    if (this.threadId !== threadId) return;
     if (entries.length === 0) return;
     // A still-streaming assistant message has no backend counterpart yet;
     // pairing walks only the settled ones.

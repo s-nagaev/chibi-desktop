@@ -2581,3 +2581,142 @@ describe('Subagent-only activity and background continuation answers', () => {
     expect(state.messages[1].streaming).toBe(false);
   });
 });
+
+describe('Prompt dispatch pinned across a mid-save switch', () => {
+  it('dispatches the prompt to the thread it was typed into, not the newly open one', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'Alpha', createdAt: 1, messages: [],
+    });
+    store.set('thread-b', {
+      id: 'thread-b', title: 'Beta', createdAt: 2, messages: [],
+    });
+
+    // Hold the snapshot save reply: the switch must land while it is in
+    // flight (the exact window where `this.threadId` used to be read again).
+    let releaseSave: (value: ThreadMeta) => void = () => {};
+    const saveGate = new Promise<ThreadMeta>((resolve) => {
+      releaseSave = resolve;
+    });
+    mock()
+      .respondWith('thread_save', (args) => {
+        const thread = (args as { thread: StoredThread }).thread;
+        store.set(thread.id, jsonClone(thread));
+        return saveGate;
+      })
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        const stored = store.get(id);
+        if (!stored) throw Object.assign(new Error('not found'), { code: 'not_found' });
+        return jsonClone(stored);
+      })
+      .respond('send_request', { requestId: 'r-mid' })
+      .respond('get_cwd', undefined);
+
+    // The user picked a model for A before sending: the dispatch must carry
+    // it, never the incoming thread's (restored, different) selection.
+    state.model = 'model-a';
+
+    const send = state.sendUserMessage('go');
+    // The save is in flight: switch to B before releasing it.
+    await state.openThread('thread-b');
+    expect(state.threadId).toBe('thread-b');
+    releaseSave({ id: threadA, title: 'Alpha', createdAt: 1, updatedAt: 2, messageCount: 2 });
+
+    const accepted = await send;
+    expect(accepted).toBe(true);
+
+    // The dispatch went to A: the captured id and model, never B's state.
+    const invoke = mock()
+      .invocations.filter((i) => i.cmd === 'send_request')
+      .pop();
+    expect(invoke?.args).toMatchObject({ prompt: 'go', threadId: threadA, model: 'model-a' });
+    // One correlation stays live (on A, proven by the background persistence
+    // below: `persistBackgroundTurn` only runs for a non-open thread's
+    // entry), and B's view is not flagged in flight.
+    expect(state.pendingCount).toBe(1);
+    expect(state.inFlight).toBe(false);
+
+    // The turn finished while A stayed in the background: the answer is
+    // persisted on A (the background flow), not lost with the rehydrated view.
+    mock().emit('backend://result', {
+      requestId: 'r-mid',
+      threadId: threadA,
+      content: 'answered on A',
+    });
+    await vi.waitFor(() => {
+      const storedA = store.get(threadA);
+      expect(storedA?.messages.map((m) => m.content)).toEqual(['go', 'answered on A']);
+    });
+
+    // Back to A: the turn renders like any other completed one.
+    await state.openThread(threadA);
+    expect(state.messages.map((m) => [m.role, m.content, m.streaming])).toEqual([
+      ['user', 'go', false],
+      ['assistant', 'answered on A', false],
+    ]);
+    expect(state.inFlight).toBe(false);
+  });
+});
+
+describe('Background message without a thread id', () => {
+  it('does not write an untagged background answer into the open thread', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'Alpha', createdAt: 1, messages: [],
+    });
+    store.set('thread-b', {
+      id: 'thread-b', title: 'Beta', createdAt: 2, messages: [],
+    });
+    mock().respond('send_request', { requestId: 'r-bg' }).respond('get_cwd', undefined);
+
+    // A live turn runs on A: send, then move the view to B while it runs.
+    const send = state.sendUserMessage('hello');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://delta', { requestId: 'r-bg', threadId: threadA, text: 'Hel' });
+    flushSync();
+    await state.openThread('thread-b');
+    expect(state.threadId).toBe('thread-b');
+    expect(state.messages).toHaveLength(0);
+
+    // An untagged background frame arrives (no thread id): the origin cannot
+    // be identified, so it must not land in whatever thread is open.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mock().emit('backend://message', { content: 'stray answer' });
+      flushSync();
+
+      expect(state.messages).toHaveLength(0);
+      const savedB = store.get('thread-b');
+      expect(savedB?.messages ?? []).toHaveLength(0);
+      // The drop is diagnosable, not silent.
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+
+    // The tagged path is unchanged: A's real answer still lands on A.
+    mock().emit('backend://result', {
+      requestId: 'r-bg',
+      threadId: threadA,
+      content: 'Hello, world.',
+    });
+    await send;
+    await vi.waitFor(() => {
+      const savedA = store.get(threadA);
+      expect(savedA?.messages.map((m) => m.content)).toEqual(['hello', 'Hello, world.']);
+    });
+    await state.openThread(threadA);
+    expect(state.messages.map((m) => [m.role, m.content, m.streaming])).toEqual([
+      ['user', 'hello', false],
+      ['assistant', 'Hello, world.', false],
+    ]);
+    expect(state.inFlight).toBe(false);
+  });
+});
