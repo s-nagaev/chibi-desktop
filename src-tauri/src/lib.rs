@@ -19,6 +19,7 @@
 
 pub mod app_settings;
 pub mod bridge;
+pub mod collection_store;
 pub mod commands;
 pub mod install;
 pub mod thread_store;
@@ -166,6 +167,10 @@ pub fn run() {
             commands::group_create,
             commands::group_rename,
             commands::group_delete,
+            commands::collection_list,
+            commands::collection_load,
+            commands::collection_save,
+            commands::collection_delete,
             commands::app_version,
         ])
         // Section 5.3: closing the window takes the same graceful path as the

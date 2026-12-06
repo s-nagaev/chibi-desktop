@@ -31,6 +31,7 @@ use crate::bridge::{
     AttachmentWire, Bridge, ConnectionState, EditorContext, ModelsCatalog, ReadyInfo,
     RequestAttachmentSpec, SendRequestSpec, wire_thread_id,
 };
+use crate::collection_store::{self, CollectionMeta, StoredCollection};
 use crate::install::{InstallManager, InstallPlan, rung_from_id};
 use crate::thread_store::{self, StoreError, StoredThread, ThreadHit, ThreadMeta};
 
@@ -558,6 +559,33 @@ impl AppState {
         Ok(thread_store::delete_group(&self.data_dir, name)?)
     }
 
+    // -- collection store (desktop-client-only forwarded-message canvases) --
+
+    /// Sidebar list of collection snapshots, newest first. Strictly local: a
+    /// collection is a desktop-client-only entity, nothing reaches the bridge.
+    pub fn collection_list(&self) -> Result<Vec<CollectionMeta>, CmdError> {
+        Ok(collection_store::list(&self.data_dir)?)
+    }
+
+    /// Full snapshot of one collection (forwarded entries included).
+    pub fn collection_load(&self, collection_id: &str) -> Result<StoredCollection, CmdError> {
+        Ok(collection_store::load(&self.data_dir, collection_id)?)
+    }
+
+    /// Persist one collection snapshot atomically; answers its sidebar
+    /// projection.
+    pub fn collection_save(
+        &self,
+        collection: &StoredCollection,
+    ) -> Result<CollectionMeta, CmdError> {
+        Ok(collection_store::save(&self.data_dir, collection)?)
+    }
+
+    /// Delete one collection snapshot; `false` when it was already gone.
+    pub fn collection_delete(&self, collection_id: &str) -> Result<bool, CmdError> {
+        Ok(collection_store::delete(&self.data_dir, collection_id)?)
+    }
+
     /// Clone a source thread's backend history into a fresh thread: the
     /// backend's `/new_thread_with_current_context` hidden command, sent as an
     /// ordinary request on the destination thread's identity. The bridge
@@ -1038,6 +1066,41 @@ pub fn group_rename(
 #[tauri::command]
 pub fn group_delete(state: State<'_, AppState>, name: String) -> Result<Vec<String>, CmdError> {
     state.group_delete(&name)
+}
+
+/// Sidebar list of collection snapshots, newest first. `invoke("collection_list")`
+/// answers the desktop-client-only collection rows; nothing reaches the backend.
+#[tauri::command]
+pub fn collection_list(state: State<'_, AppState>) -> Result<Vec<CollectionMeta>, CmdError> {
+    state.collection_list()
+}
+
+/// Full snapshot of one collection (`invoke("collection_load", { collectionId })`).
+#[tauri::command(rename_all = "camelCase")]
+pub fn collection_load(
+    state: State<'_, AppState>,
+    collection_id: String,
+) -> Result<StoredCollection, CmdError> {
+    state.collection_load(&collection_id)
+}
+
+/// Persist one collection snapshot atomically (temp file + rename) and return
+/// its sidebar projection.
+#[tauri::command]
+pub fn collection_save(
+    state: State<'_, AppState>,
+    collection: StoredCollection,
+) -> Result<CollectionMeta, CmdError> {
+    state.collection_save(&collection)
+}
+
+/// Delete one collection snapshot; `false` when it was already gone.
+#[tauri::command(rename_all = "camelCase")]
+pub fn collection_delete(
+    state: State<'_, AppState>,
+    collection_id: String,
+) -> Result<bool, CmdError> {
+    state.collection_delete(&collection_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1701,6 +1764,63 @@ mod tests {
             state.thread_list().unwrap().len(),
             1,
             "deleting a group never deletes a chat"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn collection_commands_round_trip_through_the_state() {
+        use crate::collection_store::{CollectionEntry, PROVENANCE_USER};
+
+        let (state, root) = test_state("collections").await;
+        assert!(state.collection_list().unwrap().is_empty());
+
+        let collection = StoredCollection {
+            id: "22222222-3333-4444-8555-666666666666".to_owned(),
+            title: "Reads".to_owned(),
+            created_at: 1,
+            updated_at: 2,
+            messages: vec![CollectionEntry {
+                id: "e1".to_owned(),
+                forwarded_at: 3,
+                source_thread_id: "src".to_owned(),
+                source_thread_title: "Source".to_owned(),
+                provenance: PROVENANCE_USER.to_owned(),
+                message: StoredMessage {
+                    id: "m1".to_owned(),
+                    role: ROLE_USER.to_owned(),
+                    content: "forwarded".to_owned(),
+                    created_at: 4,
+                    ..StoredMessage::default()
+                },
+            }],
+            ..StoredCollection::default()
+        };
+        let meta = state.collection_save(&collection).unwrap();
+        assert_eq!(meta.title, "Reads");
+        assert_eq!(meta.entry_count, 1);
+
+        let listed = state.collection_list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, collection.id);
+        assert!(
+            state.thread_list().unwrap().is_empty(),
+            "a collection never surfaces as a thread"
+        );
+
+        let loaded = state.collection_load(&collection.id).unwrap();
+        assert_eq!(loaded.messages[0].message.content, "forwarded");
+        assert_eq!(loaded.messages[0].provenance, PROVENANCE_USER);
+
+        assert!(state.collection_delete(&collection.id).unwrap());
+        assert!(!state.collection_delete(&collection.id).unwrap());
+        assert_eq!(
+            state.collection_load(&collection.id).unwrap_err().code,
+            codes::NOT_FOUND
+        );
+        assert_eq!(
+            state.collection_load("../escape").unwrap_err().code,
+            codes::INVALID_THREAD_ID
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
