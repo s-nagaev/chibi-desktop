@@ -14,12 +14,12 @@
   import { ChatState } from './chat/state.svelte';
   import ThreadSidebar from './chat/ThreadSidebar.svelte';
   import MessageBubble from './chat/MessageBubble.svelte';
+  import MessageActions from './chat/MessageActions.svelte';
   import MessageContextMenu from './chat/MessageContextMenu.svelte';
   import CollectionView from './chat/CollectionView.svelte';
-  import ForwardDialog from './chat/ForwardDialog.svelte';
-  import { toStoredAttachment } from './chat/media';
-  import type { ForwardPayload } from './chat/forward';
+  import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import type { ChatMessage } from './chat/state.svelte';
+  import { collectionStore, forwardSnapshotOf } from './chat/forward';
   import SubagentPanel from './chat/SubagentPanel.svelte';
   import Composer from './chat/Composer.svelte';
   import AttachmentLightbox from './chat/AttachmentLightbox.svelte';
@@ -153,7 +153,7 @@
     if (ownSend || switched || pinned) conversation.scrollTop = conversation.scrollHeight;
   });
 
-  // --- Message copy context menu (roadmap item 6, Copy / Copy as Markdown) ---
+  // --- Audio auto-advance queue (global playback) ---
   // Audio auto-advance queue (global playback): the ordered audio list of
   // the open thread, registered with the playback store. The store advances
   // to the next track on a natural audio end; a video never queues. The
@@ -181,11 +181,33 @@
     })();
   });
 
-  // --- Message copy context menu (roadmap item 6, Copy / Copy as Markdown) ---
+  // --- Message context menu and per-message actions (delete / forward) ---
 
   let menuMessage = $state<ChatMessage | null>(null);
   let menuX = $state(0);
   let menuY = $state(0);
+
+  /**
+   * The message awaiting the strict delete confirmation. Delete is a UI-only
+   * hide (see `ChatState.visibleMessages`): the confirmation wording says so,
+   * because "delete" that keeps the history is a promise the dialog must
+   * make explicit.
+   */
+  let hideCandidate = $state<ChatMessage | null>(null);
+
+  function askHideMessage(message: ChatMessage): void {
+    closeMessageMenu();
+    hideCandidate = message;
+  }
+
+  function confirmHide(): void {
+    if (hideCandidate !== null) chat.hideMessage(hideCandidate.id);
+    hideCandidate = null;
+  }
+
+  function cancelHide(): void {
+    hideCandidate = null;
+  }
 
   // Delegated on the transcript (a JS listener, like the scroll probe): any
   // right-click inside a bubble opens the menu at the cursor; right-clicks
@@ -206,44 +228,19 @@
     menuMessage = null;
   }
 
-  // --- Forward a chat message into a collection (desktop-local) ------------
-  // The dialog itself is shared (`ForwardDialog`); the message-actions task
-  // will surface the same entry from the per-message action row.
+  // --- Forward to a collection (message-actions seam) -----------------------
+  // The picker and the store arrive with the collections feature; the seam
+  // contract hands the store the snapshot plus the collection id its picker
+  // resolves.
 
-  let forwardPayload = $state<ForwardPayload | null>(null);
-
-  /** Snapshot a `ChatMessage` + its origin into a reusable forward payload. */
-  function payloadFromMessage(message: ChatMessage): ForwardPayload {
-    return {
-      messageId: message.id,
-      role: message.role,
-      content: message.content,
-      createdAt: message.createdAt,
-      model: message.model,
-      thoughts: message.thoughts,
-      toolCalls: message.toolCalls?.length
-        ? message.toolCalls.map((call) => ({
-            id: call.id,
-            name: call.name,
-            args: call.args ?? null,
-            ok: call.ok ?? null,
-            resultPreview: call.resultPreview ?? null,
-            running: call.running,
-          }))
-        : undefined,
-      attachments: message.attachments?.length
-        ? message.attachments.map(toStoredAttachment)
-        : undefined,
-      sourceThreadId: chat.threadId,
-      sourceThreadTitle: chat.title,
-    };
-  }
-
-  function forwardMessage(): void {
-    if (menuMessage === null) return;
-    const payload = payloadFromMessage(menuMessage);
-    closeMessageMenu();
-    forwardPayload = payload;
+  /**
+   * Forward the message into a collection through the registered seam.
+   * Used by both the context menu and the per-message action row.
+   */
+  function forwardMessage(message: ChatMessage): void {
+    const seam = collectionStore.seam;
+    if (seam === null) return;
+    void seam.addMessage('', forwardSnapshotOf(message, chat.threadId, chat.title));
   }
 
   $effect(() => {
@@ -306,8 +303,23 @@
         {#if chat.messages.length === 0}
           <p class="empty" data-testid="chat-empty">Start a new conversation, or pick a thread from the sidebar.</p>
         {/if}
-        {#each chat.messages as message (message.id)}
-          <MessageBubble {message} ownerChatId={chat.threadId} />
+        {#if chat.hiddenMessageIds.length > 0}
+          <div class="hidden-bar" data-testid="hidden-bar">
+            <span>
+              {chat.hiddenMessageIds.length}
+              hidden {chat.hiddenMessageIds.length === 1 ? 'message' : 'messages'} (transcript
+              only, history untouched)
+            </span>
+            <button type="button" class="btn" onclick={() => chat.unhideAll()} data-testid="hidden-restore">
+              Restore
+            </button>
+          </div>
+        {/if}
+        {#each chat.visibleMessages as message (message.id)}
+          <div class="msg-block">
+            <MessageBubble {message} ownerChatId={chat.threadId} />
+            <MessageActions {message} onhide={askHideMessage} onforward={forwardMessage} />
+          </div>
         {/each}
       </div>
     </div>
@@ -352,19 +364,27 @@
     <MessageContextMenu
       x={menuX}
       y={menuY}
-      text={menuMessage.content}
-      onforward={forwardMessage}
+      message={menuMessage}
       onclose={closeMessageMenu}
+      ondelete={askHideMessage}
+      onforward={forwardMessage}
     />
   {/if}
 
-  {#if forwardPayload !== null}
-    <ForwardDialog
-      payload={forwardPayload}
-      mode="into-collection"
-      {chat}
-      onclose={() => (forwardPayload = null)}
-    />
+  {#if hideCandidate !== null}
+    <ConfirmDialog
+      title="Delete this message?"
+      confirmLabel="Delete"
+      onconfirm={confirmHide}
+      oncancel={cancelHide}
+    >
+      <p>
+        The message is hidden from this transcript only. The conversation
+        history is not modified: what the model sees and what the thread
+        keeps on disk stay exactly as they are, and hidden messages can be
+        restored.
+      </p>
+    </ConfirmDialog>
   {/if}
 
   <AttachmentLightbox />
@@ -460,6 +480,32 @@
     font-size: var(--fs-sm);
     text-align: center;
     margin-top: var(--sp-7);
+  }
+
+  /* Hover reveal of the per-message action row (MessageActions owns the
+     hidden-by-default styling). Focus keeps it up for keyboard use. */
+  .msg-block:hover :global(.msg-actions),
+  .msg-block:focus-within :global(.msg-actions) {
+    opacity: 1;
+    visibility: visible;
+  }
+
+  /* Restore affordance for UI-only hidden messages (transcript filter). */
+  .hidden-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    margin-bottom: var(--sp-4);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px dashed var(--border);
+    border-radius: var(--r-md);
+    color: var(--text-faint);
+    font-size: var(--fs-xs);
+  }
+
+  .hidden-bar .btn {
+    flex: none;
   }
 
   .lost-banner {

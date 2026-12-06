@@ -50,6 +50,12 @@ import {
   type AttachmentView,
   type HistoryPairing,
 } from './media';
+import {
+  clearHiddenMessageIds,
+  hideMessageId,
+  loadHiddenMessageIds,
+  unhideMessageId,
+} from './hiddenMessages';
 
 export interface ChatMessage {
   id: string;
@@ -300,6 +306,15 @@ export class ChatState {
   threadCreatedAt = $state(0);
   messages = $state<ChatMessage[]>([]);
   /**
+   * UI-only hidden message ids of the open thread (the message-level
+   * "Delete" action). A hide is a transcript filter, not a data change:
+   * `save()`, `persistBackgroundTurn` and every other serialization path
+   * keep reading `this.messages` untouched, so the stored snapshot and
+   * everything the model sees are never modified by a hide. The ids ride the
+   * localStorage mirror (hiddenMessages.ts) so a hide survives restarts.
+   */
+  hiddenMessageIds = $state<string[]>([]);
+  /**
    * Model selected in the composer (UI state; no v1 wire field). Always the
    * model **id** (`ModelEntry.name`), the single id space shared with
    * `thread_save(lastModel)` and the result frame's `model`.
@@ -499,6 +514,39 @@ export class ChatState {
     return line.length > 60 ? `${line.slice(0, 57)}…` : line;
   }
 
+  /**
+   * The transcript projection: every message except the UI-only hidden ones.
+   * This getter is the ONLY consumer of `hiddenMessageIds` in the whole
+   * pipeline: a hide must stay cosmetic and must never leak into
+   * serialization (save/persistBackgroundTurn read `this.messages` directly),
+   * into what the model sees, or into the stored snapshot.
+   */
+  get visibleMessages(): ChatMessage[] {
+    return this.messages.filter((m) => !this.hiddenMessageIds.includes(m.id));
+  }
+
+  /**
+   * UI-only hide of one message of the open thread (the strict confirmation
+   * lives in the UI). Write-through to the per-thread mirror; never touches
+   * the snapshot. Hidden messages stay recoverable via `unhideMessage` /
+   * `unhideAll` until the thread itself is deleted.
+   */
+  hideMessage(messageId: string): void {
+    if (!this.messages.some((m) => m.id === messageId)) return;
+    this.hiddenMessageIds = hideMessageId(this.threadId, messageId);
+  }
+
+  /** Restore one hidden message of the open thread. */
+  unhideMessage(messageId: string): void {
+    this.hiddenMessageIds = unhideMessageId(this.threadId, messageId);
+  }
+
+  /** Restore every hidden message of the open thread. */
+  unhideAll(): void {
+    clearHiddenMessageIds(this.threadId);
+    this.hiddenMessageIds = [];
+  }
+
   /** Number of requests awaiting a terminal frame (also a test seam). */
   get pendingCount(): number {
     return this.pending.size;
@@ -604,6 +652,7 @@ export class ChatState {
     this.threadId = newId();
     this.threadCreatedAt = Date.now();
     this.messages = [];
+    this.hiddenMessageIds = [];
     this.model = undefined;
     this.cwd = null;
     this.titleOverride = null;
@@ -659,6 +708,10 @@ export class ChatState {
     this.threadId = stored.id;
     this.threadCreatedAt = stored.createdAt ?? Date.now();
     this.messages = merged;
+    // The hide markers are UI-only state (see `visibleMessages`): restored
+    // with the same synchronous block that adopts the thread, so a reopen
+    // hides exactly what was hidden before.
+    this.hiddenMessageIds = loadHiddenMessageIds(stored.id);
     this.model = stored.lastModel ?? undefined;
     this.cwd = null;
     // The stored title is the persisted view of the override (the getter

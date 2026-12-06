@@ -8,6 +8,7 @@ import { errors } from '../../stores/errors.svelte';
 import { threads } from '../../stores/threads.svelte';
 import { groupThreadsByAge } from '../../stores/groupThreads';
 import { ChatState, mergeStash } from './state.svelte';
+import { loadHiddenMessageIds } from './hiddenMessages';
 
 const mock = () => transport as MockTransport;
 
@@ -3040,5 +3041,102 @@ describe('Order-preserving stash merge', () => {
     });
 
     detach();
+  });
+});
+
+describe('UI-only message hide (hiddenMessageIds)', () => {
+  it('hides the message from visibleMessages only; the snapshot keeps it verbatim', async () => {
+    localStorage.clear();
+    const state = seededState();
+    state.attach();
+    mock()
+      .respond('send_request', { requestId: 'r-hide' })
+      .respond('thread_save', {
+        id: state.threadId,
+        title: 'x',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 2,
+      });
+
+    const send = state.sendUserMessage('remember this');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://result', { requestId: 'r-hide', threadId: state.threadId, content: 'I will.' });
+    await send;
+    flushSync();
+
+    const user = state.messages.find((m) => m.role === 'user');
+    expect(user).toBeDefined();
+    expect(state.visibleMessages.map((m) => m.id)).toEqual(state.messages.map((m) => m.id));
+    const savesBefore = mock().invocations.filter((i) => i.cmd === 'thread_save').length;
+
+    state.hideMessage(user!.id);
+    flushSync();
+
+    // Transcript projection only: the message stays in `messages`, and the
+    // hide itself never writes a snapshot.
+    expect(state.messages.map((m) => m.id)).toContain(user!.id);
+    expect(state.visibleMessages.map((m) => m.id)).not.toContain(user!.id);
+    expect(mock().invocations.filter((i) => i.cmd === 'thread_save').length).toBe(savesBefore);
+
+    // An explicit save still serializes the hidden message verbatim: the
+    // hide never leaks into the persistence path.
+    await state.save();
+    const stored = (mock().invocations.filter((i) => i.cmd === 'thread_save').pop()?.args as {
+      thread: StoredThread;
+    }).thread;
+    expect(stored.messages.map((m) => m.id)).toContain(user!.id);
+    expect(stored.messages).toHaveLength(2);
+  });
+
+  it('persists hidden ids per thread and restores them on openThread', async () => {
+    localStorage.clear();
+    const state = seededState();
+    state.attach();
+    mock()
+      .respond('send_request', { requestId: 'r-hide-2' })
+      .respond('thread_save', {
+        id: state.threadId,
+        title: 'x',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 2,
+      });
+
+    const send = state.sendUserMessage('remember this');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    const assistantId = state.messages.find((m) => m.role === 'assistant')!.id;
+    mock().emit('backend://result', { requestId: 'r-hide-2', threadId: state.threadId, content: 'I will.' });
+    await send;
+    flushSync();
+
+    const user = state.messages.find((m) => m.role === 'user')!;
+    state.hideMessage(user.id);
+    expect(state.visibleMessages.map((m) => m.id)).toEqual([assistantId]);
+
+    // A fresh state reopens the same thread: the hide survives the restart.
+    mock()
+      .respond('thread_load', {
+        id: state.threadId,
+        title: 't',
+        createdAt: 0,
+        updatedAt: 0,
+        messages: [
+          { id: user.id, role: 'user', content: 'remember this', createdAt: 1 },
+          { id: assistantId, role: 'assistant', content: 'I will.', createdAt: 2 },
+        ],
+      })
+      .respond('get_cwd', undefined);
+    const reopened = new ChatState();
+    await reopened.openThread(state.threadId);
+    flushSync();
+
+    expect(reopened.messages.map((m) => m.id)).toEqual([user.id, assistantId]);
+    expect(reopened.visibleMessages.map((m) => m.id)).toEqual([assistantId]);
+
+    // Restore everything: the transcript comes back, the markers are gone.
+    reopened.unhideAll();
+    expect(reopened.visibleMessages).toHaveLength(2);
+    expect(loadHiddenMessageIds(state.threadId)).toEqual([]);
   });
 });
