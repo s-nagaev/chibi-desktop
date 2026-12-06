@@ -171,7 +171,7 @@ export const SECTIONS: SectionDef[] = [
     searchable: true,
     desc: 'What the agent may do on this machine and which MCP transports are enabled.',
     keys: [
-      { k: 'FILESYSTEM_ACCESS', kind: 'bool', def: true, desc: 'Let the agent read and write the filesystem. Forced ON by desktop onboarding (mirrors TUI generation).' },
+      { k: 'FILESYSTEM_ACCESS', kind: 'bool', def: true, desc: 'Allow Chibi to read and write files on this Mac.' },
       { k: 'ALLOW_DELEGATION', kind: 'bool', def: true, desc: 'Allow the master agent to spawn sub-agents.' },
       { k: 'DELEGATE_TASK_TIMEOUT', kind: 'int', def: '600', min: 1, desc: 'Sub-agent task timeout, seconds.' },
       { k: 'ENABLE_MCP_SSE', kind: 'bool', def: true, desc: 'Enable MCP servers over SSE.' },
