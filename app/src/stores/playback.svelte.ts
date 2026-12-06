@@ -6,6 +6,8 @@
  * reports `timeupdate` / `loadedmetadata` back here. Reactivity to `src`
  * drives element teardown when a new `play` replaces the channel.
  */
+import { createMediaScheduler } from '../lib/mediaScheduler';
+
 export type PlaybackKind = 'audio' | 'video';
 
 export interface PlaybackMeta {
@@ -49,6 +51,15 @@ export class PlaybackStore {
   #queues = new Map<string, PlaybackQueueEntry[]>();
 
   /**
+   * Scheduler for the track-end auto-advance: the advance (a state
+   * transition that makes the channel element play the next track) must not
+   * run inside the `ended` media event, where the resulting synchronous
+   * play() can deadlock the WebKit audio session. A direct play() or stop()
+   * cancels a pending advance, so an overtaken schedule never fires.
+   */
+  #advance = createMediaScheduler();
+
+  /**
    * Start or replace the channel, latest-wins: calling play while anything
    * else plays replaces the channel entirely (the previous element is stopped
    * by the component reacting to the src change). The same src while it is
@@ -56,6 +67,8 @@ export class PlaybackStore {
    * `startPosition` is given.
    */
   play(src: string, meta: PlaybackMeta): void {
+    // A direct play always wins over a still-pending auto-advance.
+    this.#advance.cancel();
     const resume = this.src === src && this.kind !== null;
     this.kind = meta.kind;
     this.src = src;
@@ -122,15 +135,23 @@ export class PlaybackStore {
       this.stop();
       return;
     }
-    this.play(next.src, {
-      kind: 'audio',
-      label: next.label,
-      ownerChatId: this.ownerChatId,
+    const ownerChatId = this.ownerChatId;
+    // The advance is scheduled, not synchronous: the state transitions are
+    // exactly the same (next track, position 0, playing), they land one
+    // macrotask after the `ended` event, so the element play() it triggers
+    // never runs inside a media event handler.
+    this.#advance.schedule(() => {
+      this.play(next.src, {
+        kind: 'audio',
+        label: next.label,
+        ownerChatId,
+      });
     });
   }
 
   /** Clear the whole channel; this is what makes the widget disappear. */
   stop(): void {
+    this.#advance.cancel();
     this.kind = null;
     this.src = '';
     this.label = '';

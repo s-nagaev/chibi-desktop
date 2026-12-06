@@ -7,6 +7,9 @@ function fresh(): PlaybackStore {
   return new PlaybackStore();
 }
 
+/** Lets one deferred macrotask (the scheduled auto-advance) fire. */
+const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
 describe('PlaybackStore', () => {
   it('starts a channel from play()', () => {
     const store = fresh();
@@ -115,7 +118,43 @@ describe('PlaybackStore', () => {
 });
 
 describe('PlaybackStore audio queue (auto-advance)', () => {
-  it('advances to the next queued audio track on a natural end', () => {
+  it('defers the auto-advance past the ended handler', async () => {
+    const store = fresh();
+    store.play('asset://x/one.ogg', { kind: 'audio', label: 'one.ogg', ownerChatId: 't-1' });
+    store.setQueue('t-1', [
+      { src: 'asset://x/one.ogg', label: 'one.ogg' },
+      { src: 'asset://x/two.ogg', label: 'two.ogg' },
+    ]);
+
+    store.handleEnded();
+
+    // Nothing moved synchronously inside the media event handler.
+    expect(store.src).toBe('asset://x/one.ogg');
+    expect(store.playing).toBe(true);
+
+    await tick();
+
+    expect(store.src).toBe('asset://x/two.ogg');
+    expect(store.playing).toBe(true);
+  });
+
+  it('a direct play() cancels a still-pending auto-advance', async () => {
+    const store = fresh();
+    store.play('asset://x/one.ogg', { kind: 'audio', label: 'one.ogg', ownerChatId: 't-1' });
+    store.setQueue('t-1', [
+      { src: 'asset://x/one.ogg', label: 'one.ogg' },
+      { src: 'asset://x/two.ogg', label: 'two.ogg' },
+    ]);
+    store.handleEnded();
+
+    store.play('asset://y/other.ogg', { kind: 'audio', label: 'other.ogg', ownerChatId: 't-2' });
+    await tick();
+
+    expect(store.src).toBe('asset://y/other.ogg');
+    expect(store.ownerChatId).toBe('t-2');
+  });
+
+  it('advances to the next queued audio track on a natural end', async () => {
     const store = fresh();
     store.play('asset://x/one.ogg', { kind: 'audio', label: 'one.ogg', ownerChatId: 't-1' });
     store.setQueue('t-1', [
@@ -127,6 +166,7 @@ describe('PlaybackStore audio queue (auto-advance)', () => {
     store.setDuration(30);
 
     store.handleEnded();
+    await tick();
 
     expect(store.kind).toBe('audio');
     expect(store.src).toBe('asset://x/two.ogg');
@@ -169,7 +209,7 @@ describe('PlaybackStore audio queue (auto-advance)', () => {
     expect(store.playing).toBe(false);
   });
 
-  it('a take-over from another chat advances within that chat own queue', () => {
+  it('a take-over from another chat advances within that chat own queue', async () => {
     const store = fresh();
     store.play('asset://x/one.ogg', { kind: 'audio', label: 'one.ogg', ownerChatId: 't-1' });
     store.setQueue('t-1', [
@@ -184,6 +224,7 @@ describe('PlaybackStore audio queue (auto-advance)', () => {
     ]);
 
     store.handleEnded();
+    await tick();
 
     expect(store.src).toBe('asset://y/b-two.ogg');
     expect(store.ownerChatId).toBe('t-2');
