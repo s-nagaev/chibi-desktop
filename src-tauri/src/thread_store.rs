@@ -703,8 +703,9 @@ fn read_snapshot(path: &Path) -> Result<StoredThread, StoreError> {
 
 /// Atomic write: unique temp file in the destination directory, then rename.
 /// No `fsync`: the snapshot is regenerated state, and the rename is what makes
-/// a torn write impossible (same trade-off as `backend_store.rs`).
-fn write_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()> {
+/// a torn write impossible (same trade-off as `backend_store.rs`). Shared with
+/// the collection store, which follows the same discipline.
+pub(crate) fn write_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = temp_path(dir, file_name);
     let result =
         std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, dir.join(file_name)));

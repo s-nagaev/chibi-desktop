@@ -8,6 +8,7 @@
   import { onMount } from 'svelte';
 
   import { connection } from '../stores/connection.svelte';
+  import { collections } from '../stores/collections.svelte';
   import { playback, type PlaybackQueueEntry } from '../stores/playback.svelte';
   import PlaybackWidget from '../components/PlaybackWidget.svelte';
   import { ChatState } from './chat/state.svelte';
@@ -15,9 +16,13 @@
   import MessageBubble from './chat/MessageBubble.svelte';
   import MessageActions from './chat/MessageActions.svelte';
   import MessageContextMenu from './chat/MessageContextMenu.svelte';
+  import CollectionView from './chat/CollectionView.svelte';
+  import ForwardDialog from './chat/ForwardDialog.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
+  import { toStoredAttachment } from './chat/media';
+  import type { AttachmentView } from './chat/media';
+  import { payloadFromAttachment, type ForwardPayload } from './chat/forward';
   import type { ChatMessage } from './chat/state.svelte';
-  import { collectionStore, forwardSnapshotOf } from './chat/forward';
   import SubagentPanel from './chat/SubagentPanel.svelte';
   import Composer from './chat/Composer.svelte';
   import AttachmentLightbox from './chat/AttachmentLightbox.svelte';
@@ -151,7 +156,7 @@
     if (ownSend || switched || pinned) conversation.scrollTop = conversation.scrollHeight;
   });
 
-  // --- Message copy context menu (roadmap item 6, Copy / Copy as Markdown) ---
+  // --- Audio auto-advance queue (global playback) ---
   // Audio auto-advance queue (global playback): the ordered audio list of
   // the open thread, registered with the playback store. The store advances
   // to the next track on a natural audio end; a video never queues. The
@@ -179,8 +184,7 @@
     })();
   });
 
-  // --- Message copy context menu (roadmap item 6, Copy / Copy as Markdown) ---
-  // --- Per-message actions: delete (UI-only hide) and forward ---
+  // --- Message context menu and per-message actions (delete / forward) ---
 
   let menuMessage = $state<ChatMessage | null>(null);
   let menuX = $state(0);
@@ -208,22 +212,11 @@
     hideCandidate = null;
   }
 
-  /**
-   * Forward the message into a collection. The picker and the store arrive
-   * with the collections feature (parallel track); until it registers its
-   * seam (forward.ts) the affordance stays hidden and this handler is a
-   * no-op guard. The seam contract hands the store the snapshot plus the
-   * collection id its picker resolved.
-   */
-  function forwardMessage(message: ChatMessage): void {
-    const seam = collectionStore.seam;
-    if (seam === null) return;
-    void seam.addMessage('', forwardSnapshotOf(message, chat.threadId, chat.title));
-  }
-
   // Delegated on the transcript (a JS listener, like the scroll probe): any
   // right-click inside a bubble opens the menu at the cursor; right-clicks
-  // elsewhere keep the native menu.
+  // elsewhere keep the native menu. A right-click on one attachment
+  // (`[data-att-payload]`, tagged by MessageBubble) additionally arms the
+  // single-file forward action for that attachment.
   function handleMessageContextMenu(event: MouseEvent): void {
     const target = event.target as Element | null;
     const bubble = target?.closest('[data-msg-id]');
@@ -231,6 +224,15 @@
     const message = chat.messages.find((m) => m.id === bubble.getAttribute('data-msg-id'));
     if (message === undefined) return;
     event.preventDefault();
+    const tag = target?.closest('[data-att-payload]');
+    menuAttachment =
+      tag !== null && tag !== undefined
+        ? (message.attachments?.find(
+            (v) =>
+              v.payload === tag.getAttribute('data-att-payload') &&
+              v.filename === tag.getAttribute('data-att-filename'),
+          ) ?? null)
+        : null;
     menuMessage = message;
     menuX = event.clientX;
     menuY = event.clientY;
@@ -238,6 +240,75 @@
 
   function closeMessageMenu(): void {
     menuMessage = null;
+    menuAttachment = null;
+  }
+
+  // --- Forward a chat message into a collection (desktop-local) ------------
+  // The dialog itself is shared (`ForwardDialog`); both the context menu and
+  // the per-message action row surface the same entry through it.
+
+  let forwardPayload = $state<ForwardPayload | null>(null);
+
+  /**
+   * The attachment the open context menu was triggered on (right-click on one
+   * media block), if any: it arms the single-file forward action.
+   */
+  let menuAttachment = $state<AttachmentView | null>(null);
+
+  /** Snapshot a `ChatMessage` + its origin into a reusable forward payload. */
+  function payloadFromMessage(message: ChatMessage): ForwardPayload {
+    return {
+      messageId: message.id,
+      role: message.role,
+      content: message.content,
+      createdAt: message.createdAt,
+      model: message.model,
+      thoughts: message.thoughts,
+      toolCalls: message.toolCalls?.length
+        ? message.toolCalls.map((call) => ({
+            id: call.id,
+            name: call.name,
+            args: call.args ?? null,
+            ok: call.ok ?? null,
+            resultPreview: call.resultPreview ?? null,
+            running: call.running,
+          }))
+        : undefined,
+      attachments: message.attachments?.length
+        ? message.attachments.map(toStoredAttachment)
+        : undefined,
+      sourceThreadId: chat.threadId,
+      sourceThreadTitle: chat.title,
+    };
+  }
+
+  /**
+   * Forward the message into a collection: snapshot it with its provenance
+   * and open the shared picker dialog, which stores the entry (an existing
+   * collection or a new one created inline). Used by both the context menu
+   * and the per-message action row.
+   */
+  function forwardMessage(message: ChatMessage): void {
+    closeMessageMenu();
+    forwardPayload = payloadFromMessage(message);
+  }
+
+  /**
+   * Forward the one attachment the context menu was opened on into a
+   * collection: the entry carries exactly that file (provenance still names
+   * the source thread), not the whole message.
+   */
+  function forwardAttachment(): void {
+    const message = menuMessage;
+    const attachment = menuAttachment;
+    if (message === null || attachment === null) return;
+    closeMessageMenu();
+    forwardPayload = payloadFromAttachment(
+      message,
+      toStoredAttachment(attachment),
+      chat.threadId,
+      chat.title,
+    );
   }
 
   $effect(() => {
@@ -273,6 +344,9 @@
 <div class="chat" data-testid="chat-screen">
   <ThreadSidebar {chat} />
 
+  {#if collections.selected !== null}
+    <CollectionView {chat} />
+  {:else}
   <div class="main">
     <header class="topbar">
       <div class="topbar-group">
@@ -352,6 +426,7 @@
       <Composer {chat} {advertised} models={chat.models} />
     </div>
   </div>
+  {/if}
 
   {#if menuMessage !== null}
     <MessageContextMenu
@@ -361,6 +436,16 @@
       onclose={closeMessageMenu}
       ondelete={askHideMessage}
       onforward={forwardMessage}
+      onforwardfile={menuAttachment !== null ? forwardAttachment : undefined}
+    />
+  {/if}
+
+  {#if forwardPayload !== null}
+    <ForwardDialog
+      payload={forwardPayload}
+      mode="into-collection"
+      {chat}
+      onclose={() => (forwardPayload = null)}
     />
   {/if}
 
@@ -475,12 +560,11 @@
     margin-top: var(--sp-7);
   }
 
-  /* Hover reveal of the per-message action row (MessageActions owns the
-     hidden-by-default styling). Focus keeps it up for keyboard use. */
+  /* The per-message action row (MessageActions) is always visible at a muted
+     opacity; hover or focus raises it to full opacity for keyboard use. */
   .msg-block:hover :global(.msg-actions),
   .msg-block:focus-within :global(.msg-actions) {
     opacity: 1;
-    visibility: visible;
   }
 
   /* Restore affordance for UI-only hidden messages (transcript filter). */

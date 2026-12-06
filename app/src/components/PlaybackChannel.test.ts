@@ -55,6 +55,16 @@ function fire(el: HTMLMediaElement, type: string): void {
   el.dispatchEvent(new Event(type));
 }
 
+/**
+ * Lets deferred media work land: element play() calls and the track-end
+ * auto-advance are scheduled on macrotasks (two hops for the advance: the
+ * store transition, then the element play the new state triggers).
+ */
+async function flushDeferred(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 let instance: ReturnType<typeof mount> | null = null;
 
 beforeEach(() => {
@@ -69,7 +79,7 @@ afterEach(() => {
 });
 
 describe('playback channel element', () => {
-  it('loads and plays the audio element when an audio channel starts', () => {
+  it('loads and plays the audio element when an audio channel starts', async () => {
     instance = mount(PlaybackChannel, { target: target() });
     const audio = audioEl();
     const video = videoEl();
@@ -77,6 +87,7 @@ describe('playback channel element', () => {
 
     playback.play(AUDIO_URI, { kind: 'audio', label: 'voice.ogg', ownerChatId: 't-1' });
     flushSync();
+    await flushDeferred();
 
     expect(playSpy).toHaveBeenCalledTimes(1);
     expect(audio.getAttribute('src')).toBe(AUDIO_URI);
@@ -150,13 +161,14 @@ describe('playback channel element', () => {
     expect(seekedTo).toBe(30);
   });
 
-  it('pauses and resumes when the store toggles playing', () => {
+  it('pauses and resumes when the store toggles playing', async () => {
     instance = mount(PlaybackChannel, { target: target() });
     const audio = audioEl();
     const playSpy = vi.spyOn(audio, 'play').mockImplementation(() => Promise.resolve());
     const pauseSpy = vi.spyOn(audio, 'pause').mockImplementation(() => {});
     playback.play(AUDIO_URI, { kind: 'audio', label: 'voice.ogg', ownerChatId: 't-1' });
     flushSync();
+    await flushDeferred();
     expect(playSpy).toHaveBeenCalledTimes(1);
 
     playback.togglePause();
@@ -165,6 +177,7 @@ describe('playback channel element', () => {
 
     playback.togglePause();
     flushSync();
+    await flushDeferred();
     expect(playSpy).toHaveBeenCalledTimes(2);
   });
 
@@ -184,7 +197,7 @@ describe('playback channel element', () => {
     expect(pauseSpy).toHaveBeenCalled();
   });
 
-  it('advances the element to the next queued audio on a natural end', () => {
+  it('advances the element to the next queued audio on a natural end', async () => {
     instance = mount(PlaybackChannel, { target: target() });
     const audio = audioEl();
     const playSpy = vi.spyOn(audio, 'play').mockImplementation(() => Promise.resolve());
@@ -195,10 +208,12 @@ describe('playback channel element', () => {
       { src: NEXT_URI, label: 'next.ogg' },
     ]);
     flushSync();
+    await flushDeferred();
     expect(playSpy).toHaveBeenCalledTimes(1);
 
     fire(audio, 'ended');
     flushSync();
+    await flushDeferred();
 
     expect(playback.src).toBe(NEXT_URI);
     expect(playback.label).toBe('next.ogg');
@@ -222,7 +237,7 @@ describe('playback channel element', () => {
     expect(playback.src).toBe('');
   });
 
-  it('stops the previous element when the kind switches from audio to video', () => {
+  it('stops the previous element when the kind switches from audio to video', async () => {
     instance = mount(PlaybackChannel, { target: target() });
     const audio = audioEl();
     const video = videoEl();
@@ -232,10 +247,12 @@ describe('playback channel element', () => {
 
     playback.play(AUDIO_URI, { kind: 'audio', label: 'voice.ogg', ownerChatId: 't-1' });
     flushSync();
+    await flushDeferred();
     expect(audioPlay).toHaveBeenCalledTimes(1);
 
     playback.play(VIDEO_URI, { kind: 'video', label: 'clip.mp4', ownerChatId: 't-1' });
     flushSync();
+    await flushDeferred();
 
     expect(videoPlay).toHaveBeenCalledTimes(1);
     expect(video.getAttribute('src')).toBe(VIDEO_URI);

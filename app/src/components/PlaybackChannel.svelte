@@ -10,6 +10,7 @@
    */
   import { untrack } from 'svelte';
 
+  import { createMediaScheduler } from '../lib/mediaScheduler';
   import { playback } from '../stores/playback.svelte';
 
   let audioEl: HTMLAudioElement | null = $state(null);
@@ -23,6 +24,14 @@
    * are applied to the element.
    */
   let reportedPosition = 0;
+
+  /**
+   * Element play() calls are scheduled, never synchronous: a play() entered
+   * from inside the $effect flush (or from a media event) can deadlock the
+   * WebKit audio session and freeze the app. The scheduler defers it past
+   * the flush and supersedes stale schedules.
+   */
+  const media = createMediaScheduler();
 
   function onTimeUpdate(event: Event): void {
     const el = event.currentTarget as HTMLMediaElement;
@@ -60,6 +69,10 @@
     const video = videoEl;
     if (audio === null || video === null) return;
 
+    // A new channel state invalidates any play() still pending from the
+    // previous one.
+    media.cancel();
+
     if (kind === null || src === '') {
       release(audio);
       release(video);
@@ -79,10 +92,20 @@
     }
 
     if (playing) {
-      if (active.paused) void active.play().catch(() => {});
+      // Deferred past the reactive flush (see `media`): the closure re-checks
+      // the store and element state so an overtaken schedule is a no-op, and
+      // a rejected play() (autoplay policy) never surfaces as an unhandled
+      // rejection.
+      media.schedule(() => {
+        if (!playback.playing || !active.paused) return;
+        const started = active.play() as Promise<void> | undefined;
+        started?.catch(() => {});
+      });
     } else {
       active.pause();
     }
+
+    return () => media.cancel();
   });
 
   // Store-to-element seek sync: apply only positions that did not come from

@@ -5,7 +5,13 @@
  * persisted-thread CRUD.
  */
 import { transport } from '../transport';
-import type { StoredThread, ThreadMeta } from '../transport/types';
+import type { StoredAttachment, StoredThread, ThreadMeta } from '../transport/types';
+
+function newMessageId(): string {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
 
 class ThreadsStore {
   list = $state<ThreadMeta[]>([]);
@@ -91,6 +97,37 @@ class ThreadsStore {
   async setGroup(threadId: string, group: string | null): Promise<void> {
     const stored = await this.load(threadId);
     await this.save({ ...stored, group });
+  }
+
+  /**
+   * Append one local user-role message to a stored thread's snapshot (the
+   * collection forward target). No backend turn is started: the forwarded text
+   * is inserted as a user message the user can then send or keep. Stored
+   * attachments ride along when given (the forward-out path stages the files
+   * into the target thread's uploads dir first). Only for background threads;
+   * the open thread goes through `ChatState`.
+   */
+  async appendUserMessage(
+    threadId: string,
+    content: string,
+    attachments?: StoredAttachment[],
+  ): Promise<void> {
+    const stored = await this.load(threadId);
+    const now = Date.now();
+    await this.save({
+      ...stored,
+      messages: [
+        ...stored.messages,
+        {
+          id: newMessageId(),
+          role: 'user',
+          content,
+          createdAt: now,
+          attachments: attachments?.length ? attachments : null,
+        },
+      ],
+      updatedAt: now,
+    });
   }
 }
 

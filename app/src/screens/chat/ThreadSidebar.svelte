@@ -11,10 +11,11 @@
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
   import { partitionByFolder } from '../../stores/folderGroups';
   import { groupThreadsByAge } from '../../stores/groupThreads';
+  import { collections } from '../../stores/collections.svelte';
   import { groups } from '../../stores/groups.svelte';
   import { playback } from '../../stores/playback.svelte';
   import { threads } from '../../stores/threads.svelte';
-  import type { ThreadMeta } from '../../transport/types';
+  import type { CollectionMeta, ThreadMeta } from '../../transport/types';
   import {
     clampSidebarWidth,
     loadSidebarWidth,
@@ -32,14 +33,42 @@
     // an unhandled rejection in the webview; the sidebar shows the empty state.
     threads.refresh().catch(() => {});
     groups.refresh().catch(() => {});
+    collections.refresh().catch(() => {});
   });
 
   /**
-   * Folder groups (roadmap item 9) first, then the ungrouped threads through
-   * the existing age grouping; every thread lands in exactly one section. The
-   * persisted group list is unioned in, so an empty group still renders.
+   * One sidebar row: a chat thread or a collection. Collections share the
+   * thread projection shape (so one grouping pass covers both) plus a `kind`
+   * discriminator that drives the row rendering and the context menu.
    */
-  const partition = $derived(partitionByFolder(threads.list, groups.list));
+  type SidebarRow = ThreadMeta & { kind: 'thread' | 'collection' };
+
+  const threadRows = $derived<SidebarRow[]>(
+    threads.list.map((thread) => ({ ...thread, kind: 'thread' as const })),
+  );
+  const collectionRows = $derived<SidebarRow[]>(
+    collections.list.map((collection) => ({
+      id: collection.id,
+      title: collection.title,
+      createdAt: collection.createdAt,
+      updatedAt: collection.updatedAt,
+      messageCount: collection.entryCount,
+      lastModel: null,
+      group: collection.group ?? null,
+      kind: 'collection' as const,
+    })),
+  );
+
+  /**
+   * Folder groups (roadmap item 9) first, then the ungrouped rows through the
+   * existing age grouping; every row lands in exactly one section. Collections
+   * participate in the same grouping (they carry a group name from the shared
+   * folder namespace), merged with the threads by last activity.
+   */
+  const sidebarRows = $derived<SidebarRow[]>(
+    [...collectionRows, ...threadRows].sort((a, b) => b.updatedAt - a.updatedAt),
+  );
+  const partition = $derived(partitionByFolder<SidebarRow>(sidebarRows, groups.list));
   const ageGroups = $derived(groupThreadsByAge(partition.ungrouped));
 
   /**
@@ -75,7 +104,8 @@
       typing ||
       searchOpen ||
       pendingDelete !== null ||
-      pendingGroupDelete !== null
+      pendingGroupDelete !== null ||
+      pendingCollectionDelete !== null
     )
       return;
     event.preventDefault();
@@ -84,7 +114,18 @@
 
 
   async function open(id: string): Promise<void> {
+    // Opening a chat leaves the read-only collection view.
+    collections.close();
     await chat.openThread(id);
+  }
+
+  /** Open one collection in the read-only view (never through the chat pipeline). */
+  async function openCollection(id: string): Promise<void> {
+    try {
+      await collections.open(id);
+    } catch {
+      // A failed load leaves the previous view in place.
+    }
   }
 
   // --- Delete confirmation (modal) -----------------------------------------
@@ -355,6 +396,8 @@
     bgMenuOpen = true;
     creatingGroup = false;
     newGroupName = '';
+    creatingCollection = false;
+    newCollectionName = '';
     bgMenuX = event.clientX;
     bgMenuY = event.clientY;
   }
@@ -363,6 +406,8 @@
     bgMenuOpen = false;
     creatingGroup = false;
     newGroupName = '';
+    creatingCollection = false;
+    newCollectionName = '';
   }
 
   /** The "New group" item switches the menu into its inline name entry. */
@@ -431,6 +476,9 @@
       // The open thread's own group override must follow the rename, or its
       // next regular snapshot save would restore the old name.
       chat.applyGroupRename(name, next);
+      // Collections share the folder namespace: re-file them so a renamed
+      // group never strands a collection under a name the group list dropped.
+      await collections.renameGroup(name, next);
       await threads.refresh();
     } catch {
       // A transport failure keeps the previous name everywhere.
@@ -458,9 +506,139 @@
     try {
       await groups.remove(name);
       chat.clearGroup(name);
+      // Collections share the folder namespace: ungroup them so a deleted
+      // group never resurrects as a phantom folder header.
+      await collections.clearGroup(name);
       await threads.refresh();
     } catch {
       // The group and its threads stay as they were.
+    }
+  }
+
+  // --- Collections (desktop-local forwarded-message canvases) ---------------
+
+  /** The collection fields the sidebar menus need (a row carries no more). */
+  type CollectionTarget = Pick<CollectionMeta, 'id' | 'title'>;
+
+  /** The collection whose context menu is open. */
+  let collectionMenuFor = $state<CollectionTarget | null>(null);
+  let collectionMenuX = $state(0);
+  let collectionMenuY = $state(0);
+  /** The collection the "Move to group" flow targets; non-null switches the menu. */
+  let collectionMoveFor = $state<CollectionTarget | null>(null);
+  /** The collection being renamed inline. */
+  let editingCollectionId = $state<string | null>(null);
+  /** The collection whose delete confirmation modal is open. */
+  let pendingCollectionDelete = $state<CollectionTarget | null>(null);
+  /** The background menu is showing its inline "New collection" name entry. */
+  let creatingCollection = $state(false);
+  let newCollectionName = $state('');
+
+  function openCollectionMenu(meta: CollectionTarget, event: MouseEvent): void {
+    event.preventDefault();
+    menuFor = null;
+    moveFor = null;
+    closeBackgroundMenu();
+    closeGroupMenu();
+    collectionMoveFor = null;
+    enteringNewGroup = false;
+    newGroupValue = '';
+    collectionMenuFor = meta;
+    collectionMenuX = event.clientX;
+    collectionMenuY = event.clientY;
+  }
+
+  function closeCollectionMenu(): void {
+    collectionMenuFor = null;
+    collectionMoveFor = null;
+    enteringNewGroup = false;
+    newGroupValue = '';
+  }
+
+  function startCollectionRename(meta: CollectionTarget): void {
+    closeCollectionMenu();
+    editingCollectionId = meta.id;
+    editValue = meta.title;
+  }
+
+  function cancelCollectionRename(): void {
+    editingCollectionId = null;
+  }
+
+  async function commitCollectionRename(id: string): Promise<void> {
+    // Enter already committed (the input unmounted): the trailing blur of the
+    // removal must be a no-op.
+    if (editingCollectionId !== id) return;
+    editingCollectionId = null;
+    const meta = collections.list.find((c) => c.id === id);
+    const title = editValue.trim();
+    if (!meta || title === '' || title === meta.title) return;
+    try {
+      await collections.rename(id, title);
+    } catch {
+      // Transport failure keeps the previous title.
+    }
+  }
+
+  function startCollectionMove(meta: CollectionTarget): void {
+    collectionMoveFor = meta;
+    enteringNewGroup = false;
+    newGroupValue = '';
+  }
+
+  function commitNewCollectionGroup(): void {
+    const name = newGroupValue.trim();
+    if (name === '') return;
+    void commitCollectionGroup(name);
+  }
+
+  async function commitCollectionGroup(name: string | null): Promise<void> {
+    const meta = collectionMoveFor;
+    collectionMoveFor = null;
+    enteringNewGroup = false;
+    newGroupValue = '';
+    if (meta === null) return;
+    try {
+      await collections.setGroup(meta.id, name);
+    } catch {
+      // Transport failure keeps the previous placement.
+    }
+  }
+
+  function askCollectionDelete(meta: CollectionTarget): void {
+    closeCollectionMenu();
+    pendingCollectionDelete = meta;
+  }
+
+  function cancelCollectionDelete(): void {
+    pendingCollectionDelete = null;
+  }
+
+  async function removeCollection(): Promise<void> {
+    const meta = pendingCollectionDelete;
+    pendingCollectionDelete = null;
+    if (meta === null) return;
+    try {
+      await collections.remove(meta.id);
+    } catch {
+      // Deletion failed: keep the row as-is.
+    }
+  }
+
+  /** The background menu's "New collection" item switches into its name entry. */
+  function startNewCollection(): void {
+    creatingCollection = true;
+    newCollectionName = '';
+  }
+
+  async function commitNewCollection(): Promise<void> {
+    const name = newCollectionName.trim();
+    closeBackgroundMenu();
+    if (name === '') return;
+    try {
+      await collections.create(name);
+    } catch {
+      // A transport failure leaves the previous list in place.
     }
   }
 </script>
@@ -478,12 +656,16 @@
     if (groupMenuFor !== null && !target?.closest('[data-group-menu]')) {
       closeGroupMenu();
     }
+    if (collectionMenuFor !== null && !target?.closest('[data-collection-menu]')) {
+      closeCollectionMenu();
+    }
   }}
   onkeydown={(event) => {
-    if (event.key === 'Escape' && editingId === null) {
+    if (event.key === 'Escape' && editingId === null && editingCollectionId === null) {
       closeMenu();
       closeBackgroundMenu();
       closeGroupMenu();
+      closeCollectionMenu();
     }
     handleShortcut(event);
   }}
@@ -609,6 +791,41 @@
       </div>
     {/snippet}
 
+    {#snippet collectionRow(row: SidebarRow)}
+      <div class="thread" class:active={collections.selected?.id === row.id}>
+        <button
+          type="button"
+          class="thread-open"
+          onclick={() => void openCollection(row.id)}
+          oncontextmenu={(event) => openCollectionMenu(row, event)}
+          data-testid="collection-item"
+        >
+          {#if editingCollectionId === row.id}
+            <input
+              class="t-edit"
+              data-testid="collection-rename-input"
+              bind:value={editValue}
+              use:autofocus
+              onkeydown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  void commitCollectionRename(row.id);
+                } else if (event.key === 'Escape') {
+                  cancelCollectionRename();
+                }
+              }}
+              onblur={() => void commitCollectionRename(row.id)}
+            />
+          {:else}
+            <span class="t-title">{row.title}</span>
+          {/if}
+          <span class="t-meta">
+            <span class="t-model" data-testid="collection-subtitle">collection</span>
+          </span>
+        </button>
+      </div>
+    {/snippet}
+
     {#each partition.folders as folder (folder.name)}
       {#if renamingGroup === folder.name}
         <div class="thread-group folder-header">
@@ -652,8 +869,12 @@
       {/if}
       {#if !collapsedFolders[folder.name]}
         <div class="thread-group-items" role="group" aria-label="{folder.name} group">
-          {#each folder.threads as thread (thread.id)}
-            {@render threadRow(thread)}
+          {#each folder.threads as row (row.id)}
+            {#if row.kind === 'collection'}
+              {@render collectionRow(row)}
+            {:else}
+              {@render threadRow(row)}
+            {/if}
           {/each}
         </div>
       {/if}
@@ -661,12 +882,16 @@
     {#each ageGroups as group (group.key)}
       <div class="thread-group" id="thread-group-{group.key}">{group.label}</div>
       <div class="thread-group-items" role="group" aria-labelledby="thread-group-{group.key}">
-        {#each group.threads as thread (thread.id)}
-          {@render threadRow(thread)}
+        {#each group.threads as row (row.id)}
+          {#if row.kind === 'collection'}
+            {@render collectionRow(row)}
+          {:else}
+            {@render threadRow(row)}
+          {/if}
         {/each}
       </div>
     {/each}
-    {#if threads.list.length === 0 && !threads.loading}
+    {#if sidebarRows.length === 0 && !threads.loading}
       <p class="thread-empty">No saved threads yet.</p>
     {/if}
   </nav>
@@ -806,6 +1031,22 @@
           }
         }}
       />
+    {:else if creatingCollection}
+      <input
+        class="g-edit"
+        placeholder="New collection name"
+        data-testid="new-collection-input"
+        bind:value={newCollectionName}
+        use:autofocus
+        onkeydown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            void commitNewCollection();
+          } else if (event.key === 'Escape') {
+            closeBackgroundMenu();
+          }
+        }}
+      />
     {:else}
       <button
         type="button"
@@ -815,6 +1056,15 @@
         data-testid="sidebar-new-group-action"
       >
         New group
+      </button>
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={startNewCollection}
+        data-testid="sidebar-new-collection-action"
+      >
+        New collection
       </button>
     {/if}
   </div>
@@ -849,6 +1099,94 @@
   </div>
 {/if}
 
+{#if collectionMenuFor !== null}
+  <div
+    class="ctx-menu"
+    role="menu"
+    data-collection-menu=""
+    data-testid="collection-context-menu"
+    style="left: {collectionMenuX}px; top: {collectionMenuY}px;"
+  >
+    {#if collectionMoveFor === null}
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => collectionMenuFor !== null && startCollectionRename(collectionMenuFor)}
+        data-testid="collection-rename-action"
+      >
+        Rename
+      </button>
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => collectionMenuFor !== null && startCollectionMove(collectionMenuFor)}
+        data-testid="collection-move-action"
+      >
+        Move to group
+      </button>
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => collectionMenuFor !== null && askCollectionDelete(collectionMenuFor)}
+        data-testid="collection-delete-action"
+      >
+        Delete collection
+      </button>
+    {:else}
+      {#each partition.folders as folder (folder.name)}
+        <button
+          type="button"
+          class="ctx-item"
+          role="menuitem"
+          onclick={() => void commitCollectionGroup(folder.name)}
+          data-testid="folder-option"
+        >
+          {folder.name}
+        </button>
+      {/each}
+      {#if enteringNewGroup}
+        <input
+          class="g-edit"
+          placeholder="New group name"
+          data-testid="new-group-input"
+          bind:value={newGroupValue}
+          use:autofocus
+          onkeydown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              commitNewCollectionGroup();
+            } else if (event.key === 'Escape') {
+              closeCollectionMenu();
+            }
+          }}
+        />
+      {:else}
+        <button
+          type="button"
+          class="ctx-item"
+          role="menuitem"
+          onclick={() => (enteringNewGroup = true)}
+          data-testid="new-group-action"
+        >
+          New group…
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        onclick={() => void commitCollectionGroup(null)}
+        data-testid="no-group-action"
+      >
+        No group
+      </button>
+    {/if}
+  </div>
+{/if}
+
 {#if pendingGroupDelete !== null}
   <ConfirmDialog
     title="Delete group"
@@ -863,6 +1201,22 @@
       The chats in this group are not deleted: they stay in your sidebar and simply become
       ungrouped.
     </p>
+  </ConfirmDialog>
+{/if}
+
+{#if pendingCollectionDelete !== null}
+  <ConfirmDialog
+    title="Delete collection"
+    onconfirm={() => void removeCollection()}
+    oncancel={cancelCollectionDelete}
+  >
+    <p class="del-text">
+      Delete collection
+      <span class="del-title" title={pendingCollectionDelete.title}
+        >"{pendingCollectionDelete.title}"</span
+      >?
+    </p>
+    <p>This action cannot be undone.</p>
   </ConfirmDialog>
 {/if}
 

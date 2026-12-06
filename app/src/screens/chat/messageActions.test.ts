@@ -82,7 +82,7 @@ afterEach(() => {
 });
 
 describe('per-message action row', () => {
-  it('shows copy and delete on a settled message, no forward without the collections seam', async () => {
+  it('shows copy, delete and forward on a settled message', async () => {
     seed();
     const instance = mount(ChatScreen, { target: target() });
     flushSync();
@@ -93,7 +93,7 @@ describe('per-message action row', () => {
     for (const row of rows) {
       expect(row.querySelector('[data-testid="msg-action-copy"]')).not.toBeNull();
       expect(row.querySelector('[data-testid="msg-action-delete"]')).not.toBeNull();
-      expect(row.querySelector('[data-testid="msg-action-forward"]')).toBeNull();
+      expect(row.querySelector('[data-testid="msg-action-forward"]')).not.toBeNull();
     }
 
     unmount(instance);
