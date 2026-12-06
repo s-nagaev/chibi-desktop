@@ -81,10 +81,10 @@
     align-items: center;
     gap: 2px;
     margin-top: 2px;
-    /* Hidden until the reader hovers the message block (or focuses a
-       control); ChatScreen owns the reveal rules, keyed on the wrapper. */
-    opacity: 0;
-    visibility: hidden;
+    /* Always visible but quiet: the muted row is discoverable without any
+       hover (the icons were invisible until hover and went unnoticed);
+       ChatScreen raises the row to full opacity on hover or focus. */
+    opacity: 0.4;
     transition: opacity 0.12s ease;
   }
 

@@ -522,12 +522,11 @@
     margin-top: var(--sp-7);
   }
 
-  /* Hover reveal of the per-message action row (MessageActions owns the
-     hidden-by-default styling). Focus keeps it up for keyboard use. */
+  /* The per-message action row (MessageActions) is always visible at a muted
+     opacity; hover or focus raises it to full opacity for keyboard use. */
   .msg-block:hover :global(.msg-actions),
   .msg-block:focus-within :global(.msg-actions) {
     opacity: 1;
-    visibility: visible;
   }
 
   /* Restore affordance for UI-only hidden messages (transcript filter). */
