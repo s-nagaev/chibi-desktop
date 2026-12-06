@@ -20,7 +20,8 @@
   import ForwardDialog from './chat/ForwardDialog.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import { toStoredAttachment } from './chat/media';
-  import type { ForwardPayload } from './chat/forward';
+  import type { AttachmentView } from './chat/media';
+  import { payloadFromAttachment, type ForwardPayload } from './chat/forward';
   import type { ChatMessage } from './chat/state.svelte';
   import SubagentPanel from './chat/SubagentPanel.svelte';
   import Composer from './chat/Composer.svelte';
@@ -213,7 +214,9 @@
 
   // Delegated on the transcript (a JS listener, like the scroll probe): any
   // right-click inside a bubble opens the menu at the cursor; right-clicks
-  // elsewhere keep the native menu.
+  // elsewhere keep the native menu. A right-click on one attachment
+  // (`[data-att-payload]`, tagged by MessageBubble) additionally arms the
+  // single-file forward action for that attachment.
   function handleMessageContextMenu(event: MouseEvent): void {
     const target = event.target as Element | null;
     const bubble = target?.closest('[data-msg-id]');
@@ -221,6 +224,15 @@
     const message = chat.messages.find((m) => m.id === bubble.getAttribute('data-msg-id'));
     if (message === undefined) return;
     event.preventDefault();
+    const tag = target?.closest('[data-att-payload]');
+    menuAttachment =
+      tag !== null && tag !== undefined
+        ? (message.attachments?.find(
+            (v) =>
+              v.payload === tag.getAttribute('data-att-payload') &&
+              v.filename === tag.getAttribute('data-att-filename'),
+          ) ?? null)
+        : null;
     menuMessage = message;
     menuX = event.clientX;
     menuY = event.clientY;
@@ -228,6 +240,7 @@
 
   function closeMessageMenu(): void {
     menuMessage = null;
+    menuAttachment = null;
   }
 
   // --- Forward a chat message into a collection (desktop-local) ------------
@@ -235,6 +248,12 @@
   // the per-message action row surface the same entry through it.
 
   let forwardPayload = $state<ForwardPayload | null>(null);
+
+  /**
+   * The attachment the open context menu was triggered on (right-click on one
+   * media block), if any: it arms the single-file forward action.
+   */
+  let menuAttachment = $state<AttachmentView | null>(null);
 
   /** Snapshot a `ChatMessage` + its origin into a reusable forward payload. */
   function payloadFromMessage(message: ChatMessage): ForwardPayload {
@@ -272,6 +291,24 @@
   function forwardMessage(message: ChatMessage): void {
     closeMessageMenu();
     forwardPayload = payloadFromMessage(message);
+  }
+
+  /**
+   * Forward the one attachment the context menu was opened on into a
+   * collection: the entry carries exactly that file (provenance still names
+   * the source thread), not the whole message.
+   */
+  function forwardAttachment(): void {
+    const message = menuMessage;
+    const attachment = menuAttachment;
+    if (message === null || attachment === null) return;
+    closeMessageMenu();
+    forwardPayload = payloadFromAttachment(
+      message,
+      toStoredAttachment(attachment),
+      chat.threadId,
+      chat.title,
+    );
   }
 
   $effect(() => {
@@ -399,6 +436,7 @@
       onclose={closeMessageMenu}
       ondelete={askHideMessage}
       onforward={forwardMessage}
+      onforwardfile={menuAttachment !== null ? forwardAttachment : undefined}
     />
   {/if}
 

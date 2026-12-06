@@ -459,6 +459,13 @@ export interface CollectionEntry {
   sourceThreadTitle: string;
   /** `user` | `agent`. */
   provenance: string;
+  /**
+   * `'file'` when the entry snapshots a single attachment instead of a whole
+   * message (the attachment forward). Optional/additive: entries written
+   * before the field exist without it, and the thread store round-trips it
+   * verbatim in `extra`.
+   */
+  forwardKind?: string | null;
   /** The content snapshot. */
   message: StoredMessage;
 }

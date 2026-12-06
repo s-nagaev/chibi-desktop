@@ -177,7 +177,12 @@
         data-testid={userAttachmentGrid ? 'att-grid' : 'att-set'}
       >
         {#each message.attachments as view (view.id)}
-          <AttachmentMedia {view} role="user" {ownerChatId} />
+          <!-- The wrapper only tags the attachment for the transcript's
+               context-menu delegation (Forward file); display: contents keeps
+               the layout identical to the unwrapped media. -->
+          <div class="att-fwd" data-att-payload={view.payload} data-att-filename={view.filename}>
+            <AttachmentMedia {view} role="user" {ownerChatId} />
+          </div>
         {/each}
       </div>
     {/if}
@@ -193,7 +198,9 @@
          player, file download row). -->
     <div class="att-media" data-testid="att-media">
       {#each message.attachments as view (view.id)}
-        <AttachmentMedia {view} role="assistant" {ownerChatId} />
+        <div class="att-fwd" data-att-payload={view.payload} data-att-filename={view.filename}>
+          <AttachmentMedia {view} role="assistant" {ownerChatId} />
+        </div>
       {/each}
     </div>
   {/if}
@@ -283,6 +290,12 @@
     align-items: flex-end;
     gap: var(--sp-2);
     margin: 0 0 var(--sp-2);
+  }
+
+  /* The per-attachment context-menu tag: layout-transparent (the media keeps
+     styling itself in AttachmentMedia), only the data attributes matter. */
+  .att-fwd {
+    display: contents;
   }
 
   /* Multiple user images: the mockup's two-column grid (conv-t6). The thumb

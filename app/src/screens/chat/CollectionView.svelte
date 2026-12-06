@@ -10,7 +10,7 @@
   import { attachmentViewFromStored } from './media';
   import MessageBubble from './MessageBubble.svelte';
   import ForwardDialog from './ForwardDialog.svelte';
-  import { provenanceLabel, type ForwardPayload } from './forward';
+  import { isFileForwardEntry, provenanceLabel, type ForwardPayload } from './forward';
   import type { ChatState, ChatMessage } from './state.svelte';
   import type { CollectionEntry } from '../../transport/types';
 
@@ -92,7 +92,11 @@
       {#each collections.selected?.messages ?? [] as entry (entry.id)}
         <div class="entry" data-testid="collection-entry">
           <div class="prov" data-testid="collection-entry-provenance">
-            Forwarded from
+            {#if isFileForwardEntry(entry)}
+              File forwarded from
+            {:else}
+              Forwarded from
+            {/if}
             <span class="prov-title">{entry.sourceThreadTitle || 'a chat'}</span>
             (by {provenanceLabel(entry.provenance)})
             <button

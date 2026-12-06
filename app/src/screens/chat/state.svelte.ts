@@ -33,6 +33,7 @@ import type {
   ModelEntry,
   ReadyInfo,
   RequestAttachmentSpec,
+  StoredAttachment,
   StoredMessage,
   StoredThread,
   ThreadRenamedEvent,
@@ -1017,10 +1018,12 @@ export class ChatState {
   /**
    * Append one local user-role message to the open thread and snapshot it, with
    * no backend turn (the collection "forward into an agent thread" path inserts
-   * the forwarded text as a user message the user can then send or keep). The
-   * background-thread twin lives on the threads store (`appendUserMessage`).
+   * the forwarded text as a user message the user can then send or keep).
+   * Stored attachments ride along when given (the forward-out path stages the
+   * files into this thread's uploads dir first). The background-thread twin
+   * lives on the threads store (`appendUserMessage`).
    */
-  async appendLocalUserMessage(content: string): Promise<void> {
+  async appendLocalUserMessage(content: string, attachments?: StoredAttachment[]): Promise<void> {
     if (this.threadId === '') return;
     this.messages.push({
       id: newId(),
@@ -1029,6 +1032,7 @@ export class ChatState {
       createdAt: Date.now(),
       streaming: false,
       lost: false,
+      attachments: attachments?.length ? attachments.map(attachmentViewFromStored) : undefined,
     });
     await this.save();
   }

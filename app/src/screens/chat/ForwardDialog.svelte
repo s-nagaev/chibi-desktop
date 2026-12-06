@@ -10,14 +10,19 @@
    *   user-role message, with an optional user comment composed ahead of the
    *   forwarded body.
    *
-   * Nothing here touches the backend: a collection is desktop-local and a
-   * forward into a thread only writes the local thread snapshot.
+   * Nothing here touches the backend on the collection side (a collection is
+   * desktop-local). A forward into a thread stages the payload's file
+   * attachments into the target thread's uploads dir (`stage_upload`) so the
+   * inserted message carries working media; the text itself still only writes
+   * the local thread snapshot.
    */
   import { untrack } from 'svelte';
 
+  import { transport } from '../../transport';
   import { collections } from '../../stores/collections.svelte';
   import { threads } from '../../stores/threads.svelte';
   import { composeForwardedContent, entryFromPayload, type ForwardPayload } from './forward';
+  import type { StoredAttachment } from '../../transport/types';
   import type { ChatState } from './state.svelte';
 
   let {
@@ -52,6 +57,31 @@
 
   const title = $derived(mode === 'into-collection' ? 'Forward to collection' : 'Forward to thread');
 
+  /**
+   * Stage the payload's file attachments into the target thread's uploads dir:
+   * each staged copy's path replaces the source payload so the inserted
+   * message carries working media in the destination thread. URL-sourced
+   * attachments need no copy and ride along unchanged.
+   */
+  async function stageAttachments(
+    attachments: StoredAttachment[],
+    threadId: string,
+  ): Promise<StoredAttachment[]> {
+    const staged: StoredAttachment[] = [];
+    for (const attachment of attachments) {
+      if (attachment.source === 'url') {
+        staged.push(attachment);
+        continue;
+      }
+      const copy = await transport.invoke('stage_upload', {
+        sourcePath: attachment.payload,
+        threadId,
+      });
+      staged.push({ ...attachment, payload: copy.path, size: copy.size });
+    }
+    return staged;
+  }
+
   async function confirm(): Promise<void> {
     if (busy) return;
     error = null;
@@ -71,10 +101,12 @@
         await collections.addEntry(targetId, entryFromPayload(payload));
       } else {
         const content = composeForwardedContent(comment, payload);
+        const carried = payload.attachments ?? [];
+        const attachments = carried.length > 0 ? await stageAttachments(carried, pick) : undefined;
         if (chat && pick === chat.threadId) {
-          await chat.appendLocalUserMessage(content);
+          await chat.appendLocalUserMessage(content, attachments);
         } else {
-          await threads.appendUserMessage(pick, content);
+          await threads.appendUserMessage(pick, content, attachments);
         }
       }
       onclose();

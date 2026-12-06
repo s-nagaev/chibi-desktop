@@ -22,6 +22,7 @@
     onclose,
     ondelete,
     onforward,
+    onforwardfile,
   }: {
     x: number;
     y: number;
@@ -30,6 +31,11 @@
     ondelete?: (message: ChatMessage) => void;
     /** Forward this message into a collection; omitted hides the action. */
     onforward?: (message: ChatMessage) => void;
+    /**
+     * Forward the one attachment the menu was opened on (the caller resolves
+     * it from the right-click target); omitted hides the action.
+     */
+    onforwardfile?: () => void;
   } = $props();
 
   let menu: HTMLDivElement | null = $state(null);
@@ -105,6 +111,20 @@
       }}
     >
       Forward to collection
+    </button>
+  {/if}
+  {#if onforwardfile !== undefined && !message.streaming}
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      data-testid="msg-forward-file-action"
+      onclick={() => {
+        onforwardfile?.();
+        onclose();
+      }}
+    >
+      Forward file
     </button>
   {/if}
   {#if ondelete !== undefined && !message.streaming}

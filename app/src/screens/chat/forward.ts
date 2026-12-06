@@ -25,6 +25,11 @@ export interface ForwardPayload {
   thoughts?: string;
   toolCalls?: StoredToolCall[];
   attachments?: StoredAttachment[];
+  /**
+   * True when the payload snapshots a single attachment instead of the whole
+   * message (the "Forward file" action); the content is the file name.
+   */
+  fileForward?: boolean;
   /** Origin thread id. */
   sourceThreadId: string;
   /** Origin thread title at forward time (display). */
@@ -42,6 +47,38 @@ export function provenanceOf(payload: ForwardPayload): 'user' | 'agent' {
 /** Human label of a provenance value, for the read-only collection view. */
 export function provenanceLabel(provenance: string): string {
   return provenance === 'user' ? 'you' : 'chibi';
+}
+
+/**
+ * Snapshot one attachment (not the whole message) into a forward payload:
+ * the content names the file, and the attachments list carries exactly the
+ * forwarded file so the collection entry keeps the media playable. The
+ * message's text, tool calls and other attachments stay behind.
+ */
+export function payloadFromAttachment(
+  message: {
+    id: string;
+    role: 'user' | 'assistant';
+    createdAt: number;
+    model?: string;
+    thoughts?: string;
+  },
+  attachment: StoredAttachment,
+  sourceThreadId: string,
+  sourceThreadTitle: string,
+): ForwardPayload {
+  return {
+    messageId: message.id,
+    role: message.role,
+    content: attachment.filename,
+    createdAt: message.createdAt,
+    model: message.model,
+    thoughts: message.thoughts,
+    attachments: [attachment],
+    fileForward: true,
+    sourceThreadId,
+    sourceThreadTitle,
+  };
 }
 
 function newId(): string {
@@ -70,6 +107,7 @@ export function entryFromPayload(payload: ForwardPayload): CollectionEntry {
     sourceThreadId: payload.sourceThreadId,
     sourceThreadTitle: payload.sourceThreadTitle,
     provenance: provenanceOf(payload),
+    forwardKind: payload.fileForward === true ? 'file' : null,
     message: {
       id: payload.messageId,
       role: payload.role,
@@ -83,4 +121,21 @@ export function entryFromPayload(payload: ForwardPayload): CollectionEntry {
       attachments: payload.attachments ?? null,
     },
   };
+}
+
+/**
+ * Whether a collection entry snapshots a single file (the "Forward file"
+ * action) rather than a whole message. Entries written before the marker
+ * carry no `forwardKind`, so the original shape identifies them: one
+ * attachment whose snapshot content is exactly the file name.
+ */
+export function isFileForwardEntry(entry: CollectionEntry): boolean {
+  if (entry.forwardKind !== undefined && entry.forwardKind !== null) {
+    return entry.forwardKind === 'file';
+  }
+  const message = entry.message;
+  const attachments = message.attachments ?? [];
+  return (
+    attachments.length === 1 && message.content !== '' && message.content === attachments[0].filename
+  );
 }
