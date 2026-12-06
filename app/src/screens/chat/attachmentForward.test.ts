@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import ForwardDialog from './ForwardDialog.svelte';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { StoredAttachment, StoredThread } from '../../transport/types';
 import { threads } from '../../stores/threads.svelte';
-import { entryFromPayload, isFileForwardEntry, payloadFromAttachment } from './forward';
+import { entryFromPayload, isFileForwardEntry, payloadFromAttachment, type ForwardPayload } from './forward';
 import { ChatState } from './state.svelte';
 
 const mock = () => transport as MockTransport;
@@ -224,5 +226,163 @@ describe('threads.appendUserMessage with attachments (forward into a background 
     const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
     const thread = (save?.args as { thread: StoredThread }).thread;
     expect(thread.messages[thread.messages.length - 1].attachments).toBeNull();
+  });
+});
+
+
+describe('ForwardDialog to-thread with attachments (the staging path)', () => {
+  const TARGET: ForwardPayload = {
+    messageId: 'm-1',
+    role: 'assistant',
+    content: 'voice-memo.mp3',
+    createdAt: 1_000,
+    attachments: [storedAttachment],
+    sourceThreadId: 't-src',
+    sourceThreadTitle: 'Source chat',
+  };
+
+  /** Invocations after a point in time (the shared log accumulates across tests). */
+  function invocationsSince(before: number): { cmd: string; args: unknown }[] {
+    return mock().invocations.slice(before) as { cmd: string; args: unknown }[];
+  }
+
+  function dialogTarget(): HTMLElement {
+    document.body.innerHTML = '';
+    const div = document.createElement('div');
+    document.body.appendChild(div);
+    return div;
+  }
+
+  function mountDialog(payload: ForwardPayload): { instance: ReturnType<typeof mount>; closed: () => boolean } {
+    let closed = false;
+    const instance = mount(ForwardDialog, {
+      target: dialogTarget(),
+      props: { payload, mode: 'to-thread', chat: null, onclose: () => (closed = true) },
+    });
+    flushSync();
+    return { instance, closed: () => closed };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('stages the file into the target thread and appends the staged path', async () => {
+    mock()
+      .respond('thread_list', [
+        { id: 't-dst', title: 'Destination', createdAt: 0, updatedAt: 0, messageCount: 0 },
+      ])
+      .respond('thread_load', {
+        id: 't-dst',
+        title: 'Destination',
+        createdAt: 0,
+        messages: [],
+      })
+      .respond('thread_save', {
+        id: 't-dst',
+        title: 'Destination',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 1,
+      })
+      .respond('stage_upload', {
+        path: '/storage/threads/t-dst/uploads/staged-copy.mp3',
+        size: 654_321,
+      });
+
+    // The dialog preselects the first thread from the store's sidebar list,
+    // which only a refresh populates (no ChatScreen mounts here).
+    await threads.refresh();
+    const before = mock().invocations.length;
+    const { instance, closed } = mountDialog(TARGET);
+    (document.body.querySelector('[data-testid="forward-confirm"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(closed()).toBe(true));
+
+    const calls = invocationsSince(before);
+    const stage = calls.find((i) => i.cmd === 'stage_upload');
+    expect(stage?.args).toEqual({
+      sourcePath: '/storage/threads/t1/uploads/voice-memo.mp3',
+      threadId: 't-dst',
+    });
+
+    const save = calls.filter((i) => i.cmd === 'thread_save').pop();
+    const thread = (save?.args as { thread: StoredThread }).thread;
+    const appended = thread.messages[thread.messages.length - 1];
+    expect(appended.role).toBe('user');
+    expect(appended.content).toContain('voice-memo.mp3');
+    expect(appended.attachments).toEqual([
+      {
+        ...storedAttachment,
+        payload: '/storage/threads/t-dst/uploads/staged-copy.mp3',
+        size: 654_321,
+      },
+    ]);
+
+    unmount(instance);
+  });
+
+  it('aborts with a clear error when the source file is gone, appending nothing', async () => {
+    mock()
+      .respond('thread_list', [
+        { id: 't-dst', title: 'Destination', createdAt: 0, updatedAt: 0, messageCount: 0 },
+      ])
+      .respond(
+        'stage_upload',
+        Object.assign(new Error('No such file or directory'), {
+          code: 'io',
+          message: 'source file is missing',
+        }),
+      );
+
+    await threads.refresh();
+    const before = mock().invocations.length;
+    const { instance } = mountDialog(TARGET);
+    (document.body.querySelector('[data-testid="forward-confirm"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      const error = document.body.querySelector('[data-testid="forward-error"]');
+      expect(error?.textContent).toContain('voice-memo.mp3');
+      expect(error?.textContent).toContain('Nothing was forwarded');
+    });
+
+    // Nothing was appended and nothing was saved (only the refresh ran).
+    const calls = invocationsSince(before);
+    expect(calls.some((i) => i.cmd === 'thread_save')).toBe(false);
+    expect(calls.some((i) => i.cmd === 'thread_load')).toBe(false);
+
+    unmount(instance);
+  });
+
+  it('keeps the text-only path on the wire: no staging round trip', async () => {
+    mock()
+      .respond('thread_list', [
+        { id: 't-dst', title: 'Destination', createdAt: 0, updatedAt: 0, messageCount: 0 },
+      ])
+      .respond('thread_load', {
+        id: 't-dst',
+        title: 'Destination',
+        createdAt: 0,
+        messages: [],
+      })
+      .respond('thread_save', {
+        id: 't-dst',
+        title: 'Destination',
+        createdAt: 0,
+        updatedAt: 0,
+        messageCount: 1,
+      });
+
+    await threads.refresh();
+    const before = mock().invocations.length;
+    const { instance, closed } = mountDialog({ ...TARGET, attachments: undefined, content: 'plain note' });
+    (document.body.querySelector('[data-testid="forward-confirm"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(closed()).toBe(true));
+
+    const calls = invocationsSince(before);
+    expect(calls.some((i) => i.cmd === 'stage_upload')).toBe(false);
+    const save = calls.filter((i) => i.cmd === 'thread_save').pop();
+    const thread = (save?.args as { thread: StoredThread }).thread;
+    expect(thread.messages[thread.messages.length - 1].attachments).toBeNull();
+
+    unmount(instance);
   });
 });

@@ -73,11 +73,21 @@
         staged.push(attachment);
         continue;
       }
-      const copy = await transport.invoke('stage_upload', {
-        sourcePath: attachment.payload,
-        threadId,
-      });
-      staged.push({ ...attachment, payload: copy.path, size: copy.size });
+      try {
+        const copy = await transport.invoke('stage_upload', {
+          sourcePath: attachment.payload,
+          threadId,
+        });
+        staged.push({ ...attachment, payload: copy.path, size: copy.size });
+      } catch (err) {
+        // A missing or unreadable source aborts the whole forward: nothing is
+        // appended, and the dialog names the file instead of leaking a raw
+        // io error (or silently dropping the attachment).
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Could not copy "${attachment.filename}" into the target thread: ${reason}. Nothing was forwarded.`,
+        );
+      }
     }
     return staged;
   }
