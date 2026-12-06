@@ -8,12 +8,17 @@
   import { onMount } from 'svelte';
 
   import { connection } from '../stores/connection.svelte';
+  import { collections } from '../stores/collections.svelte';
   import { playback, type PlaybackQueueEntry } from '../stores/playback.svelte';
   import PlaybackWidget from '../components/PlaybackWidget.svelte';
   import { ChatState } from './chat/state.svelte';
   import ThreadSidebar from './chat/ThreadSidebar.svelte';
   import MessageBubble from './chat/MessageBubble.svelte';
   import MessageContextMenu from './chat/MessageContextMenu.svelte';
+  import CollectionView from './chat/CollectionView.svelte';
+  import ForwardDialog from './chat/ForwardDialog.svelte';
+  import { toStoredAttachment } from './chat/media';
+  import type { ForwardPayload } from './chat/forward';
   import type { ChatMessage } from './chat/state.svelte';
   import SubagentPanel from './chat/SubagentPanel.svelte';
   import Composer from './chat/Composer.svelte';
@@ -201,6 +206,46 @@
     menuMessage = null;
   }
 
+  // --- Forward a chat message into a collection (desktop-local) ------------
+  // The dialog itself is shared (`ForwardDialog`); the message-actions task
+  // will surface the same entry from the per-message action row.
+
+  let forwardPayload = $state<ForwardPayload | null>(null);
+
+  /** Snapshot a `ChatMessage` + its origin into a reusable forward payload. */
+  function payloadFromMessage(message: ChatMessage): ForwardPayload {
+    return {
+      messageId: message.id,
+      role: message.role,
+      content: message.content,
+      createdAt: message.createdAt,
+      model: message.model,
+      thoughts: message.thoughts,
+      toolCalls: message.toolCalls?.length
+        ? message.toolCalls.map((call) => ({
+            id: call.id,
+            name: call.name,
+            args: call.args ?? null,
+            ok: call.ok ?? null,
+            resultPreview: call.resultPreview ?? null,
+            running: call.running,
+          }))
+        : undefined,
+      attachments: message.attachments?.length
+        ? message.attachments.map(toStoredAttachment)
+        : undefined,
+      sourceThreadId: chat.threadId,
+      sourceThreadTitle: chat.title,
+    };
+  }
+
+  function forwardMessage(): void {
+    if (menuMessage === null) return;
+    const payload = payloadFromMessage(menuMessage);
+    closeMessageMenu();
+    forwardPayload = payload;
+  }
+
   $effect(() => {
     const el = conversation;
     if (!el) return;
@@ -234,6 +279,9 @@
 <div class="chat" data-testid="chat-screen">
   <ThreadSidebar {chat} />
 
+  {#if collections.selected !== null}
+    <CollectionView {chat} />
+  {:else}
   <div class="main">
     <header class="topbar">
       <div class="topbar-group">
@@ -298,13 +346,24 @@
       <Composer {chat} {advertised} models={chat.models} />
     </div>
   </div>
+  {/if}
 
   {#if menuMessage !== null}
     <MessageContextMenu
       x={menuX}
       y={menuY}
       text={menuMessage.content}
+      onforward={forwardMessage}
       onclose={closeMessageMenu}
+    />
+  {/if}
+
+  {#if forwardPayload !== null}
+    <ForwardDialog
+      payload={forwardPayload}
+      mode="into-collection"
+      {chat}
+      onclose={() => (forwardPayload = null)}
     />
   {/if}
 

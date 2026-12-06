@@ -1,11 +1,12 @@
 <script lang="ts">
   /**
-   * Copy context menu for a chat message (roadmap item 6): two actions,
-   * Copy and Copy as Markdown. `ChatMessage.content` stores the markdown
-   * source for both roles (user input goes through the same pipeline, see
-   * MessageBubble), so today the two actions copy the same text; the split
-   * keeps the menu shape for a future plain-text extraction of the
-   * assistant role. The third roadmap action, Pin, is a separate design
+   * Copy context menu for a chat message (roadmap item 6): two copy actions
+   * plus, when the caller provides it, a "Forward to collection" action that
+   * hands the message off to the forward dialog. `ChatMessage.content` stores
+   * the markdown source for both roles (user input goes through the same
+   * pipeline, see MessageBubble), so today the two copy actions copy the same
+   * text; the split keeps the menu shape for a future plain-text extraction of
+   * the assistant role. The third roadmap action, Pin, is a separate design
    * track and intentionally absent here.
    */
   import { copyText } from '../../lib/clipboard';
@@ -15,8 +16,16 @@
     x,
     y,
     text,
+    onforward,
     onclose,
-  }: { x: number; y: number; text: string; onclose: () => void } = $props();
+  }: {
+    x: number;
+    y: number;
+    text: string;
+    /** Forward this message into a collection; omitted hides the action. */
+    onforward?: () => void;
+    onclose: () => void;
+  } = $props();
 
   let menu: HTMLDivElement | null = $state(null);
   let left = $state(0);
@@ -79,6 +88,17 @@
   >
     {copied === 'markdown' ? 'Copied' : 'Copy as Markdown'}
   </button>
+  {#if onforward}
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      data-testid="msg-forward-action"
+      onclick={() => onforward?.()}
+    >
+      Forward to collection
+    </button>
+  {/if}
 </div>
 
 <style>

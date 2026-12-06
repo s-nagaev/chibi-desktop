@@ -1,0 +1,86 @@
+/**
+ * Shared model for message forwarding (desktop-client-only). A forward carries
+ * a plain content snapshot plus the provenance captured at forward time;
+ * nothing here touches the backend. The dialog and its callers (the chat
+ * message context menu today, per-message action rows later) share these
+ * helpers so the stored shape stays in one place.
+ */
+import type {
+  CollectionEntry,
+  StoredAttachment,
+  StoredToolCall,
+} from '../../transport/types';
+
+/**
+ * One message about to be forwarded: the content snapshot plus where it came
+ * from. Built from a chat `ChatMessage` or a collection entry by the caller.
+ */
+export interface ForwardPayload {
+  /** Source message id, kept as the collection message's id. */
+  messageId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: number;
+  model?: string;
+  thoughts?: string;
+  toolCalls?: StoredToolCall[];
+  attachments?: StoredAttachment[];
+  /** Origin thread id. */
+  sourceThreadId: string;
+  /** Origin thread title at forward time (display). */
+  sourceThreadTitle: string;
+}
+
+/** Delineation line separating an optional user comment from the forwarded body. */
+export const FORWARD_SEPARATOR = '--- Forwarded message ---';
+
+/** The provenance value stored for a payload (`'user'` | `'agent'`). */
+export function provenanceOf(payload: ForwardPayload): 'user' | 'agent' {
+  return payload.role === 'user' ? 'user' : 'agent';
+}
+
+/** Human label of a provenance value, for the read-only collection view. */
+export function provenanceLabel(provenance: string): string {
+  return provenance === 'user' ? 'you' : 'chibi';
+}
+
+function newId(): string {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `entry-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+/**
+ * Compose the user-role message text inserted into a target thread: the
+ * optional comment, then a clearly delineated forwarded origin header, then
+ * the forwarded body.
+ */
+export function composeForwardedContent(comment: string, payload: ForwardPayload): string {
+  const header = `--- Forwarded from "${payload.sourceThreadTitle}" (${provenanceLabel(provenanceOf(payload))}) ---`;
+  const text = comment.trim();
+  if (text === '') return `${header}\n\n${payload.content}`;
+  return `${text}\n\n${header}\n\n${payload.content}`;
+}
+
+/** Build the collection entry a payload becomes when stored in a collection. */
+export function entryFromPayload(payload: ForwardPayload): CollectionEntry {
+  return {
+    id: newId(),
+    forwardedAt: Date.now(),
+    sourceThreadId: payload.sourceThreadId,
+    sourceThreadTitle: payload.sourceThreadTitle,
+    provenance: provenanceOf(payload),
+    message: {
+      id: payload.messageId,
+      role: payload.role,
+      content: payload.content,
+      createdAt: payload.createdAt,
+      model: payload.model ?? null,
+      provider: null,
+      thoughts: payload.thoughts ?? null,
+      usage: null,
+      toolCalls: payload.toolCalls ?? null,
+      attachments: payload.attachments ?? null,
+    },
+  };
+}

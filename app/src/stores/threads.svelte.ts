@@ -7,6 +7,12 @@
 import { transport } from '../transport';
 import type { StoredThread, ThreadMeta } from '../transport/types';
 
+function newMessageId(): string {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 class ThreadsStore {
   list = $state<ThreadMeta[]>([]);
   loading = $state(false);
@@ -91,6 +97,25 @@ class ThreadsStore {
   async setGroup(threadId: string, group: string | null): Promise<void> {
     const stored = await this.load(threadId);
     await this.save({ ...stored, group });
+  }
+
+  /**
+   * Append one local user-role message to a stored thread's snapshot (the
+   * collection forward target). No backend turn is started: the forwarded text
+   * is inserted as a user message the user can then send or keep. Only for
+   * background threads; the open thread goes through `ChatState`.
+   */
+  async appendUserMessage(threadId: string, content: string): Promise<void> {
+    const stored = await this.load(threadId);
+    const now = Date.now();
+    await this.save({
+      ...stored,
+      messages: [
+        ...stored.messages,
+        { id: newMessageId(), role: 'user', content, createdAt: now },
+      ],
+      updatedAt: now,
+    });
   }
 }
 

@@ -11,18 +11,23 @@
  */
 import type { ThreadMeta } from '../transport/types';
 
-export interface FolderGroup {
+/**
+ * One named folder. Generic over the row type so a caller that merges extra
+ * rows (the sidebar's collection rows) keeps them through the grouping; the
+ * default is the plain sidebar projection.
+ */
+export interface FolderGroup<T extends ThreadMeta = ThreadMeta> {
   /** Trimmed, user-facing group name (unique within the sidebar). */
   name: string;
-  /** Threads in this group, in the input order (newest first). */
-  threads: ThreadMeta[];
+  /** Rows in this group, in the input order (newest first). */
+  threads: T[];
 }
 
-export interface FolderPartition {
+export interface FolderPartition<T extends ThreadMeta = ThreadMeta> {
   /** Named groups, case-insensitively alphabetical; may be empty. */
-  folders: FolderGroup[];
-  /** Threads with no group, in input order; feeds the age grouping. */
-  ungrouped: ThreadMeta[];
+  folders: FolderGroup<T>[];
+  /** Rows with no group, in input order; feeds the age grouping. */
+  ungrouped: T[];
 }
 
 /**
@@ -49,18 +54,18 @@ function groupKey(name: string): string {
  * first, so their spelling wins when a thread's group differs only by case,
  * and a persisted name that no thread references still produces a folder.
  */
-export function partitionByFolder(
-  list: ThreadMeta[],
+export function partitionByFolder<T extends ThreadMeta>(
+  list: T[],
   persisted: string[] = [],
-): FolderPartition {
-  const buckets = new Map<string, FolderGroup>();
+): FolderPartition<T> {
+  const buckets = new Map<string, FolderGroup<T>>();
   for (const raw of persisted) {
     const name = normalizeGroupName(raw);
     if (name === '') continue;
     const key = groupKey(name);
     if (!buckets.has(key)) buckets.set(key, { name, threads: [] });
   }
-  const ungrouped: ThreadMeta[] = [];
+  const ungrouped: T[] = [];
   for (const thread of list) {
     const name = normalizeGroupName(thread.group ?? '');
     if (name === '') {

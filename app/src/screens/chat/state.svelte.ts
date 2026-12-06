@@ -962,6 +962,25 @@ export class ChatState {
   }
 
   /**
+   * Append one local user-role message to the open thread and snapshot it, with
+   * no backend turn (the collection "forward into an agent thread" path inserts
+   * the forwarded text as a user message the user can then send or keep). The
+   * background-thread twin lives on the threads store (`appendUserMessage`).
+   */
+  async appendLocalUserMessage(content: string): Promise<void> {
+    if (this.threadId === '') return;
+    this.messages.push({
+      id: newId(),
+      role: 'user',
+      content,
+      createdAt: Date.now(),
+      streaming: false,
+      lost: false,
+    });
+    await this.save();
+  }
+
+  /**
    * User-initiated rename of the open thread (sidebar context menu): set the
    * override, patch the sidebar entry in place and persist via the regular
    * snapshot. The name is also pushed to the backend (fire-and-forget,

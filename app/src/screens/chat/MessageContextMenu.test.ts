@@ -87,7 +87,7 @@ afterEach(() => {
 });
 
 describe('message copy context menu (roadmap item 6)', () => {
-  it('opens on right-click over a bubble with exactly Copy and Copy as Markdown, no Pin', async () => {
+  it('opens on right-click over a bubble with Copy, Copy as Markdown and Forward, no Pin', async () => {
     seed();
     const instance = mount(ChatScreen, { target: target() });
     flushSync();
@@ -99,7 +99,11 @@ describe('message copy context menu (roadmap item 6)', () => {
     const menu = contextMenu();
     expect(menu).not.toBeNull();
     const items = [...menu!.querySelectorAll('[role="menuitem"]')];
-    expect(items.map((i) => i.textContent?.trim())).toEqual(['Copy', 'Copy as Markdown']);
+    expect(items.map((i) => i.textContent?.trim())).toEqual([
+      'Copy',
+      'Copy as Markdown',
+      'Forward to collection',
+    ]);
     expect(document.body.textContent).not.toContain('Pin');
 
     unmount(instance);
