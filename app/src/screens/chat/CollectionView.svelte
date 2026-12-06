@@ -2,12 +2,14 @@
   /**
    * Read-only collection view: the forwarded messages of one collection,
    * rendered with the shared `MessageBubble` through a thin adapter, each with
-   * its provenance (source thread + user/agent) and a "Forward to thread"
-   * affordance. No composer and no streaming: a collection is a canvas, not a
-   * chat (nothing can be sent to it).
+   * its provenance (source thread + user/agent) and icon-only actions (forward
+   * to a thread, delete the entry) in the message-actions pictogram style.
+   * No composer and no streaming: a collection is a canvas, not a chat
+   * (nothing can be sent to it).
    */
   import { collections } from '../../stores/collections.svelte';
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
+  import ActionIcon from '../../components/ActionIcon.svelte';
   import { attachmentViewFromStored } from './media';
   import MessageBubble from './MessageBubble.svelte';
   import ForwardDialog from './ForwardDialog.svelte';
@@ -113,21 +115,23 @@
             (by {provenanceLabel(entry.provenance)})
             <button
               type="button"
-              class="forward-btn"
+              class="prov-action forward"
+              title="Forward to thread"
+              aria-label="Forward to thread"
               onclick={() => (forwardEntry = entry)}
               data-testid="collection-forward-action"
             >
-              Forward to thread
+              <ActionIcon kind="forward" />
             </button>
             <button
               type="button"
-              class="delete-btn"
+              class="prov-action delete"
               title="Delete this entry from the collection"
               aria-label="Delete this entry from the collection"
               onclick={() => (deleteEntry = entry)}
               data-testid="collection-delete-action"
             >
-              Delete
+              <ActionIcon kind="delete" />
             </button>
           </div>
           <MessageBubble message={toChatMessage(entry)} />
@@ -262,35 +266,42 @@
     white-space: nowrap;
   }
 
-  .forward-btn {
+  /* Icon-only entry actions in the MessageActions pictogram style: always
+     visible but quiet (opacity 0.4), the hovered/focused row raises them to
+     full opacity so keyboard users can reach them too. */
+  .prov-action {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text-faint);
+    opacity: 0.4;
+    transition: opacity 0.12s ease;
+  }
+
+  .prov:hover .prov-action,
+  .prov:focus-within .prov-action {
+    opacity: 1;
+  }
+
+  .prov-action.forward {
     margin-left: auto;
-    flex: none;
-    padding: 2px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-sm);
-    color: var(--text-secondary);
-    font-size: var(--fs-xs);
   }
 
-  .forward-btn:hover {
-    border-color: var(--accent);
-    color: var(--accent-text);
-    background: var(--accent-dim);
+  .prov-action:hover {
+    background: var(--bg-panel);
+    color: var(--text-primary);
   }
 
-  .delete-btn {
-    flex: none;
-    padding: 2px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-sm);
-    color: var(--text-secondary);
-    font-size: var(--fs-xs);
-  }
-
-  .delete-btn:hover {
-    border-color: var(--danger);
-    color: #fff;
+  .prov-action.delete:hover {
     background: var(--danger);
+    color: #fff;
   }
 
   .empty {

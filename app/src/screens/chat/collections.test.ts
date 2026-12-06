@@ -213,6 +213,24 @@ describe('collections in the sidebar and the read-only view', () => {
     expect(
       document.body.querySelector('[data-testid="collection-entry-provenance"]')?.textContent,
     ).toContain('Chat A');
+
+    // Entry actions are icon-only buttons in the message-actions pictogram
+    // style, with accessible labels instead of text.
+    const forwardAction = document.body.querySelector(
+      '[data-testid="collection-forward-action"]',
+    ) as HTMLButtonElement;
+    expect(forwardAction.getAttribute('aria-label')).toBe('Forward to thread');
+    expect(forwardAction.getAttribute('title')).toBe('Forward to thread');
+    expect(forwardAction.textContent?.trim()).toBe('');
+    expect(forwardAction.querySelector('svg')).not.toBeNull();
+    const deleteAction = document.body.querySelector(
+      '[data-testid="collection-delete-action"]',
+    ) as HTMLButtonElement;
+    expect(deleteAction.getAttribute('aria-label')).toBe('Delete this entry from the collection');
+    expect(deleteAction.getAttribute('title')).toBe('Delete this entry from the collection');
+    expect(deleteAction.textContent?.trim()).toBe('');
+    expect(deleteAction.querySelector('svg')).not.toBeNull();
+
     expect(document.body.querySelector('[data-testid="composer-input"]')).toBeNull();
     expect(document.body.querySelector('[data-testid="collection-entry"]')?.textContent).toContain(
       'Forwarded answer',

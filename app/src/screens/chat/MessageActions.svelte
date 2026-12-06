@@ -11,6 +11,7 @@
   import type { ChatMessage } from './state.svelte';
   import { copyText } from '../../lib/clipboard';
   import { errors } from '../../stores/errors.svelte';
+  import ActionIcon from '../../components/ActionIcon.svelte';
 
   let {
     message,
@@ -45,11 +46,7 @@
     data-testid="msg-action-copy"
     onclick={() => void copy()}
   >
-    {#if copied}
-      <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 6.5l2.6 2.6L10 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    {:else}
-      <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="3.6" y="3.6" width="6.4" height="6.4" rx="1" stroke="currentColor" stroke-width="1.1"/><path d="M8.4 2.4H3a1 1 0 00-1 1v5" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
-    {/if}
+    <ActionIcon kind={copied ? 'copied' : 'copy'} />
   </button>
   {#if !message.streaming}
     <button
@@ -60,7 +57,7 @@
       data-testid="msg-action-delete"
       onclick={() => onhide(message)}
     >
-      <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 3.2h8M4.8 3V2.2a.8.8 0 01.8-.8h.8a.8.8 0 01.8.8V3M3.2 3.2l.4 6.2a.9.9 0 00.9.8h3a.9.9 0 00.9-.8l.4-6.2M4.9 5.2v3.2M7.1 5.2v3.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
+      <ActionIcon kind="delete" />
     </button>
     <button
       type="button"
@@ -70,7 +67,7 @@
       data-testid="msg-action-forward"
       onclick={() => onforward(message)}
     >
-      <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 9.5V8a3 3 0 013-3h5M8 2.5L10.5 5 8 7.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <ActionIcon kind="forward" />
     </button>
   {/if}
 </div>
