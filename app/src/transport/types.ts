@@ -442,6 +442,50 @@ export interface StoredThread {
   group?: string | null;
 }
 
+/**
+ * One forwarded message inside a collection (`collection_store::CollectionEntry`).
+ * `message` is the content snapshot (same shape as [`StoredMessage`], unknown
+ * fields preserved); the provenance fields are captured at forward time and
+ * have no counterpart on a chat message.
+ */
+export interface CollectionEntry {
+  /** Stable entry id inside the collection. */
+  id: string;
+  /** When the message was forwarded into the collection (epoch ms). */
+  forwardedAt: number;
+  /** Origin thread id the message was forwarded from. */
+  sourceThreadId: string;
+  /** Origin thread title at forward time, kept for display. */
+  sourceThreadTitle: string;
+  /** `user` | `agent`. */
+  provenance: string;
+  /** The content snapshot. */
+  message: StoredMessage;
+}
+
+/** Full collection snapshot (`collection_store::StoredCollection`). */
+export interface StoredCollection {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: CollectionEntry[];
+  /** Optional folder-group name; absent (or null) means ungrouped. */
+  group?: string | null;
+}
+
+/** Sidebar projection of one collection (`collection_store::CollectionMeta`). */
+export interface CollectionMeta {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  entryCount: number;
+  /** Optional folder-group name; absent (or null) means ungrouped. */
+  group?: string | null;
+}
+
+
 /** One key of the backend dotenv file (`KeyValueWire`). */
 export interface KeyValueWire {
   /** active | commented | absent */
@@ -699,6 +743,17 @@ export interface CommandMap {
    * Delete one persisted group and ungroup its threads; no chat is deleted.
    */
   group_delete: [{ name: string }, string[]];
+  /**
+   * Sidebar list of collection snapshots (desktop-client-only forwarded-message
+   * canvases), newest first. Strictly local: nothing reaches the backend.
+   */
+  collection_list: [undefined, CollectionMeta[]];
+  /** Full snapshot of one collection (forwarded entries included). */
+  collection_load: [{ collectionId: string }, StoredCollection];
+  /** Persist one collection snapshot atomically; answers its sidebar row. */
+  collection_save: [{ collection: StoredCollection }, CollectionMeta];
+  /** Delete one collection snapshot; `false` when it was already gone. */
+  collection_delete: [{ collectionId: string }, boolean];
   app_version: [undefined, string];
 }
 
