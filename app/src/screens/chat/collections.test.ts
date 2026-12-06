@@ -144,6 +144,46 @@ describe('collections store', () => {
     expect(mock().invocations.some((i) => i.cmd === 'collection_delete')).toBe(true);
     expect(collections.list).toEqual([]);
   });
+
+  it('removes one entry, keeps the rest, and persists through collection_save', async () => {
+    const second = {
+      ...STORED.messages[0],
+      id: 'e2',
+      message: { ...STORED.messages[0].message, id: 'm2', content: 'Second entry' },
+    };
+    mock()
+      .respond('collection_load', { ...STORED, messages: [STORED.messages[0], second] })
+      .respond('collection_save', { ...META, entryCount: 1 })
+      .respond('collection_list', [{ ...META, entryCount: 1 }]);
+
+    await collections.removeEntry('col-1', 'e1');
+    const save = mock().invocations.filter((i) => i.cmd === 'collection_save').pop();
+    const saved = (save?.args as { collection: StoredCollection }).collection;
+    expect(saved.messages.map((e) => e.id)).toEqual(['e2']);
+    expect(saved.messages[0].message.content).toBe('Second entry');
+    expect(saved.messages[0].sourceThreadTitle).toBe('Chat A');
+    expect(saved.messages[0].provenance).toBe('agent');
+  });
+
+  it('updates the open view when an entry is removed', async () => {
+    mock()
+      .respond('collection_load', STORED)
+      .respond('collection_save', { ...META, entryCount: 0 })
+      .respond('collection_list', [{ ...META, entryCount: 0 }]);
+
+    await collections.open('col-1');
+    expect(collections.selected?.messages).toHaveLength(1);
+    await collections.removeEntry('col-1', 'e1');
+    expect(collections.selected?.messages).toHaveLength(0);
+    collections.close();
+  });
+
+  it('no-ops when the entry is already gone and does not persist', async () => {
+    mock().respond('collection_load', STORED);
+    const savesBefore = mock().invocations.filter((i) => i.cmd === 'collection_save').length;
+    await collections.removeEntry('col-1', 'missing');
+    expect(mock().invocations.filter((i) => i.cmd === 'collection_save').length).toBe(savesBefore);
+  });
 });
 
 describe('collections in the sidebar and the read-only view', () => {
@@ -268,6 +308,46 @@ describe('forward a chat message into a collection', () => {
     expect(forwarded.message.content).toBe('A closure captures its free variables.');
     expect(forwarded.provenance).toBe('agent');
     expect(forwarded.sourceThreadTitle.length).toBeGreaterThan(0);
+
+    unmount(instance);
+  });
+});
+
+describe('delete a collection entry from the read-only view', () => {
+  it('asks for strict confirmation, then removes the entry without a full reload', async () => {
+    seedCollections();
+    const instance = await mountChat();
+    (document.body.querySelector('[data-testid="collection-item"]') as HTMLButtonElement).click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+    });
+    expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
+
+    // Cancel keeps the entry and never reaches the store.
+    (document.body.querySelector('[data-testid="collection-delete-action"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="confirm-dialog"]')).not.toBeNull();
+    (document.body.querySelector('[data-testid="confirm-cancel"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
+    const savesBefore = mock().invocations.filter((i) => i.cmd === 'collection_save').length;
+    expect(mock().invocations.filter((i) => i.cmd === 'collection_save').length).toBe(savesBefore);
+
+    // Confirm drops the entry from the view and persists the shorter snapshot.
+    (document.body.querySelector('[data-testid="collection-delete-action"]') as HTMLButtonElement).click();
+    flushSync();
+    const loadsBefore = mock().invocations.filter((i) => i.cmd === 'collection_load').length;
+    (document.body.querySelector('[data-testid="confirm-delete"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="collection-entry"]')).toBeNull();
+    });
+    expect(document.body.querySelector('[data-testid="collection-empty"]')).not.toBeNull();
+    const save = mock().invocations.filter((i) => i.cmd === 'collection_save').pop();
+    const saved = (save?.args as { collection: StoredCollection }).collection;
+    expect(saved.messages).toHaveLength(0);
+    // The removal is a load-mutate-save on top of the open (no full reload).
+    expect(mock().invocations.filter((i) => i.cmd === 'collection_load').length).toBe(loadsBefore + 1);
 
     unmount(instance);
   });

@@ -7,6 +7,7 @@
    * chat (nothing can be sent to it).
    */
   import { collections } from '../../stores/collections.svelte';
+  import ConfirmDialog from '../../components/ConfirmDialog.svelte';
   import { attachmentViewFromStored } from './media';
   import MessageBubble from './MessageBubble.svelte';
   import ForwardDialog from './ForwardDialog.svelte';
@@ -18,6 +19,17 @@
 
   /** The entry whose "Forward to thread" dialog is open, if any. */
   let forwardEntry = $state<CollectionEntry | null>(null);
+  /** The entry whose delete confirmation dialog is open, if any. */
+  let deleteEntry = $state<CollectionEntry | null>(null);
+
+  /** Confirm-dialog resolver: drop the entry from the collection (no undo). */
+  async function confirmDelete(): Promise<void> {
+    const entry = deleteEntry;
+    const collectionId = collections.selected?.id;
+    deleteEntry = null;
+    if (entry === null || collectionId === undefined) return;
+    await collections.removeEntry(collectionId, entry.id);
+  }
 
   /** Adapter: a collection entry rendered as a settled chat message. */
   function toChatMessage(entry: CollectionEntry): ChatMessage {
@@ -107,6 +119,16 @@
             >
               Forward to thread
             </button>
+            <button
+              type="button"
+              class="delete-btn"
+              title="Delete this entry from the collection"
+              aria-label="Delete this entry from the collection"
+              onclick={() => (deleteEntry = entry)}
+              data-testid="collection-delete-action"
+            >
+              Delete
+            </button>
           </div>
           <MessageBubble message={toChatMessage(entry)} />
         </div>
@@ -114,6 +136,20 @@
     </div>
   </div>
 </div>
+
+{#if deleteEntry !== null}
+  <ConfirmDialog
+    title="Delete this entry from the collection?"
+    confirmLabel="Delete"
+    onconfirm={confirmDelete}
+    oncancel={() => (deleteEntry = null)}
+  >
+    <p>
+      The entry is removed from this collection only. The source conversation
+      and its history are not modified, and this cannot be undone.
+    </p>
+  </ConfirmDialog>
+{/if}
 
 {#if forwardEntry !== null}
   <ForwardDialog
@@ -240,6 +276,21 @@
     border-color: var(--accent);
     color: var(--accent-text);
     background: var(--accent-dim);
+  }
+
+  .delete-btn {
+    flex: none;
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    color: var(--text-secondary);
+    font-size: var(--fs-xs);
+  }
+
+  .delete-btn:hover {
+    border-color: var(--danger);
+    color: #fff;
+    background: var(--danger);
   }
 
   .empty {

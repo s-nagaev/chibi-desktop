@@ -120,6 +120,23 @@ class CollectionsStore {
   }
 
   /**
+   * Remove one forwarded entry from a collection by id (delete confirmation is
+   * the caller's job). The other entries and their serialization markers are
+   * untouched. A no-op when the entry is already gone.
+   */
+  async removeEntry(collectionId: string, entryId: string): Promise<void> {
+    const stored = await this.load(collectionId);
+    if (!stored.messages.some((e) => e.id === entryId)) return;
+    const next: StoredCollection = {
+      ...stored,
+      messages: stored.messages.filter((e) => e.id !== entryId),
+      updatedAt: Date.now(),
+    };
+    await this.save(next);
+    if (this.selected?.id === collectionId) this.selected = next;
+  }
+
+  /**
    * Re-file every collection that sat in a renamed folder group, so a group
    * rename never strands a collection under a name that no longer exists in
    * the persisted group list (which would resurrect the deleted header).
