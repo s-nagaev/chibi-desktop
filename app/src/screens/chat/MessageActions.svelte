@@ -5,14 +5,12 @@
    * ChatScreen next to each settled bubble; a still-streaming message keeps
    * copy only, since delete and forward are meaningless mid-turn. Copy
    * reuses the context menu's clipboard path including its error banner;
-   * delete and forward delegate to ChatScreen callbacks. Forward shows only
-   * when the collections seam is registered (forward.ts), so the row never
-   * offers a dead button.
+   * delete and forward delegate to ChatScreen callbacks, whose forward opens
+   * the shared ForwardDialog (existing collection or a new one inline).
    */
   import type { ChatMessage } from './state.svelte';
   import { copyText } from '../../lib/clipboard';
   import { errors } from '../../stores/errors.svelte';
-  import { collectionStore } from './forward';
 
   let {
     message,
@@ -64,18 +62,16 @@
     >
       <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 3.2h8M4.8 3V2.2a.8.8 0 01.8-.8h.8a.8.8 0 01.8.8V3M3.2 3.2l.4 6.2a.9.9 0 00.9.8h3a.9.9 0 00.9-.8l.4-6.2M4.9 5.2v3.2M7.1 5.2v3.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
     </button>
-    {#if collectionStore.seam !== null}
-      <button
-        type="button"
-        class="action"
-        title="Forward to a collection"
-        aria-label="Forward message to a collection"
-        data-testid="msg-action-forward"
-        onclick={() => onforward(message)}
-      >
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 9.5V8a3 3 0 013-3h5M8 2.5L10.5 5 8 7.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </button>
-    {/if}
+    <button
+      type="button"
+      class="action"
+      title="Forward to a collection"
+      aria-label="Forward message to a collection"
+      data-testid="msg-action-forward"
+      onclick={() => onforward(message)}
+    >
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 9.5V8a3 3 0 013-3h5M8 2.5L10.5 5 8 7.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
   {/if}
 </div>
 

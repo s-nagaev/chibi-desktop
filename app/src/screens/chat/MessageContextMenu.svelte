@@ -1,18 +1,19 @@
 <script lang="ts">
   /**
-   * Message context menu: Copy and Copy as Markdown (roadmap item 6), plus
-   * the per-message Delete (a UI-only hide; the strict confirmation lives in
-   * ChatScreen) and Forward to a collection. `ChatMessage.content` stores the
+   * Message context menu: Copy and Copy as Markdown (roadmap item 6), the
+   * "Forward to collection" action that hands the message off to the forward
+   * dialog, and the per-message Delete (a UI-only hide; the strict
+   * confirmation lives in ChatScreen). `ChatMessage.content` stores the
    * markdown source for both roles (user input goes through the same
    * pipeline, see MessageBubble), so today the two copy actions copy the same
    * text; the split keeps the menu shape for a future plain-text extraction
-   * of the assistant role. Forward shows only while the collections seam is
-   * registered (forward.ts); delete and forward stay off a streaming message.
+   * of the assistant role. The third roadmap action, Pin, is a separate design
+   * track and intentionally absent here. Delete and forward stay off a
+   * streaming message.
    */
   import type { ChatMessage } from './state.svelte';
   import { copyText } from '../../lib/clipboard';
   import { errors } from '../../stores/errors.svelte';
-  import { collectionStore } from './forward';
 
   let {
     x,
@@ -27,6 +28,7 @@
     message: ChatMessage;
     onclose: () => void;
     ondelete?: (message: ChatMessage) => void;
+    /** Forward this message into a collection; omitted hides the action. */
     onforward?: (message: ChatMessage) => void;
   } = $props();
 
@@ -91,7 +93,7 @@
   >
     {copied === 'markdown' ? 'Copied' : 'Copy as Markdown'}
   </button>
-  {#if onforward !== undefined && collectionStore.seam !== null && !message.streaming}
+  {#if onforward !== undefined && !message.streaming}
     <button
       type="button"
       class="ctx-item"
@@ -102,7 +104,7 @@
         onclose();
       }}
     >
-      Forward
+      Forward to collection
     </button>
   {/if}
   {#if ondelete !== undefined && !message.streaming}

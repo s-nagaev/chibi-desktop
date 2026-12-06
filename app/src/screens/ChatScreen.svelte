@@ -17,9 +17,11 @@
   import MessageActions from './chat/MessageActions.svelte';
   import MessageContextMenu from './chat/MessageContextMenu.svelte';
   import CollectionView from './chat/CollectionView.svelte';
+  import ForwardDialog from './chat/ForwardDialog.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
+  import { toStoredAttachment } from './chat/media';
+  import type { ForwardPayload } from './chat/forward';
   import type { ChatMessage } from './chat/state.svelte';
-  import { collectionStore, forwardSnapshotOf } from './chat/forward';
   import SubagentPanel from './chat/SubagentPanel.svelte';
   import Composer from './chat/Composer.svelte';
   import AttachmentLightbox from './chat/AttachmentLightbox.svelte';
@@ -228,19 +230,48 @@
     menuMessage = null;
   }
 
-  // --- Forward to a collection (message-actions seam) -----------------------
-  // The picker and the store arrive with the collections feature; the seam
-  // contract hands the store the snapshot plus the collection id its picker
-  // resolves.
+  // --- Forward a chat message into a collection (desktop-local) ------------
+  // The dialog itself is shared (`ForwardDialog`); both the context menu and
+  // the per-message action row surface the same entry through it.
+
+  let forwardPayload = $state<ForwardPayload | null>(null);
+
+  /** Snapshot a `ChatMessage` + its origin into a reusable forward payload. */
+  function payloadFromMessage(message: ChatMessage): ForwardPayload {
+    return {
+      messageId: message.id,
+      role: message.role,
+      content: message.content,
+      createdAt: message.createdAt,
+      model: message.model,
+      thoughts: message.thoughts,
+      toolCalls: message.toolCalls?.length
+        ? message.toolCalls.map((call) => ({
+            id: call.id,
+            name: call.name,
+            args: call.args ?? null,
+            ok: call.ok ?? null,
+            resultPreview: call.resultPreview ?? null,
+            running: call.running,
+          }))
+        : undefined,
+      attachments: message.attachments?.length
+        ? message.attachments.map(toStoredAttachment)
+        : undefined,
+      sourceThreadId: chat.threadId,
+      sourceThreadTitle: chat.title,
+    };
+  }
 
   /**
-   * Forward the message into a collection through the registered seam.
-   * Used by both the context menu and the per-message action row.
+   * Forward the message into a collection: snapshot it with its provenance
+   * and open the shared picker dialog, which stores the entry (an existing
+   * collection or a new one created inline). Used by both the context menu
+   * and the per-message action row.
    */
   function forwardMessage(message: ChatMessage): void {
-    const seam = collectionStore.seam;
-    if (seam === null) return;
-    void seam.addMessage('', forwardSnapshotOf(message, chat.threadId, chat.title));
+    closeMessageMenu();
+    forwardPayload = payloadFromMessage(message);
   }
 
   $effect(() => {
@@ -368,6 +399,15 @@
       onclose={closeMessageMenu}
       ondelete={askHideMessage}
       onforward={forwardMessage}
+    />
+  {/if}
+
+  {#if forwardPayload !== null}
+    <ForwardDialog
+      payload={forwardPayload}
+      mode="into-collection"
+      {chat}
+      onclose={() => (forwardPayload = null)}
     />
   {/if}
 
