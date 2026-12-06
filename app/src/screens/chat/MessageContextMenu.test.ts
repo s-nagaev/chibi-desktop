@@ -99,7 +99,9 @@ describe('message copy context menu (roadmap item 6)', () => {
     const menu = contextMenu();
     expect(menu).not.toBeNull();
     const items = [...menu!.querySelectorAll('[role="menuitem"]')];
-    expect(items.map((i) => i.textContent?.trim())).toEqual(['Copy', 'Copy as Markdown']);
+    // Forward stays hidden while the collections seam is not registered
+    // (forward.ts); Delete is the UI-only hide, confirmed downstream.
+    expect(items.map((i) => i.textContent?.trim())).toEqual(['Copy', 'Copy as Markdown', 'Delete']);
     expect(document.body.textContent).not.toContain('Pin');
 
     unmount(instance);

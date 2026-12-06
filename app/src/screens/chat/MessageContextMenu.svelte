@@ -1,22 +1,34 @@
 <script lang="ts">
   /**
-   * Copy context menu for a chat message (roadmap item 6): two actions,
-   * Copy and Copy as Markdown. `ChatMessage.content` stores the markdown
-   * source for both roles (user input goes through the same pipeline, see
-   * MessageBubble), so today the two actions copy the same text; the split
-   * keeps the menu shape for a future plain-text extraction of the
-   * assistant role. The third roadmap action, Pin, is a separate design
-   * track and intentionally absent here.
+   * Message context menu: Copy and Copy as Markdown (roadmap item 6), plus
+   * the per-message Delete (a UI-only hide; the strict confirmation lives in
+   * ChatScreen) and Forward to a collection. `ChatMessage.content` stores the
+   * markdown source for both roles (user input goes through the same
+   * pipeline, see MessageBubble), so today the two copy actions copy the same
+   * text; the split keeps the menu shape for a future plain-text extraction
+   * of the assistant role. Forward shows only while the collections seam is
+   * registered (forward.ts); delete and forward stay off a streaming message.
    */
+  import type { ChatMessage } from './state.svelte';
   import { copyText } from '../../lib/clipboard';
   import { errors } from '../../stores/errors.svelte';
+  import { collectionStore } from './forward';
 
   let {
     x,
     y,
-    text,
+    message,
     onclose,
-  }: { x: number; y: number; text: string; onclose: () => void } = $props();
+    ondelete,
+    onforward,
+  }: {
+    x: number;
+    y: number;
+    message: ChatMessage;
+    onclose: () => void;
+    ondelete?: (message: ChatMessage) => void;
+    onforward?: (message: ChatMessage) => void;
+  } = $props();
 
   let menu: HTMLDivElement | null = $state(null);
   let left = $state(0);
@@ -42,7 +54,7 @@
 
   async function copyAs(markdown: boolean): Promise<void> {
     try {
-      const ok = await copyText(text);
+      const ok = await copyText(message.content);
       if (!ok) throw new Error('clipboard write rejected');
       copied = markdown ? 'markdown' : 'copy';
       setTimeout(onclose, 900);
@@ -79,6 +91,34 @@
   >
     {copied === 'markdown' ? 'Copied' : 'Copy as Markdown'}
   </button>
+  {#if onforward !== undefined && collectionStore.seam !== null && !message.streaming}
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      data-testid="msg-forward-action"
+      onclick={() => {
+        onforward?.(message);
+        onclose();
+      }}
+    >
+      Forward
+    </button>
+  {/if}
+  {#if ondelete !== undefined && !message.streaming}
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      data-testid="msg-delete-action"
+      onclick={() => {
+        ondelete?.(message);
+        onclose();
+      }}
+    >
+      Delete
+    </button>
+  {/if}
 </div>
 
 <style>
