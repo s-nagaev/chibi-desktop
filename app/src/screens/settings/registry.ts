@@ -190,7 +190,7 @@ export const SECTIONS: SectionDef[] = [
     desc: 'Long-term vector memory and conversation-context management. ChromaDB runs embedded (local) by default; switch its location to remote to expose the server connection fields.',
     keys: [
       { k: 'MAX_HISTORY_TOKENS', kind: 'int', def: '200000', min: 1, desc: 'Prompt-size threshold that triggers proactive summarization.' },
-      { k: 'ENABLE_INFINITE_CONTEXT', kind: 'bool', def: true, desc: 'ChromaDB-backed long-term memory. Forced ON by desktop onboarding (mirrors TUI generation).' },
+      { k: 'ENABLE_INFINITE_CONTEXT', kind: 'bool', def: true, desc: 'ChromaDB-backed long-term memory.' },
       {
         k: 'CHROMA_LOCATION', kind: 'app-enum', app: true, appKey: 'chromaLocation', def: 'local', opts: ['local', 'remote'],
         desc: 'Where ChromaDB runs. local = embedded instance, no connection settings. remote reveals the server fields below; switching back to local clears CHROMA_HOST.',
