@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import AttachmentLightbox from './AttachmentLightbox.svelte';
 import { lightbox } from './lightbox.svelte';
@@ -7,6 +7,13 @@ import type { AttachmentView } from './media';
 
 // The fullscreen overlay (mockup `.att-lightbox`): image and video panes,
 // close via X / backdrop / Esc, caption line.
+
+/** Lets scheduled media calls land: play/pause/release run on macrotasks. */
+async function flushDeferred(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 function target(): HTMLElement {
   document.body.innerHTML = '';
   const div = document.createElement('div');
@@ -142,5 +149,45 @@ describe('lightbox overlay', () => {
 
     lightbox.captureVideoPosition(3);
     expect(lightbox.lastVideoPosition).toBeNull();
+  });
+
+  it('schedules the pane video play past the flush instead of autoplaying', async () => {
+    mountOverlay();
+    lightbox.open(view('video'), 'asset://localhost/clip');
+    flushSync();
+
+    const video = document.body.querySelector('[data-testid="att-lightbox-video"]') as HTMLVideoElement;
+    // No autoplay, and no synchronous play() from the reactive flush: the
+    // call only lands on a later macrotask.
+    expect(video.hasAttribute('autoplay')).toBe(false);
+    const playSpy = vi.spyOn(video, 'play').mockImplementation(() => Promise.resolve());
+    expect(playSpy).not.toHaveBeenCalled();
+
+    await flushDeferred();
+    expect(playSpy).toHaveBeenCalled();
+    expect(video.getAttribute('src')).toBe('asset://localhost/clip');
+  });
+
+  it('releases the pane video after close: pause and src detach past the flush', async () => {
+    mountOverlay();
+    lightbox.open(view('video'), 'asset://localhost/clip');
+    flushSync();
+
+    const video = document.body.querySelector('[data-testid="att-lightbox-video"]') as HTMLVideoElement;
+    // Simulate a playing pane: releaseVideo only pauses a playing element.
+    Object.defineProperty(video, 'paused', { get: () => false, configurable: true });
+    const pauseSpy = vi.spyOn(video, 'pause').mockImplementation(() => {});
+    await flushDeferred();
+
+    (document.body.querySelector('[data-testid="att-lightbox-close"]') as HTMLButtonElement).click();
+    flushSync();
+    // The pane node is gone; the release still reaches the element on a
+    // later macrotask, never synchronously inside the close flush.
+    expect(document.body.querySelector('[data-testid="att-lightbox-video"]')).toBeNull();
+    expect(pauseSpy).not.toHaveBeenCalled();
+
+    await flushDeferred();
+    expect(pauseSpy).toHaveBeenCalled();
+    expect(video.getAttribute('src')).toBeNull();
   });
 });

@@ -9,8 +9,75 @@
    */
   import { lightbox } from './lightbox.svelte';
 
+  import { createMediaScheduler } from '../../lib/mediaScheduler';
+
   /** Fullscreen video element, read for its playback position on close. */
   let fullscreenVideo = $state<HTMLVideoElement | null>(null);
+
+  /**
+   * Last pane video element ever bound. The pane's node (and with it the
+   * `bind:this` state) is already gone by the time this effect reruns on
+   * close, so the release targets this reference instead.
+   */
+  let lastPaneVideo: HTMLVideoElement | null = null;
+
+  /**
+   * Media calls of the pane's video are scheduled, never synchronous: a
+   * play() entered from inside the $effect flush (or a pause()/src release
+   * triggered by one) can wedge the WebKit media teardown and freeze the
+   * app. The scheduler defers each call past the flush and supersedes stale
+   * schedules (same pattern as PlaybackChannel).
+   */
+  const media = createMediaScheduler();
+
+  /** Pause and detach the element: the media session is released even if
+   * the node has already left the DOM by the time this runs. */
+  function releaseVideo(video: HTMLVideoElement): void {
+    if (!video.paused) video.pause();
+    video.removeAttribute('src');
+  }
+
+  // The pane's video follows the lightbox state. The src is set
+  // imperatively (never a reactive attribute swap) and every play/pause/
+  // release is scheduled past the flush; the scheduled closures re-check
+  // the lightbox state so an overtaken schedule is a no-op.
+  $effect(() => {
+    const kind = lightbox.kind;
+    const src = lightbox.src;
+    const video = fullscreenVideo;
+    if (video !== null) lastPaneVideo = video;
+
+    if (video === null) {
+      // The pane's node is gone (closed, or the pane switched away): release
+      // the last video past the flush, never synchronously inside it. The
+      // schedule also supersedes a play() still pending from before.
+      const target = lastPaneVideo;
+      if (kind !== 'video' && target !== null) {
+        media.schedule(() => releaseVideo(target));
+      }
+      return;
+    }
+
+    // A new lightbox state invalidates any media call still pending from
+    // the previous one.
+    media.cancel();
+
+    if (kind !== 'video' || src === '') {
+      media.schedule(() => releaseVideo(video));
+      return;
+    }
+
+    if (video.getAttribute('src') !== src) {
+      video.src = src;
+    }
+
+    media.schedule(() => {
+      if (lightbox.kind !== 'video' || lightbox.src !== src || !video.isConnected) return;
+      if (!video.paused) return;
+      const started = video.play() as Promise<void> | undefined;
+      started?.catch(() => {});
+    });
+  });
 
   function close(): void {
     // The inline player resumes from where the fullscreen pane stopped.
@@ -67,9 +134,7 @@
       <div class="att-lightbox-video-frame" data-testid="att-lightbox-video-frame">
         <video
           class="att-lightbox-video"
-          src={lightbox.src}
           controls
-          autoplay
           preload="metadata"
           bind:this={fullscreenVideo}
           aria-label="Fullscreen video player {lightbox.filename}"

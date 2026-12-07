@@ -170,6 +170,34 @@
   const videoFill = $derived(
     active && shownDuration > 0 ? Math.min(100, (shownPosition / shownDuration) * 100) : 0,
   );
+
+  /**
+   * The poster video element only lives while the block is on screen: every
+   * mounted `<video>` registers a WebKit media session, so a media-heavy
+   * thread would otherwise hold dozens of live elements (interrupted as a
+   * storm on window occlusion). Offscreen blocks render a plain black
+   * placeholder instead. Environments without IntersectionObserver (tests)
+   * keep the poster always mounted.
+   */
+  let videoStage = $state<HTMLElement | null>(null);
+  let stageVisible = $state(false);
+
+  $effect(() => {
+    const stage = videoStage;
+    if (stage === null) {
+      stageVisible = false;
+      return;
+    }
+    if (typeof IntersectionObserver === 'undefined') {
+      stageVisible = true;
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      stageVisible = entries.some((entry) => entry.isIntersecting);
+    });
+    observer.observe(stage);
+    return () => observer.disconnect();
+  });
 </script>
 
 {#if broken}
@@ -271,9 +299,14 @@
         title="Open in fullscreen"
         aria-label="Open video {view.filename} in fullscreen"
         onclick={openLightbox}
+        bind:this={videoStage}
         data-testid="att-video-open"
       >
-        <video class="att-poster" {src} preload="metadata" muted playsinline aria-hidden="true" tabindex="-1"></video>
+        {#if stageVisible}
+          <video class="att-poster" {src} preload="metadata" muted playsinline aria-hidden="true" tabindex="-1"></video>
+        {:else}
+          <span class="att-poster att-poster-idle" aria-hidden="true"></span>
+        {/if}
         <span class="att-video-veil" aria-hidden="true"><span class="badge"><svg width="14" height="14" viewBox="0 0 12 12" fill="none"><path d="M4 2.5v7l5.5-3.5L4 2.5z" fill="currentColor"/></svg></span></span>
         {#if activePlaying}
           <span class="att-eq" data-testid="att-playing" aria-label="Playing"><i></i><i></i><i></i></span>
@@ -626,6 +659,11 @@
     object-fit: contain;
     background: #000;
     pointer-events: none;
+  }
+
+  /* Offscreen placeholder: a plain black frame, no live media element. */
+  .att-video-stage .att-poster-idle {
+    object-fit: fill;
   }
 
   .att-video-veil {
