@@ -1,7 +1,10 @@
 <script lang="ts">
   /**
    * Message context menu: Copy and Copy as Markdown (roadmap item 6), the
-   * "Forward to collection" action that hands the message off to the forward
+   * "Read aloud" item for the text highlighted inside the bubble when the
+   * menu opened (plan task 3, speech routed through the shared SpeechService
+   * by ChatScreen), the "Forward to collection" action that hands the message
+   * off to the forward
    * dialog, and the per-message Delete (a UI-only hide; the strict
    * confirmation lives in ChatScreen). `ChatMessage.content` stores the
    * markdown source for both roles (user input goes through the same
@@ -14,6 +17,7 @@
   import type { ChatMessage } from './state.svelte';
   import { copyText } from '../../lib/clipboard';
   import { errors } from '../../stores/errors.svelte';
+  import { appSettings } from '../../stores/settings.svelte';
 
   let {
     x,
@@ -23,6 +27,8 @@
     ondelete,
     onforward,
     onforwardfile,
+    onreadaloud,
+    selection = '',
   }: {
     x: number;
     y: number;
@@ -36,6 +42,14 @@
      * it from the right-click target); omitted hides the action.
      */
     onforwardfile?: () => void;
+    /**
+     * Speak the highlighted text (plan task 3); the caller captured it when
+     * the menu opened. Omitted, or an empty `selection` (no highlight, or one
+     * outside the bubble), hides the action. Same settings gate as the
+     * message action row's full-message speaker.
+     */
+    onreadaloud?: () => void;
+    selection?: string;
   } = $props();
 
   let menu: HTMLDivElement | null = $state(null);
@@ -59,6 +73,11 @@
 
   /** Which item shows the transient "Copied" confirmation, if any. */
   let copied = $state<'copy' | 'markdown' | null>(null);
+
+  // Same gate as the action-row speaker (MessageActions): read-aloud off in
+  // the app settings hides the item entirely.
+  const ttsEnabled = $derived(appSettings.settings?.ttsEnabled !== false);
+  const canReadSelection = $derived(ttsEnabled && selection !== '' && onreadaloud !== undefined);
 
   async function copyAs(markdown: boolean): Promise<void> {
     try {
@@ -99,6 +118,20 @@
   >
     {copied === 'markdown' ? 'Copied' : 'Copy as Markdown'}
   </button>
+  {#if canReadSelection}
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      data-testid="msg-read-selection-action"
+      onclick={() => {
+        onreadaloud?.();
+        onclose();
+      }}
+    >
+      Read aloud
+    </button>
+  {/if}
   {#if onforward !== undefined && !message.streaming}
     <button
       type="button"

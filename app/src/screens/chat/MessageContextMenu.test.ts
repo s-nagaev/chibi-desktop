@@ -4,6 +4,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import ChatScreen from '../ChatScreen.svelte';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
+import type { AppSettings } from '../../transport/types';
+import { appSettings } from '../../stores/settings.svelte';
+import { speech } from '../../lib/speech.svelte';
 
 // Same conventions as ChatScreen.test.ts: shared Svelte runtime + store
 // singletons, every test scripts the full seed set it depends on.
@@ -221,6 +224,94 @@ describe('message copy context menu (roadmap item 6)', () => {
     conversation.dispatchEvent(new Event('scroll'));
     flushSync();
     expect(contextMenu()).toBeNull();
+
+    unmount(instance);
+  });
+});
+
+/** Selection stand-in: a real range inside `container`, `toString` stubbed so
+ * the captured text does not depend on jsdom's Selection implementation. */
+function stubSelection(text: string, container: Node): void {
+  const range = document.createRange();
+  range.selectNodeContents(container);
+  vi.spyOn(window, 'getSelection').mockReturnValue({
+    isCollapsed: false,
+    rangeCount: 1,
+    getRangeAt: () => range,
+    toString: () => text,
+  } as unknown as Selection);
+}
+
+describe('read selection aloud (plan task 3)', () => {
+  it('shows Read aloud on a selection inside the bubble and speaks it via SpeechService', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await runTurn('what is a closure?', 'A closure captures its free variables.');
+
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    const speak = vi.spyOn(speech, 'speak').mockImplementation(() => {});
+    stubSelection('captures its free variables', bubble);
+    openMenuOn(bubble);
+
+    const item = document.body.querySelector(
+      '[data-testid="msg-read-selection-action"]',
+    ) as HTMLButtonElement | null;
+    expect(item).not.toBeNull();
+    expect(item!.textContent?.trim()).toBe('Read aloud');
+
+    item!.click();
+    flushSync();
+    expect(speak).toHaveBeenCalledTimes(1);
+    expect(speak.mock.calls[0]![0]).toBe('captures its free variables');
+    // Same voice/rate path as the action-row speaker; no message id (not a
+    // full-message toggle).
+    expect(speak.mock.calls[0]![1]).toEqual({ voice: '', rate: 1 });
+    expect(contextMenu()).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('hides Read aloud without a selection (collapsed caret keeps the plain menu)', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await runTurn('what is a closure?', 'A closure captures its free variables.');
+
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    openMenuOn(bubble);
+
+    const menu = contextMenu()!;
+    expect(menu.querySelector('[data-testid="msg-read-selection-action"]')).toBeNull();
+    const items = [...menu.querySelectorAll('[role="menuitem"]')];
+    expect(items.map((i) => i.textContent?.trim())).toEqual([
+      'Copy',
+      'Copy as Markdown',
+      'Forward to collection',
+      'Delete',
+    ]);
+
+    unmount(instance);
+  });
+
+  it('hides Read aloud when read-aloud is disabled in the app settings', async () => {
+    seed();
+    mock().respond('set_app_settings', { ...SEED_SETTINGS, ttsEnabled: false });
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await appSettings.save({ ...SEED_SETTINGS, ttsEnabled: false } as AppSettings);
+    await runTurn('what is a closure?', 'A closure captures its free variables.');
+
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    stubSelection('captures its free variables', bubble);
+    openMenuOn(bubble);
+    expect(
+      document.body.querySelector('[data-testid="msg-read-selection-action"]'),
+    ).toBeNull();
+
+    // Restore the enabled setting: the store singleton outlives the test.
+    mock().respond('set_app_settings', SEED_SETTINGS);
+    await appSettings.save(SEED_SETTINGS as AppSettings);
 
     unmount(instance);
   });
