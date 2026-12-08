@@ -5,7 +5,9 @@
 //! Owned keys per the design: theme (one of six ids), font size (12–18 px),
 //! font family, backend binary override path (the `CHIBI_BACKEND_BIN`
 //! analog, losing to the env var), window preferences, read-aloud
-//! (`tts_enabled` / `tts_rate` / `tts_voice`). Values are validated
+//! (`tts_enabled` / `tts_rate` / `tts_voice`) and local dictation
+//! (`stt_language` / `stt_model`, consumed by the on-device whisper
+//! task). Values are validated
 //! and normalized on save so the file can never hold an out-of-range
 //! preference; writes are atomic (temp + rename, same discipline as
 //! `backend_store.rs`).
@@ -32,6 +34,13 @@ const DEFAULT_FONT_FAMILY: &str = "system";
 const DEFAULT_TTS_RATE: f32 = 1.0;
 const MIN_TTS_RATE: f32 = 0.5;
 const MAX_TTS_RATE: f32 = 2.0;
+
+/// Dictation language hint: `auto` detects per utterance, `en`/`ru` pin it.
+pub const STT_LANGUAGES: [&str; 3] = ["auto", "en", "ru"];
+/// On-device whisper model ids; the download size lives in the UI labels.
+pub const STT_MODELS: [&str; 3] = ["tiny", "base", "small"];
+const DEFAULT_STT_LANGUAGE: &str = "auto";
+const DEFAULT_STT_MODEL: &str = "base";
 
 /// File name inside the app data dir.
 const FILE_NAME: &str = "app-settings.json";
@@ -76,6 +85,10 @@ pub struct AppSettings {
     /// System voice name (`SpeechSynthesisVoice.name`); empty = system
     /// default (the utterance's `voice` stays unset).
     pub tts_voice: String,
+    /// Dictation language hint; one of [`STT_LANGUAGES`].
+    pub stt_language: String,
+    /// On-device dictation model; one of [`STT_MODELS`].
+    pub stt_model: String,
     pub window: WindowPrefs,
 }
 
@@ -89,6 +102,8 @@ impl Default for AppSettings {
             tts_enabled: true,
             tts_rate: DEFAULT_TTS_RATE,
             tts_voice: String::new(),
+            stt_language: DEFAULT_STT_LANGUAGE.to_owned(),
+            stt_model: DEFAULT_STT_MODEL.to_owned(),
             window: WindowPrefs::default(),
         }
     }
@@ -121,6 +136,16 @@ pub fn normalize(settings: &AppSettings) -> AppSettings {
         .filter(|p| !p.is_empty());
     let tts_rate = settings.tts_rate.clamp(MIN_TTS_RATE, MAX_TTS_RATE);
     let tts_voice = settings.tts_voice.trim().to_owned();
+    let stt_language = if STT_LANGUAGES.contains(&settings.stt_language.as_str()) {
+        settings.stt_language.clone()
+    } else {
+        DEFAULT_STT_LANGUAGE.to_owned()
+    };
+    let stt_model = if STT_MODELS.contains(&settings.stt_model.as_str()) {
+        settings.stt_model.clone()
+    } else {
+        DEFAULT_STT_MODEL.to_owned()
+    };
     let window = WindowPrefs {
         width: settings.window.width.clamp(400, 4000),
         height: settings.window.height.clamp(300, 4000),
@@ -134,6 +159,8 @@ pub fn normalize(settings: &AppSettings) -> AppSettings {
         tts_enabled: settings.tts_enabled,
         tts_rate,
         tts_voice,
+        stt_language,
+        stt_model,
         window,
     }
 }
@@ -195,6 +222,8 @@ mod tests {
             tts_enabled: true,
             tts_rate: 1.5,
             tts_voice: "Samantha".to_owned(),
+            stt_language: "ru".to_owned(),
+            stt_model: "small".to_owned(),
             window: WindowPrefs {
                 width: 1600,
                 height: 1000,
@@ -264,6 +293,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(untrimmed_voice.tts_voice, "Samantha");
+        let unknown_stt_language = save(
+            &dir,
+            &AppSettings {
+                stt_language: "fr".to_owned(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unknown_stt_language.stt_language, DEFAULT_STT_LANGUAGE);
+        let unknown_stt_model = save(
+            &dir,
+            &AppSettings {
+                stt_model: "large".to_owned(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unknown_stt_model.stt_model, DEFAULT_STT_MODEL);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A document saved before the dictation keys existed must load with the
+    /// serde container defaults (missing field, not empty string).
+    #[test]
+    fn legacy_document_gets_stt_defaults() {
+        let dir = temp_dir("legacy-stt");
+        std::fs::write(
+            settings_path(&dir),
+            r#"{"theme":"claude","fontSize":14,"fontFamily":"system","ttsEnabled":true,"ttsRate":1.0,"ttsVoice":"","window":{"width":1280,"height":800,"maximized":false}}"#,
+        )
+        .unwrap();
+        let loaded = load(&dir);
+        assert_eq!(loaded.stt_language, DEFAULT_STT_LANGUAGE);
+        assert_eq!(loaded.stt_model, DEFAULT_STT_MODEL);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

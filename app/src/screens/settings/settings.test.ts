@@ -8,8 +8,11 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import SettingsScreen from '../SettingsScreen.svelte';
+import MessageActions from '../chat/MessageActions.svelte';
+import type { ChatMessage } from '../chat/state.svelte';
 import { APP_ROWS, BACKEND_ROWS, SECTIONS, TOTAL_ROWS, sectionById } from './registry';
 import { transport } from '../../transport';
+import { appSettings } from '../../stores/settings.svelte';
 import type { MockTransport } from '../../transport/mock';
 import type { KeyValueWire, SettingsSnapshot } from '../../transport/types';
 
@@ -27,6 +30,11 @@ const APP_SETTINGS = {
   fontSize: 14,
   fontFamily: 'system',
   backendBin: null,
+  ttsEnabled: true,
+  ttsRate: 1,
+  ttsVoice: '',
+  sttLanguage: 'auto',
+  sttModel: 'base',
   window: { width: 1280, height: 800, maximized: false },
 };
 
@@ -122,8 +130,8 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     expect(q(el, '[data-testid="section-compat"]')?.previousElementSibling).toBe(
       q(el, '[data-testid="section-providers"]'),
     );
-    // Sidebar nav carries the 11 backend sections.
-    expect(el.querySelectorAll('.settings-nav .nav-link').length).toBe(14);
+    // Sidebar nav carries the 11 backend sections plus 4 app-level links.
+    expect(el.querySelectorAll('.settings-nav .nav-link').length).toBe(15);
     // Provenance parity with the mockup (design/ui-mockup/settings.html):
     // the compat group placeholder stays out of the row counts, so the
     // constants pin at 106 backend keys + 2 app-level controls = 108 rows.
@@ -881,6 +889,158 @@ describe('SettingsScreen (UI-level, over MockTransport)', () => {
     (q(el, '[data-testid="compat-apikey-1"]') as HTMLInputElement).dispatchEvent(new Event('input', { bubbles: true }));
     flushSync();
     expect(Array.from(tts.options).map((o) => o.value)).toContain('MYGATEWAY');
+
+    unmount(instance);
+  });
+});
+
+describe('SettingsScreen voice block (app-level, over MockTransport)', () => {
+  /** The settings document of the last `set_app_settings` invocation. */
+  function lastSavedVoice(): typeof APP_SETTINGS {
+    const saved = mock().invocations.filter((i) => i.cmd === 'set_app_settings').pop();
+    expect(saved).toBeDefined();
+    return (saved!.args as { settings: typeof APP_SETTINGS }).settings;
+  }
+
+  it('renders the Voice block with the Local-prefixed rows and five controls', async () => {
+    const { instance, el } = mountScreen();
+    await settle();
+
+    const voice = q(el, '[data-testid="section-voice"]');
+    expect(voice).not.toBeNull();
+    // Theme-style block: app-level card between Appearance and the backend
+    // dotenv sections.
+    expect(voice?.previousElementSibling).toBe(q(el, '[data-testid="section-appearance"]'));
+
+    const labels = [...voice!.querySelectorAll('.row h3')].map((h) => h.textContent?.trim());
+    expect(labels).toEqual([
+      'Local read aloud',
+      'Local read aloud rate',
+      'Local read aloud voice',
+      'Local dictation language',
+      'Local dictation model',
+    ]);
+
+    // Toggle defaults to on (the store's serde-defaulted document).
+    const toggle = q(el, '[data-testid="control-tts-enabled"]') as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+
+    // Slider bounds and the live rate label.
+    const slider = q(el, '[data-testid="control-tts-rate"]') as HTMLInputElement;
+    expect(slider.min).toBe('0.5');
+    expect(slider.max).toBe('2');
+    expect(slider.step).toBe('0.1');
+    expect(q(el, '[data-testid="tts-rate-value"]')?.textContent).toContain('1.0');
+
+    // Voice picker leads with System default.
+    const voiceSelect = q(el, '[data-testid="control-tts-voice"]') as HTMLSelectElement;
+    expect(voiceSelect.value).toBe('');
+    expect(voiceSelect.options[0].textContent).toBe('System default');
+
+    // Dictation pickers: language options and model sizes in the labels.
+    const langSelect = q(el, '[data-testid="control-stt-language"]') as HTMLSelectElement;
+    expect(Array.from(langSelect.options).map((o) => o.value)).toEqual(['auto', 'en', 'ru']);
+    const modelSelect = q(el, '[data-testid="control-stt-model"]') as HTMLSelectElement;
+    expect(modelSelect.value).toBe('base');
+    expect(Array.from(modelSelect.options).map((o) => o.textContent)).toEqual([
+      'tiny (75 MB)',
+      'base (142 MB)',
+      'small (466 MB)',
+    ]);
+
+    // No collision with the cloud dotenv rows: the registry keys stay bare
+    // and only the app-level rows carry the Local prefix.
+    expect(q(el, '[data-rowkey="TTS_MODEL"]')).not.toBeNull();
+    expect(q(el, '[data-rowkey="STT_MODEL"]')).not.toBeNull();
+    for (const key of ['TTS_MODEL', 'TTS_VOICE', 'STT_MODEL']) {
+      const label = q(el, `[data-rowkey="${key}"]`)?.querySelector('.kkey')?.textContent;
+      expect(label).toBe(key);
+    }
+
+    unmount(instance);
+  });
+
+  it('persists read-aloud changes immediately and toggles the message speaker button without a restart', async () => {
+    mock()
+      .respondWith('set_app_settings', (args) => (args as { settings: typeof APP_SETTINGS }).settings);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    const toggle = q(el, '[data-testid="control-tts-enabled"]') as HTMLInputElement;
+    toggle.click();
+    flushSync();
+    const saved = mock().invocations.filter((i) => i.cmd === 'set_app_settings').pop();
+    expect((saved?.args as { settings: { ttsEnabled: boolean } }).settings.ttsEnabled).toBe(false);
+    await vi.waitFor(() => {
+      expect(appSettings.settings?.ttsEnabled).toBe(false);
+    });
+    flushSync(); // settle the store-driven re-render before the next toggle
+
+    // The action-row speaker reacts to the store without any remount or app
+    // restart (same store read as the message action row).
+    const message: ChatMessage = {
+      id: 'm1',
+      role: 'assistant',
+      content: 'hello',
+      createdAt: 0,
+      streaming: false,
+      lost: false,
+    };
+    const actionsEl = target();
+    const actions = mount(MessageActions, {
+      target: actionsEl,
+      props: { message, onhide: () => {}, onforward: () => {} },
+    });
+    flushSync();
+    expect(actionsEl.querySelector('[data-testid="msg-action-speak"]')).toBeNull();
+
+    // Back on: the button reappears live, still no restart. Re-query the
+    // toggle: the store-driven re-render may have replaced the input.
+    const toggle2 = q(el, '[data-testid="control-tts-enabled"]') as HTMLInputElement;
+    toggle2.checked = true;
+    toggle2.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    await vi.waitFor(() => {
+      expect(appSettings.settings?.ttsEnabled).toBe(true);
+    });
+    flushSync();
+    expect(actionsEl.querySelector('[data-testid="msg-action-speak"]')).not.toBeNull();
+
+    unmount(actions);
+    unmount(instance);
+  });
+
+  it('persists the rate slider and the dictation pickers on change', async () => {
+    mock()
+      .respondWith('set_app_settings', (args) => (args as { settings: typeof APP_SETTINGS }).settings);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    const slider = q(el, '[data-testid="control-tts-rate"]') as HTMLInputElement;
+    slider.value = '1.5';
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    slider.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(q(el, '[data-testid="tts-rate-value"]')?.textContent).toContain('1.5');
+    expect((lastSavedVoice().ttsRate)).toBe(1.5);
+
+    const langSelect = q(el, '[data-testid="control-stt-language"]') as HTMLSelectElement;
+    langSelect.value = 'ru';
+    langSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(lastSavedVoice().sttLanguage).toBe('ru');
+
+    const modelSelect = q(el, '[data-testid="control-stt-model"]') as HTMLSelectElement;
+    modelSelect.value = 'tiny';
+    modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(lastSavedVoice().sttModel).toBe('tiny');
+
+    const voiceSelect = q(el, '[data-testid="control-tts-voice"]') as HTMLSelectElement;
+    voiceSelect.value = '';
+    voiceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(lastSavedVoice().ttsVoice).toBe('');
 
     unmount(instance);
   });

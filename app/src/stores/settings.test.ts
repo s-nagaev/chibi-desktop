@@ -9,6 +9,11 @@ const SETTINGS: AppSettings = {
   fontSize: 15,
   fontFamily: 'system',
   backendBin: null,
+  ttsEnabled: true,
+  ttsRate: 1,
+  ttsVoice: '',
+  sttLanguage: 'auto',
+  sttModel: 'base',
   window: { width: 1280, height: 800, maximized: false },
 };
 
@@ -57,6 +62,11 @@ describe('SettingsStore', () => {
       fontSize: 14,
       fontFamily: 'system',
       backendBin: null,
+      ttsEnabled: true,
+      ttsRate: 1,
+      ttsVoice: '',
+      sttLanguage: 'auto',
+      sttModel: 'base',
       window: { width: 1280, height: 800, maximized: false },
     });
     expect(document.documentElement.getAttribute('data-theme')).toBe('claude');
