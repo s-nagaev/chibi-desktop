@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <!-- STT dictation (voice-capture chain): macOS shows the mic permission
+         prompt only when a capture command first touches the input device,
+         so this string is what the user sees on the first dictation click. -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>chibi-desktop needs microphone access to record your voice messages for transcription.</string>
+  </dict>
+</plist>

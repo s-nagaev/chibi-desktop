@@ -18,6 +18,7 @@
   import { transport } from '../../transport';
   import {
     EVENT_UPLOAD_PROGRESS,
+    asCmdError,
     type ModelEntry,
     type RequestAttachmentSpec,
   } from '../../transport/types';
@@ -76,6 +77,34 @@
    * send-time invariant error. Never a silent drop.
    */
   let notice = $state<string | null>(null);
+
+  // ---------------------------------------------------------------------
+  // DEV-ONLY mic capture trigger (STT chain task 5 spike). Proves the
+  // capture commands end to end; the real dictation UI replaces it in
+  // task 7. Everything below this marker is removed then.
+  // ---------------------------------------------------------------------
+  let capturing = $state(false);
+  let micStatus = $state<string | null>(null);
+
+  async function toggleMicCapture(): Promise<void> {
+    try {
+      if (!capturing) {
+        const started = await transport.invoke('voice_start_capture');
+        capturing = true;
+        micStatus = `DEV MIC recording → ${started.path}`;
+      } else {
+        const stopped = await transport.invoke('voice_stop_capture');
+        capturing = false;
+        micStatus = `DEV MIC stopped: ${stopped.durationSeconds.toFixed(1)}s (${stopped.sampleCount} samples) → ${stopped.path}`;
+      }
+    } catch (err) {
+      capturing = false;
+      const cmdErr = asCmdError(err);
+      micStatus = cmdErr
+        ? `DEV MIC error: [${cmdErr.code}] ${cmdErr.message}`
+        : `DEV MIC error: ${String(err)}`;
+    }
+  }
 
   /** Determinate copy progress: the command streams the file in chunks and
    * emits `upload://progress`; the chip keyed by the picked path updates. */
@@ -485,6 +514,18 @@
       onkeydown={onKeydown}
     ></textarea>
     <div class="composer-row" data-testid="composer-models" data-models-state={modelsState}>
+      <!-- DEV-ONLY (STT task 5 spike): mic capture toggle, removed in task 7. -->
+      <button
+        type="button"
+        class="mic-dev-btn"
+        class:recording={capturing}
+        title="DEV ONLY: mic capture spike toggle (removed in STT task 7)"
+        aria-label="DEV mic capture toggle"
+        onclick={() => void toggleMicCapture()}
+        data-testid="mic-dev-btn"
+      >
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" stroke="currentColor" stroke-width="1.3"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+      </button>
       {#if chat.mediaEnabled}
         <button
           type="button"
@@ -541,6 +582,11 @@
 
   {#if notice}
     <p class="composer-notice" role="alert" data-testid="composer-notice">{notice}</p>
+  {/if}
+
+  {#if micStatus}
+    <!-- DEV-ONLY (STT task 5 spike): capture probe output. -->
+    <p class="mic-dev-status" data-testid="mic-dev-status">{micStatus}</p>
   {/if}
 
   {#if hint}
@@ -888,9 +934,42 @@
     color: var(--danger);
   }
 
-  /* Attach button (mockup `.attach-btn`, first in the composer row). */
-  .attach-btn {
+  /* DEV-ONLY (STT task 5 spike): mic capture toggle + probe output. */
+  .mic-dev-btn {
     display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    flex: none;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text-faint);
+    cursor: pointer;
+    transition: color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .mic-dev-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .mic-dev-btn.recording {
+    color: var(--danger);
+    border-color: var(--danger-border);
+  }
+
+  .mic-dev-status {
+    margin: var(--sp-2) auto 0;
+    max-width: 100%;
+    text-align: center;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--warning);
+    overflow-wrap: anywhere;
+  }
+
+  /* Attach button (mockup `.attach-btn`, first in the composer row). */
+  .attach-btn {    display: grid;
     place-items: center;
     width: 26px;
     height: 26px;

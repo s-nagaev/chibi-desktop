@@ -34,6 +34,7 @@ use crate::bridge::{
 use crate::collection_store::{self, CollectionMeta, StoredCollection};
 use crate::install::{InstallManager, InstallPlan, rung_from_id};
 use crate::thread_store::{self, StoreError, StoredThread, ThreadHit, ThreadMeta};
+use crate::voice_capture;
 
 /// Shared Tauri state: the connection bridge, the desktop data root and the
 /// installer manager. Managed once at startup (`lib.rs`) and handed to every
@@ -58,6 +59,9 @@ pub struct AppState {
     /// It stays bridge-side on purpose: a millisecond-resolution round trip
     /// through JSON would make every save look like an external edit.
     settings_guard: Mutex<Option<FileMeta>>,
+    /// Microphone capture spike (STT chain task 5): the single live session.
+    /// Construction touches no audio API, so startup never prompts for TCC.
+    pub voice: voice_capture::CaptureManager,
 }
 
 /// Machine-readable command failure. The frontend branches on `code`; `message`
@@ -146,6 +150,12 @@ impl From<SettingsError> for CmdError {
 impl From<std::io::Error> for CmdError {
     fn from(err: std::io::Error) -> Self {
         Self::new(codes::IO, err.to_string())
+    }
+}
+
+impl From<voice_capture::CaptureError> for CmdError {
+    fn from(err: voice_capture::CaptureError) -> Self {
+        Self::new(err.code(), err.to_string())
     }
 }
 
@@ -330,6 +340,7 @@ impl AppState {
             installs: Mutex::new(installs),
             settings_file,
             settings_guard: Mutex::new(None),
+            voice: voice_capture::CaptureManager::default(),
         }
     }
 
@@ -1317,6 +1328,58 @@ pub(crate) fn asset_uri(path: &str) -> String {
 #[tauri::command]
 pub fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Microphone capture (STT chain task 5 spike: prove the capture path; the
+// whisper integration builds on these commands in task 6)
+// ---------------------------------------------------------------------------
+
+/// `voice_start_capture` answer: the live session id and the temp WAV it is
+/// writing (16 kHz mono i16 under the app data dir).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureStartWire {
+    pub session_id: String,
+    pub path: String,
+}
+
+/// `voice_stop_capture` answer: the finalized file and what it holds.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureStopWire {
+    pub session_id: String,
+    pub path: String,
+    pub duration_seconds: f64,
+    pub sample_count: u64,
+}
+
+/// Open the default input device and start recording into a temp WAV. The
+/// first invocation triggers the macOS TCC microphone prompt (a click, never
+/// app startup); a denial is a typed `permission_denied`/`capture_failed`
+/// error, not a panic.
+#[tauri::command]
+pub fn voice_start_capture(state: State<'_, AppState>) -> Result<CaptureStartWire, CmdError> {
+    let start = state
+        .voice
+        .start(state.data_dir.join("voice-captures"))
+        .map_err(CmdError::from)?;
+    Ok(CaptureStartWire {
+        session_id: start.session_id,
+        path: start.path.display().to_string(),
+    })
+}
+
+/// Stop the live session, finalize the WAV and report path + duration.
+#[tauri::command]
+pub fn voice_stop_capture(state: State<'_, AppState>) -> Result<CaptureStopWire, CmdError> {
+    let stop = state.voice.stop().map_err(CmdError::from)?;
+    Ok(CaptureStopWire {
+        session_id: stop.session_id,
+        path: stop.path.display().to_string(),
+        duration_seconds: stop.duration_seconds,
+        sample_count: stop.sample_count,
+    })
 }
 
 // ---------------------------------------------------------------------------

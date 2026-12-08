@@ -23,5 +23,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 base64 = { workspace = true }
+cpal = { workspace = true }
+hound = { workspace = true }
 chibi-protocol = { workspace = true }
 chibi-client = { workspace = true }

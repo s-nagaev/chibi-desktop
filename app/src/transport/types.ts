@@ -612,6 +612,24 @@ export interface ForkThreadAck {
 }
 
 /**
+ * Microphone capture (STT chain): `voice_start_capture` answer. The shell is
+ * recording into the named temp WAV (16 kHz mono i16) until
+ * `voice_stop_capture` finalizes it.
+ */
+export interface CaptureStart {
+  sessionId: string;
+  path: string;
+}
+
+/** `voice_stop_capture` answer: the finalized WAV and what it holds. */
+export interface CaptureStop {
+  sessionId: string;
+  path: string;
+  durationSeconds: number;
+  sampleCount: number;
+}
+
+/**
  * Machine-readable command failure (`CmdError`). The frontend branches on
  * `code`; `message` is for the user. Codes: not_connected, changed_on_disk,
  * invalid_value, not_found, invalid_thread_id, io, failed.
@@ -761,6 +779,16 @@ export interface CommandMap {
   collection_save: [{ collection: StoredCollection }, CollectionMeta];
   /** Delete one collection snapshot; `false` when it was already gone. */
   collection_delete: [{ collectionId: string }, boolean];
+  /**
+   * Microphone capture (STT chain task 5 spike): open the default input
+   * device and start recording a 16 kHz mono i16 temp WAV. The first
+   * invocation triggers the macOS TCC microphone prompt (click-triggered,
+   * never at startup). Denials surface as `permission_denied`, a missing
+   * device as `no_microphone`.
+   */
+  voice_start_capture: [undefined, CaptureStart];
+  /** Stop the live session, finalize the WAV, answer path + duration. */
+  voice_stop_capture: [undefined, CaptureStop];
   app_version: [undefined, string];
 }
 
