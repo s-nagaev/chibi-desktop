@@ -12,6 +12,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::voice_transcribe;
+
 /// The six shipped theme ids (mockup `themes.css`; the frontend pickers are
 /// generated from the same set).
 pub const THEMES: [&str; 6] = [
@@ -64,6 +66,12 @@ pub struct AppSettings {
     /// Optional backend binary override path. The `CHIBI_BACKEND_BIN` env
     /// var always wins over this value (§5.2 resolution order).
     pub backend_bin: Option<String>,
+    /// Local dictation whisper model id (voice_transcribe.rs): `tiny`,
+    /// `base` or `small`; anything else normalizes to the default.
+    pub stt_model: String,
+    /// Local dictation language: `auto` (whisper detects) or a two-letter
+    /// language code (`en`, `ru`, ...); anything else normalizes to `auto`.
+    pub stt_language: String,
     pub window: WindowPrefs,
 }
 
@@ -74,6 +82,8 @@ impl Default for AppSettings {
             font_size: DEFAULT_FONT_SIZE,
             font_family: DEFAULT_FONT_FAMILY.to_owned(),
             backend_bin: None,
+            stt_model: voice_transcribe::DEFAULT_MODEL.to_owned(),
+            stt_language: voice_transcribe::DEFAULT_LANGUAGE.to_owned(),
             window: WindowPrefs::default(),
         }
     }
@@ -104,6 +114,11 @@ pub fn normalize(settings: &AppSettings) -> AppSettings {
         .as_ref()
         .map(|p| p.trim().to_owned())
         .filter(|p| !p.is_empty());
+    let stt_model = voice_transcribe::parse_model(&settings.stt_model)
+        .map(|spec| spec.id.to_owned())
+        .unwrap_or(voice_transcribe::DEFAULT_MODEL.to_owned());
+    let stt_language = voice_transcribe::whisper_language(&settings.stt_language)
+        .unwrap_or(voice_transcribe::DEFAULT_LANGUAGE.to_owned());
     let window = WindowPrefs {
         width: settings.window.width.clamp(400, 4000),
         height: settings.window.height.clamp(300, 4000),
@@ -114,6 +129,8 @@ pub fn normalize(settings: &AppSettings) -> AppSettings {
         font_size,
         font_family,
         backend_bin,
+        stt_model,
+        stt_language,
         window,
     }
 }
@@ -172,6 +189,8 @@ mod tests {
             font_size: 16,
             font_family: "Fira Code".to_owned(),
             backend_bin: Some("/opt/chibi/chibi".to_owned()),
+            stt_model: "tiny".to_owned(),
+            stt_language: "ru".to_owned(),
             window: WindowPrefs {
                 width: 1600,
                 height: 1000,
@@ -223,6 +242,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(empty_bin.backend_bin, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stt_settings_normalize_to_known_model_and_language() {
+        let dir = temp_dir("stt");
+        let stored = save(
+            &dir,
+            &AppSettings {
+                stt_model: "LARGE".to_owned(),
+                stt_language: "RU".to_owned(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stored.stt_model, "base",
+            "unknown model falls back to default"
+        );
+        assert_eq!(stored.stt_language, "ru", "two-letter codes are pinned");
+        let auto = save(
+            &dir,
+            &AppSettings {
+                stt_model: "tiny".to_owned(),
+                stt_language: "english".to_owned(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(auto.stt_model, "tiny");
+        assert_eq!(
+            auto.stt_language, "auto",
+            "unparseable language falls back to auto"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
