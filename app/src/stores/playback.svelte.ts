@@ -40,6 +40,12 @@ export class PlaybackStore {
   /** Total seconds, 0 until known. */
   duration = $state(0);
   playing = $state(false);
+  /**
+   * Monotonic counter bumped by every `play()`: the speech service's
+   * collision watcher reads it to drop active read-aloud the moment any
+   * playback takes the audio channel (including a same-src resume).
+   */
+  playSeq = $state(0);
 
   /**
    * Ordered audio tracks per chat, registered by the chat screen from the
@@ -69,6 +75,7 @@ export class PlaybackStore {
   play(src: string, meta: PlaybackMeta): void {
     // A direct play always wins over a still-pending auto-advance.
     this.#advance.cancel();
+    this.playSeq += 1;
     const resume = this.src === src && this.kind !== null;
     this.kind = meta.kind;
     this.src = src;

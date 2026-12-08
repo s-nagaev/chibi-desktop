@@ -322,6 +322,12 @@ export interface AppSettings {
   fontSize: number;
   fontFamily: string;
   backendBin?: string | null;
+  /** Read-aloud on/off; absent (older saved document) means enabled. */
+  ttsEnabled?: boolean;
+  /** Speech rate; absent means 1.0. */
+  ttsRate?: number;
+  /** System voice name; absent or '' means the system default voice. */
+  ttsVoice?: string;
   window: WindowPrefs;
 }
 
