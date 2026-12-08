@@ -45,3 +45,86 @@ export function extractPlainText(markdown: string): string {
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
+
+/**
+ * Native language names for the voice-picker group headers. The picker
+ * groups the enumerated system voices by language so a specific language
+ * (Russian, Polish, ...) is findable without scrolling the full list; a
+ * language missing here degrades to its raw code as the header.
+ */
+const LANGUAGE_LABELS: Record<string, string> = {
+  en: 'English',
+  ru: 'Русский',
+  pl: 'Polski',
+  uk: 'Українська',
+  de: 'Deutsch',
+  fr: 'Français',
+  es: 'Español',
+  it: 'Italiano',
+  pt: 'Português',
+  nl: 'Nederlands',
+  cs: 'Čeština',
+  ja: '日本語',
+  zh: '中文',
+  ko: '한국어',
+};
+
+/** Base language code of a BCP-47 tag: `ru-RU` and `ru` both give `ru`. */
+export function languageBase(lang: string): string {
+  return lang.split(/[-_]/)[0]?.toLowerCase() ?? '';
+}
+
+/** Group header label: the native name plus the base code (`Русский (ru)`). */
+export function voiceLanguageLabel(lang: string): string {
+  const base = languageBase(lang);
+  const name = LANGUAGE_LABELS[base];
+  return name !== undefined ? `${name} (${base})` : base || lang;
+}
+
+/** One language group of the voice picker, voices in enumeration order. */
+export interface VoiceGroup<V> {
+  /** Base language code of every voice in the group (`en`, `ru`, ...). */
+  lang: string;
+  /** Human label for the optgroup header (`English (en)`). */
+  label: string;
+  voices: V[];
+}
+
+/**
+ * Group system voices by their base language for the picker's optgroups.
+ * Groups are sorted by language code (stable across enumerations); the
+ * voices inside a group keep the system's enumeration order. Every voice
+ * keeps its own full tag (`Milena (ru-RU)` renders it on the row).
+ */
+export function groupVoicesByLanguage<V extends { lang: string }>(voices: readonly V[]): VoiceGroup<V>[] {
+  const groups = new Map<string, VoiceGroup<V>>();
+  for (const voice of voices) {
+    const base = languageBase(voice.lang);
+    let group = groups.get(base);
+    if (group === undefined) {
+      group = { lang: base, label: voiceLanguageLabel(voice.lang), voices: [] };
+      groups.set(base, group);
+    }
+    group.voices.push(voice);
+  }
+  return [...groups.values()].sort((a, b) => a.lang.localeCompare(b.lang));
+}
+
+/**
+ * Short preview phrases for the voice picker, keyed by base language: a
+ * voice change speaks the sample in the voice's own language so the user
+ * hears how it actually sounds. Unknown languages fall back to English.
+ */
+const PREVIEW_PHRASES: Record<string, string> = {
+  en: 'Hello, this is how I sound.',
+  ru: 'Привет, вот так я звучу.',
+  pl: 'Cześć, tak brzmi mój głos.',
+  uk: 'Привіт, так я звучу.',
+  de: 'Hallo, so klinge ich.',
+};
+
+/** The preview sample phrase for a voice language (English fallback). */
+export function previewPhraseFor(lang: string): string {
+  const phrase = PREVIEW_PHRASES[languageBase(lang)];
+  return phrase ?? PREVIEW_PHRASES.en!;
+}

@@ -91,6 +91,18 @@ export class PlaybackStore {
   }
 
   /**
+   * Register an audible start of a video that plays outside the channel
+   * (the lightbox pane, the bubble posters): the speech service's collision
+   * watcher only reads `playSeq`, so bumping it here cancels active
+   * read-aloud exactly like a channel `play()` would. Intentionally a
+   * state bump only: the caller still owns its element, per PR #25 the
+   * lightbox video stays routed through its own scheduler.
+   */
+  noteVideoStart(): void {
+    this.playSeq += 1;
+  }
+
+  /**
    * Seek to `t`, clamped to [0, duration] when the duration is known, or to
    * [0, position] while it is unknown.
    */

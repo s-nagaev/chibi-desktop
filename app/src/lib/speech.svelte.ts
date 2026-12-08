@@ -16,7 +16,7 @@
  */
 import { playback } from '../stores/playback.svelte';
 import { createMediaScheduler } from './mediaScheduler';
-import { extractPlainText } from './speech';
+import { extractPlainText, previewPhraseFor } from './speech';
 
 const MIN_RATE = 0.5;
 const MAX_RATE = 2.0;
@@ -60,9 +60,16 @@ export class SpeechService {
     cacheVoices();
     synth.addEventListener('voiceschanged', cacheVoices);
     $effect.root(() => {
+      // The first run only records the counter's baseline: a play counted
+      // before init must not cancel speech that starts afterwards, only a
+      // NEW bump takes the channel away from an active utterance.
+      let last = playback.playSeq;
       $effect(() => {
         const seq = playback.playSeq;
-        if (seq > 0) this.cancel();
+        if (seq !== last) {
+          last = seq;
+          if (seq > 0) this.cancel();
+        }
       });
     });
   }
@@ -93,6 +100,19 @@ export class SpeechService {
       if (gen !== this.#generation) return;
       window.speechSynthesis?.cancel();
     });
+  }
+
+  /**
+   * Voice-picker preview: speak a short sample phrase in the voice's own
+   * language (a ru voice hears "Привет, ...", everything unknown falls back
+   * to English). Routed through `speak`, so it replaces active read-aloud,
+   * is cancelled by any playback start and honours the rate. An empty or
+   * unknown name previews the system default.
+   */
+  previewVoice(voiceName: string, rate?: number): void {
+    const wanted = voiceName.trim();
+    const voice = wanted === '' ? undefined : this.voices.find((v) => v.name === wanted || v.voiceURI === wanted);
+    this.speak(previewPhraseFor(voice?.lang ?? 'en'), { voice: voice?.name ?? '', rate });
   }
 
   #start(plain: string, opts: SpeakOptions, gen: number): void {

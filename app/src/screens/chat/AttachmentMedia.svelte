@@ -303,7 +303,16 @@
         data-testid="att-video-open"
       >
         {#if stageVisible}
-          <video class="att-poster" {src} preload="metadata" muted playsinline aria-hidden="true" tabindex="-1"></video>
+          <video
+            class="att-poster"
+            {src}
+            preload="metadata"
+            muted
+            playsinline
+            aria-hidden="true"
+            tabindex="-1"
+            onplay={() => playback.noteVideoStart()}
+          ></video>
         {:else}
           <span class="att-poster att-poster-idle" aria-hidden="true"></span>
         {/if}

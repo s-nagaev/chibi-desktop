@@ -10,6 +10,7 @@
   import { lightbox } from './lightbox.svelte';
 
   import { createMediaScheduler } from '../../lib/mediaScheduler';
+  import { playback } from '../../stores/playback.svelte';
 
   /** Fullscreen video element, read for its playback position on close. */
   let fullscreenVideo = $state<HTMLVideoElement | null>(null);
@@ -96,6 +97,16 @@
   function onKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape' && lightbox.kind !== null) close();
   }
+
+  /**
+   * The pane video plays outside the playback channel (PR #25), so its
+   * audible start never passes through `play()` on its own: the `play`
+   * event (programmatic start and the native controls alike) bumps the
+   * collision counter, which cancels active read-aloud.
+   */
+  function onPaneVideoPlay(): void {
+    playback.noteVideoStart();
+  }
 </script>
 
 <svelte:window onkeydown={onKeydown} />
@@ -137,6 +148,7 @@
           controls
           preload="metadata"
           bind:this={fullscreenVideo}
+          onplay={onPaneVideoPlay}
           aria-label="Fullscreen video player {lightbox.filename}"
           data-testid="att-lightbox-video"
         >
