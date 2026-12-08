@@ -322,6 +322,17 @@ export interface AppSettings {
   fontSize: number;
   fontFamily: string;
   backendBin?: string | null;
+  /** Read-aloud on/off. The Rust store's serde defaults + normalize
+   * guarantee every key of the document on load, so the mirror is strict. */
+  ttsEnabled: boolean;
+  /** Speech rate, clamped to [0.5, 2.0] on save. */
+  ttsRate: number;
+  /** System voice name; '' means the system default voice. */
+  ttsVoice: string;
+  /** Local dictation language hint; one of [`STT_LANGUAGES`]. */
+  sttLanguage: string;
+  /** On-device dictation model; one of [`STT_MODELS`]. */
+  sttModel: string;
   window: WindowPrefs;
 }
 
@@ -335,6 +346,14 @@ export interface WindowPrefs {
 export const THEMES = ['claude', 'light', 'tokyo-night', 'github-dark', 'dracula', 'monokai'] as const;
 export type ThemeId = (typeof THEMES)[number];
 export const DEFAULT_THEME: ThemeId = 'claude';
+
+/** Dictation languages (`STT_LANGUAGES` in app_settings.rs). */
+export const STT_LANGUAGES = ['auto', 'en', 'ru'] as const;
+export type SttLanguage = (typeof STT_LANGUAGES)[number];
+
+/** On-device dictation models (`STT_MODELS` in app_settings.rs). */
+export const STT_MODELS = ['tiny', 'base', 'small'] as const;
+export type SttModel = (typeof STT_MODELS)[number];
 
 /** Effective backend binary resolution (`get_backend_info`). */
 export interface BackendInfo {

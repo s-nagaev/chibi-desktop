@@ -1,15 +1,19 @@
 <script lang="ts">
   /**
-   * Compact action row under one chat message: copy, delete (a UI-only hide,
-   * strict confirmation lives in ChatScreen) and forward. Rendered by
-   * ChatScreen next to each settled bubble; a still-streaming message keeps
-   * copy only, since delete and forward are meaningless mid-turn. Copy
-   * reuses the context menu's clipboard path including its error banner;
-   * delete and forward delegate to ChatScreen callbacks, whose forward opens
-   * the shared ForwardDialog (existing collection or a new one inline).
+   * Compact action row under one chat message: copy, read aloud, delete (a
+   * UI-only hide, strict confirmation lives in ChatScreen) and forward.
+   * Rendered by ChatScreen next to each settled bubble; a still-streaming
+   * message keeps copy only, since delete and forward are meaningless
+   * mid-turn. Copy reuses the context menu's clipboard path including its
+   * error banner; delete and forward delegate to ChatScreen callbacks,
+   * whose forward opens the shared ForwardDialog (existing collection or a
+   * new one inline). The speaker button toggles the speech service and is
+   * hidden entirely when read-aloud is disabled in the app settings.
    */
   import type { ChatMessage } from './state.svelte';
   import { copyText } from '../../lib/clipboard';
+  import { speech } from '../../lib/speech.svelte';
+  import { appSettings } from '../../stores/settings.svelte';
   import { errors } from '../../stores/errors.svelte';
   import ActionIcon from '../../components/ActionIcon.svelte';
 
@@ -25,6 +29,9 @@
 
   let copied = $state(false);
 
+  const ttsEnabled = $derived(appSettings.settings?.ttsEnabled !== false);
+  const speakingThis = $derived(speech.speaking && speech.activeId === message.id);
+
   async function copy(): Promise<void> {
     try {
       const ok = await copyText(message.content);
@@ -34,6 +41,21 @@
     } catch {
       errors.push('clipboard-error', 'Could not copy the message to the clipboard.', 'copy');
     }
+  }
+
+  function toggleSpeak(): void {
+    if (speakingThis) {
+      speech.cancel();
+      return;
+    }
+    speech.speak(
+      message.content,
+      {
+        voice: appSettings.settings?.ttsVoice ?? '',
+        rate: appSettings.settings?.ttsRate ?? 1,
+      },
+      message.id,
+    );
   }
 </script>
 
@@ -48,6 +70,18 @@
   >
     <ActionIcon kind={copied ? 'copied' : 'copy'} />
   </button>
+  {#if ttsEnabled}
+    <button
+      type="button"
+      class="action"
+      title={speakingThis ? 'Stop reading aloud' : 'Read aloud'}
+      aria-label={speakingThis ? 'Stop reading aloud' : 'Read message aloud'}
+      data-testid="msg-action-speak"
+      onclick={toggleSpeak}
+    >
+      <ActionIcon kind={speakingThis ? 'speaking' : 'speak'} />
+    </button>
+  {/if}
   {#if !message.streaming}
     <button
       type="button"

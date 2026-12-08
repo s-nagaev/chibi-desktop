@@ -30,6 +30,9 @@
   import { lightbox } from './chat/lightbox.svelte';
   import { parseLightboxDeepLink, parseLightboxThread } from './chat/media';
   import { audioTracksInMessageOrder } from './chat/audioQueue';
+  import { selectedTextIn } from './chat/selection';
+  import { speech } from '../lib/speech.svelte';
+  import { appSettings } from '../stores/settings.svelte';
 
   const chat = new ChatState();
 
@@ -189,6 +192,12 @@
   let menuMessage = $state<ChatMessage | null>(null);
   let menuX = $state(0);
   let menuY = $state(0);
+  /**
+   * The text highlighted inside the bubble when the menu opened (plan task
+   * 3): a non-collapsed selection fully inside the bubble arms the "Read
+   * aloud" context item; an empty string hides it.
+   */
+  let menuSelection = $state('');
 
   /**
    * The message awaiting the strict delete confirmation. Delete is a UI-only
@@ -236,11 +245,26 @@
     menuMessage = message;
     menuX = event.clientX;
     menuY = event.clientY;
+    menuSelection =
+      typeof window !== 'undefined'
+        ? selectedTextIn(window.getSelection(), bubble)
+        : '';
   }
 
   function closeMessageMenu(): void {
     menuMessage = null;
     menuAttachment = null;
+    menuSelection = '';
+  }
+
+  /** Speak the selection captured with the open menu (voice/rate from the app settings). */
+  function speakSelection(): void {
+    if (menuSelection === '') return;
+    speech.speak(menuSelection, {
+      voice: appSettings.settings?.ttsVoice ?? '',
+      rate: appSettings.settings?.ttsRate ?? 1,
+    });
+    closeMessageMenu();
   }
 
   // --- Forward a chat message into a collection (desktop-local) ------------
@@ -437,6 +461,8 @@
       ondelete={askHideMessage}
       onforward={forwardMessage}
       onforwardfile={menuAttachment !== null ? forwardAttachment : undefined}
+      onreadaloud={speakSelection}
+      selection={menuSelection}
     />
   {/if}
 
