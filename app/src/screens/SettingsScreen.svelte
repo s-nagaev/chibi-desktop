@@ -11,6 +11,7 @@
   import { onMount, tick } from 'svelte';
 
   import { router } from '../lib/router.svelte';
+  import { groupVoicesByLanguage } from '../lib/speech';
   import { connection } from '../stores/connection.svelte';
   import { appSettings } from '../stores/settings.svelte';
   import { speech } from '../lib/speech.svelte';
@@ -132,6 +133,10 @@
   $effect(() => {
     rateUi = ttsRate;
   });
+  // Voice picker groups: per-language optgroups so a language (Russian,
+  // Polish, ...) is findable without scrolling the flat list; "System
+  // default" stays the first option in the markup.
+  const voiceGroups = $derived(groupVoicesByLanguage(speech.voices));
   const backendState = $derived(connection.connection.state);
   const hasQuery = $derived(globalQuery.trim() !== '');
   const totalMatches = $derived(SECTIONS.reduce((n, s) => n + visibleRowCount(s), 0));
@@ -841,7 +846,7 @@
           <div class="row">
             <div class="label">
               <h3>Local read aloud voice</h3>
-              <p>System voice for read-aloud; empty picks the system default.</p>
+              <p>System voice for read-aloud; empty picks the system default. Changing the voice plays a short preview in its own language.</p>
             </div>
             <div class="control">
               <select
@@ -849,14 +854,22 @@
                 aria-label="Local read aloud voice"
                 data-testid="control-tts-voice"
                 value={ttsVoice}
-                onchange={(e) => void saveVoicePref({ ttsVoice: e.currentTarget.value })}
+                onchange={(e) => {
+                  const name = e.currentTarget.value;
+                  void saveVoicePref({ ttsVoice: name });
+                  speech.previewVoice(name, ttsRate);
+                }}
               >
                 <option value="">System default</option>
                 {#if savedVoiceMissing}
                   <option value={ttsVoice}>{ttsVoice}</option>
                 {/if}
-                {#each speech.voices as v (v.voiceURI)}
-                  <option value={v.name}>{v.name}</option>
+                {#each voiceGroups as group (group.lang)}
+                  <optgroup label={group.label}>
+                    {#each group.voices as v (v.voiceURI)}
+                      <option value={v.name}>{v.name} ({v.lang})</option>
+                    {/each}
+                  </optgroup>
                 {/each}
               </select>
             </div>

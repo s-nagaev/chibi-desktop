@@ -1,8 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { extractPlainText } from './speech';
+import { extractPlainText, groupVoicesByLanguage, previewPhraseFor } from './speech';
 import { SpeechService } from './speech.svelte';
 import { playback } from '../stores/playback.svelte';
+
+/** Fake voice shape: real voices always carry `lang`, the fakes may omit it. */
+interface FakeVoice {
+  name: string;
+  voiceURI: string;
+  lang?: string;
+}
 
 /**
  * jsdom has no speechSynthesis; a minimal fake covers the service surface
@@ -26,12 +33,12 @@ interface FakeSynth {
   cancel: ReturnType<typeof vi.fn>;
   speak: ReturnType<typeof vi.fn>;
   emit: (type: string) => void;
-  setVoices: (next: { name: string; voiceURI: string }[]) => void;
+  setVoices: (next: FakeVoice[]) => void;
 }
 
-function installSynth(initialVoices: { name: string; voiceURI: string }[] = []): FakeSynth {
+function installSynth(initialVoices: FakeVoice[] = []): FakeSynth {
   const listeners = new Map<string, () => void>();
-  let voices = initialVoices;
+  let voices: FakeVoice[] = initialVoices;
   const synth = {
     getVoices: vi.fn(() => voices),
     addEventListener: vi.fn((type: string, fn: () => void) => {
@@ -220,6 +227,101 @@ describe('SpeechService', () => {
     });
     // The watcher effect flushes on the microtask queue, then the cancel
     // itself rides the scheduler's macrotask: poll until it landed.
+    await vi.waitFor(() => {
+      expect(synth.cancel).toHaveBeenCalled();
+    });
+    await afterScheduler();
+
+    expect(service.speaking).toBe(false);
+    expect(service.activeId).toBeNull();
+  });
+});
+
+describe('voice picker helpers', () => {
+  it('previewPhraseFor picks the phrase by base language', () => {
+    expect(previewPhraseFor('ru-RU')).toBe('Привет, вот так я звучу.');
+    expect(previewPhraseFor('pl')).toBe('Cześć, tak brzmi mój głos.');
+    expect(previewPhraseFor('de_DE')).toBe('Hallo, so klinge ich.');
+  });
+
+  it('previewPhraseFor falls back to English for unknown or empty languages', () => {
+    expect(previewPhraseFor('es-ES')).toBe('Hello, this is how I sound.');
+    expect(previewPhraseFor('')).toBe('Hello, this is how I sound.');
+  });
+
+  it('groups voices by base language with native labels, sorted by code', () => {
+    const groups = groupVoicesByLanguage([
+      { name: 'Milena', voiceURI: 'milena', lang: 'ru-RU' },
+      { name: 'Samantha', voiceURI: 'samantha', lang: 'en-US' },
+      { name: 'Yuri', voiceURI: 'yuri', lang: 'ru-RU' },
+      { name: 'Zosia', voiceURI: 'zosia', lang: 'pl-PL' },
+    ]);
+
+    expect(groups.map((g) => g.lang)).toEqual(['en', 'pl', 'ru']);
+    expect(groups.map((g) => g.label)).toEqual(['English (en)', 'Polski (pl)', 'Русский (ru)']);
+    expect(groups[2]!.voices.map((v) => v.name)).toEqual(['Milena', 'Yuri']);
+  });
+
+  it('keeps each voice full tag available for the row label', () => {
+    const [group] = groupVoicesByLanguage([{ name: 'Milena', voiceURI: 'milena', lang: 'ru-RU' }]);
+    expect(group!.voices[0]!.lang).toBe('ru-RU');
+  });
+});
+
+describe('voice preview', () => {
+  it('speaks the sample phrase in the selected voice language', async () => {
+    const synth = installSynth([{ name: 'Milena', voiceURI: 'milena', lang: 'ru-RU' }]);
+    const service = new SpeechService();
+    service.init();
+
+    service.previewVoice('Milena', 1.2);
+    await afterScheduler();
+
+    const utterance = synth.speak.mock.calls[0][0] as FakeUtterance;
+    expect(utterance.text).toBe('Привет, вот так я звучу.');
+    expect(utterance.voice?.name).toBe('Milena');
+    expect(utterance.voice?.voiceURI).toBe('milena');
+    expect(utterance.rate).toBe(1.2);
+  });
+
+  it('an unknown voice name previews the system default in English', async () => {
+    const synth = installSynth([{ name: 'Milena', voiceURI: 'milena', lang: 'ru-RU' }]);
+    const service = new SpeechService();
+    service.init();
+
+    service.previewVoice('NoSuchVoice');
+    await afterScheduler();
+
+    const utterance = synth.speak.mock.calls[0][0] as FakeUtterance;
+    expect(utterance.text).toBe('Hello, this is how I sound.');
+    expect(utterance.voice).toBeNull();
+  });
+
+  it('an empty name (System default) previews in English without an explicit voice', async () => {
+    const synth = installSynth();
+    const service = new SpeechService();
+    service.init();
+
+    service.previewVoice('');
+    await afterScheduler();
+
+    const utterance = synth.speak.mock.calls[0][0] as FakeUtterance;
+    expect(utterance.text).toBe('Hello, this is how I sound.');
+    expect(utterance.voice).toBeNull();
+  });
+
+  it('a video start outside the channel (noteVideoStart) cancels active speech', async () => {
+    const synth = installSynth();
+    const service = new SpeechService();
+    service.init();
+
+    service.speak('being read aloud', {}, 'm1');
+    await afterScheduler();
+    expect(service.speaking).toBe(true);
+
+    // The lightbox pane and the posters play outside the playback channel;
+    // their play event bumps the same collision counter a play() would.
+    playback.noteVideoStart();
     await vi.waitFor(() => {
       expect(synth.cancel).toHaveBeenCalled();
     });
