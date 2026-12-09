@@ -20,6 +20,7 @@ class FakeUtterance {
   text: string;
   rate = 1;
   voice: { name: string; voiceURI: string } | null = null;
+  lang: string | null = null;
   onend: (() => void) | null = null;
   onerror: (() => void) | null = null;
   constructor(text: string) {
@@ -244,8 +245,20 @@ describe('voice picker helpers', () => {
     expect(previewPhraseFor('de_DE')).toBe('Hallo, so klinge ich.');
   });
 
+  it('previewPhraseFor covers every LANGUAGE_LABELS language', () => {
+    expect(previewPhraseFor('es')).toBe('Hola, esta es mi voz.');
+    expect(previewPhraseFor('fr-FR')).toBe('Bonjour, voici ma voix.');
+    expect(previewPhraseFor('it')).toBe('Ciao, questa è la mia voce.');
+    expect(previewPhraseFor('pt-BR')).toBe('Olá, esta é a minha voz.');
+    expect(previewPhraseFor('nl')).toBe('Hallo, dit is hoe ik klink.');
+    expect(previewPhraseFor('cs-CZ')).toBe('Ahoj, takhle zním.');
+    expect(previewPhraseFor('ja')).toBe('こんにちは、これが私の声です。');
+    expect(previewPhraseFor('zh-CN')).toBe('你好，这就是我的声音。');
+    expect(previewPhraseFor('ko')).toBe('안녕하세요, 제 목소리입니다.');
+  });
+
   it('previewPhraseFor falls back to English for unknown or empty languages', () => {
-    expect(previewPhraseFor('es-ES')).toBe('Hello, this is how I sound.');
+    expect(previewPhraseFor('xx-XX')).toBe('Hello, this is how I sound.');
     expect(previewPhraseFor('')).toBe('Hello, this is how I sound.');
   });
 
@@ -281,7 +294,55 @@ describe('voice preview', () => {
     expect(utterance.text).toBe('Привет, вот так я звучу.');
     expect(utterance.voice?.name).toBe('Milena');
     expect(utterance.voice?.voiceURI).toBe('milena');
+    // The voice's own tag lands on the utterance: WebKit must not fall back
+    // to the English default voice.
+    expect(utterance.lang).toBe('ru-RU');
     expect(utterance.rate).toBe(1.2);
+  });
+
+  it('a langOverride picks the phrase without a name lookup', async () => {
+    // No voices enumerated at all: the name lookup cannot resolve anything,
+    // the UI-provided language drives both the phrase and the utterance.
+    const synth = installSynth([]);
+    const service = new SpeechService();
+    service.init();
+
+    service.previewVoice('Milena', 1.2, 'ru-RU');
+    await afterScheduler();
+
+    const utterance = synth.speak.mock.calls[0][0] as FakeUtterance;
+    expect(utterance.text).toBe('Привет, вот так я звучу.');
+    expect(utterance.voice).toBeNull();
+    expect(utterance.lang).toBe('ru-RU');
+    expect(utterance.rate).toBe(1.2);
+  });
+
+  it('a langOverride wins for the phrase even when the voice is found', async () => {
+    const synth = installSynth([{ name: 'Milena', voiceURI: 'milena', lang: 'ru-RU' }]);
+    const service = new SpeechService();
+    service.init();
+
+    service.previewVoice('Milena', undefined, 'pl');
+    await afterScheduler();
+
+    const utterance = synth.speak.mock.calls[0][0] as FakeUtterance;
+    expect(utterance.text).toBe('Cześć, tak brzmi mój głos.');
+    expect(utterance.voice?.name).toBe('Milena');
+    // The attached voice still pins the utterance lang.
+    expect(utterance.lang).toBe('ru-RU');
+  });
+
+  it('speak without a voice lands SpeakOptions.lang on the utterance', async () => {
+    const synth = installSynth();
+    const service = new SpeechService();
+    service.init();
+
+    service.speak('system default', { voice: '', lang: 'pl-PL' }, 'm1');
+    await afterScheduler();
+
+    const utterance = synth.speak.mock.calls[0][0] as FakeUtterance;
+    expect(utterance.voice).toBeNull();
+    expect(utterance.lang).toBe('pl-PL');
   });
 
   it('an unknown voice name previews the system default in English', async () => {

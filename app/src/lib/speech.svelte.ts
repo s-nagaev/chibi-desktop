@@ -26,6 +26,12 @@ export interface SpeakOptions {
   voice?: string;
   /** Speech rate from `AppSettings.ttsRate`, clamped to [0.5, 2.0]. */
   rate?: number;
+  /**
+   * BCP-47 tag for the utterance when no voice is attached. Without it
+   * WebKit defaults a lang-less utterance to en-US and can silently
+   * substitute the English system default voice.
+   */
+  lang?: string;
 }
 
 export class SpeechService {
@@ -108,11 +114,17 @@ export class SpeechService {
    * to English). Routed through `speak`, so it replaces active read-aloud,
    * is cancelled by any playback start and honours the rate. An empty or
    * unknown name previews the system default.
+   *
+   * `langOverride` comes from the settings UI, which knows the picked
+   * voice's language from the rendered groups: the phrase (and the
+   * utterance lang) then never depend on the name lookup succeeding. The
+   * lookup only attaches the voice itself.
    */
-  previewVoice(voiceName: string, rate?: number): void {
+  previewVoice(voiceName: string, rate?: number, langOverride?: string): void {
     const wanted = voiceName.trim();
     const voice = wanted === '' ? undefined : this.voices.find((v) => v.name === wanted || v.voiceURI === wanted);
-    this.speak(previewPhraseFor(voice?.lang ?? 'en'), { voice: voice?.name ?? '', rate });
+    const lang = langOverride ?? voice?.lang ?? 'en';
+    this.speak(previewPhraseFor(lang), { voice: voice?.name ?? '', rate, lang });
   }
 
   #start(plain: string, opts: SpeakOptions, gen: number): void {
@@ -125,8 +137,15 @@ export class SpeechService {
     const wanted = opts.voice?.trim() ?? '';
     if (wanted) {
       const voice = this.voices.find((v) => v.name === wanted || v.voiceURI === wanted);
-      if (voice) utterance.voice = voice;
+      if (voice) {
+        utterance.voice = voice;
+        utterance.lang = voice.lang;
+      }
     }
+    // No voice attached (system default, or the name lookup missed): set
+    // the lang explicitly so WebKit cannot silently substitute the English
+    // default voice for a lang-less utterance.
+    if (utterance.voice === null && opts.lang) utterance.lang = opts.lang;
     // An empty voice setting leaves `voice` unset on purpose: the system
     // default speaks (the spike's default-voice path stays untouched).
     utterance.onend = () => {

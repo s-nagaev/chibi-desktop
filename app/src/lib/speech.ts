@@ -121,6 +121,15 @@ const PREVIEW_PHRASES: Record<string, string> = {
   pl: 'Cześć, tak brzmi mój głos.',
   uk: 'Привіт, так я звучу.',
   de: 'Hallo, so klinge ich.',
+  es: 'Hola, esta es mi voz.',
+  fr: 'Bonjour, voici ma voix.',
+  it: 'Ciao, questa è la mia voce.',
+  pt: 'Olá, esta é a minha voz.',
+  nl: 'Hallo, dit is hoe ik klink.',
+  cs: 'Ahoj, takhle zním.',
+  ja: 'こんにちは、これが私の声です。',
+  zh: '你好，这就是我的声音。',
+  ko: '안녕하세요, 제 목소리입니다.',
 };
 
 /** The preview sample phrase for a voice language (English fallback). */

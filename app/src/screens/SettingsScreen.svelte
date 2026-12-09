@@ -137,6 +137,15 @@
   // Polish, ...) is findable without scrolling the flat list; "System
   // default" stays the first option in the markup.
   const voiceGroups = $derived(groupVoicesByLanguage(speech.voices));
+  // Voice name → its BCP-47 tag from the rendered groups: the preview then
+  // speaks the right language even when the service's name lookup misses.
+  const voiceLangByName = $derived.by(() => {
+    const map = new Map<string, string>();
+    for (const group of voiceGroups) {
+      for (const v of group.voices) map.set(v.name, v.lang);
+    }
+    return map;
+  });
   const backendState = $derived(connection.connection.state);
   const hasQuery = $derived(globalQuery.trim() !== '');
   const totalMatches = $derived(SECTIONS.reduce((n, s) => n + visibleRowCount(s), 0));
@@ -857,7 +866,7 @@
                 onchange={(e) => {
                   const name = e.currentTarget.value;
                   void saveVoicePref({ ttsVoice: name });
-                  speech.previewVoice(name, ttsRate);
+                  speech.previewVoice(name, ttsRate, voiceLangByName.get(name));
                 }}
               >
                 <option value="">System default</option>
