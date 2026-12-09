@@ -11,6 +11,7 @@
   import { onMount } from 'svelte';
 
   import { router } from './lib/router.svelte';
+  import { speech } from './lib/speech.svelte';
   import { connection } from './stores/connection.svelte';
   import { errors } from './stores/errors.svelte';
   import { appSettings } from './stores/settings.svelte';
@@ -28,6 +29,7 @@
     void connection.init();
     void appSettings.init();
     void errors.init();
+    speech.init();
   });
 
   // Startup onboarding: a `disconnected` backend before the first successful

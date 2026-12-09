@@ -115,6 +115,23 @@ describe('PlaybackStore', () => {
     expect(store.duration).toBe(0);
     expect(store.playing).toBe(false);
   });
+
+  it('noteVideoStart bumps the collision counter without touching the channel', () => {
+    const store = fresh();
+    expect(store.playSeq).toBe(0);
+
+    store.noteVideoStart();
+    expect(store.playSeq).toBe(1);
+    // The store state stays idle: the video owner is the lightbox pane or
+    // the poster, only the speech collision watcher consumes the bump.
+    expect(store.kind).toBeNull();
+    expect(store.src).toBe('');
+    expect(store.playing).toBe(false);
+
+    store.play('asset://x/clip.mp4', { kind: 'video', label: 'clip.mp4', ownerChatId: 't-1' });
+    store.noteVideoStart();
+    expect(store.playSeq).toBe(3);
+  });
 });
 
 describe('PlaybackStore audio queue (auto-advance)', () => {

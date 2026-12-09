@@ -25,6 +25,11 @@ const SHELL_SETTINGS = {
   fontSize: 14,
   fontFamily: 'system',
   backendBin: null,
+  ttsEnabled: true,
+  ttsRate: 1,
+  ttsVoice: '',
+  sttLanguage: 'auto',
+  sttModel: 'base',
   window: { width: 1280, height: 800, maximized: false },
 };
 

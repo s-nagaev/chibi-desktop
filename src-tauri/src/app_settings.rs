@@ -4,7 +4,10 @@
 //!
 //! Owned keys per the design: theme (one of six ids), font size (12–18 px),
 //! font family, backend binary override path (the `CHIBI_BACKEND_BIN`
-//! analog, losing to the env var), window preferences. Values are validated
+//! analog, losing to the env var), window preferences, read-aloud
+//! (`tts_enabled` / `tts_rate` / `tts_voice`) and local dictation
+//! (`stt_language` / `stt_model`, consumed by the on-device whisper
+//! task). Values are validated
 //! and normalized on save so the file can never hold an out-of-range
 //! preference; writes are atomic (temp + rename, same discipline as
 //! `backend_store.rs`).
@@ -30,6 +33,9 @@ const DEFAULT_FONT_SIZE: u8 = 14;
 const MIN_FONT_SIZE: u8 = 12;
 const MAX_FONT_SIZE: u8 = 18;
 const DEFAULT_FONT_FAMILY: &str = "system";
+const DEFAULT_TTS_RATE: f32 = 1.0;
+const MIN_TTS_RATE: f32 = 0.5;
+const MAX_TTS_RATE: f32 = 2.0;
 
 /// File name inside the app data dir.
 const FILE_NAME: &str = "app-settings.json";
@@ -66,6 +72,14 @@ pub struct AppSettings {
     /// Optional backend binary override path. The `CHIBI_BACKEND_BIN` env
     /// var always wins over this value (§5.2 resolution order).
     pub backend_bin: Option<String>,
+    /// Read-aloud (Web Speech API) on/off; the message action row hides the
+    /// speaker button when false.
+    pub tts_enabled: bool,
+    /// Speech rate in utterance units; clamped to [0.5, 2.0] on save.
+    pub tts_rate: f32,
+    /// System voice name (`SpeechSynthesisVoice.name`); empty = system
+    /// default (the utterance's `voice` stays unset).
+    pub tts_voice: String,
     /// Local dictation whisper model id (voice_transcribe.rs): `tiny`,
     /// `base` or `small`; anything else normalizes to the default.
     pub stt_model: String,
@@ -82,6 +96,9 @@ impl Default for AppSettings {
             font_size: DEFAULT_FONT_SIZE,
             font_family: DEFAULT_FONT_FAMILY.to_owned(),
             backend_bin: None,
+            tts_enabled: true,
+            tts_rate: DEFAULT_TTS_RATE,
+            tts_voice: String::new(),
             stt_model: voice_transcribe::DEFAULT_MODEL.to_owned(),
             stt_language: voice_transcribe::DEFAULT_LANGUAGE.to_owned(),
             window: WindowPrefs::default(),
@@ -114,6 +131,8 @@ pub fn normalize(settings: &AppSettings) -> AppSettings {
         .as_ref()
         .map(|p| p.trim().to_owned())
         .filter(|p| !p.is_empty());
+    let tts_rate = settings.tts_rate.clamp(MIN_TTS_RATE, MAX_TTS_RATE);
+    let tts_voice = settings.tts_voice.trim().to_owned();
     let stt_model = voice_transcribe::parse_model(&settings.stt_model)
         .map(|spec| spec.id.to_owned())
         .unwrap_or(voice_transcribe::DEFAULT_MODEL.to_owned());
@@ -129,6 +148,9 @@ pub fn normalize(settings: &AppSettings) -> AppSettings {
         font_size,
         font_family,
         backend_bin,
+        tts_enabled: settings.tts_enabled,
+        tts_rate,
+        tts_voice,
         stt_model,
         stt_language,
         window,
@@ -189,6 +211,9 @@ mod tests {
             font_size: 16,
             font_family: "Fira Code".to_owned(),
             backend_bin: Some("/opt/chibi/chibi".to_owned()),
+            tts_enabled: true,
+            tts_rate: 1.5,
+            tts_voice: "Samantha".to_owned(),
             stt_model: "tiny".to_owned(),
             stt_language: "ru".to_owned(),
             window: WindowPrefs {
@@ -242,6 +267,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(empty_bin.backend_bin, None);
+        let clamped_rate = save(
+            &dir,
+            &AppSettings {
+                tts_rate: 9.0,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(clamped_rate.tts_rate, MAX_TTS_RATE);
+        let untrimmed_voice = save(
+            &dir,
+            &AppSettings {
+                tts_voice: "  Samantha  ".to_owned(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(untrimmed_voice.tts_voice, "Samantha");
+        let unknown_stt_language = save(
+            &dir,
+            &AppSettings {
+                stt_language: "eng".to_owned(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            unknown_stt_language.stt_language,
+            voice_transcribe::DEFAULT_LANGUAGE,
+            "unparseable language falls back to auto"
+        );
+        let unknown_stt_model = save(
+            &dir,
+            &AppSettings {
+                stt_model: "large".to_owned(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unknown_stt_model.stt_model, voice_transcribe::DEFAULT_MODEL);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A document saved before the dictation keys existed must load with the
+    /// serde container defaults (missing field, not empty string).
+    #[test]
+    fn legacy_document_gets_stt_defaults() {
+        let dir = temp_dir("legacy-stt");
+        std::fs::write(
+            settings_path(&dir),
+            r#"{"theme":"claude","fontSize":14,"fontFamily":"system","ttsEnabled":true,"ttsRate":1.0,"ttsVoice":"","window":{"width":1280,"height":800,"maximized":false}}"#,
+        )
+        .unwrap();
+        let loaded = load(&dir);
+        assert_eq!(loaded.stt_language, voice_transcribe::DEFAULT_LANGUAGE);
+        assert_eq!(loaded.stt_model, voice_transcribe::DEFAULT_MODEL);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

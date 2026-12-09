@@ -11,13 +11,18 @@
   import { onMount, tick } from 'svelte';
 
   import { router } from '../lib/router.svelte';
+  import { groupVoicesByLanguage } from '../lib/speech';
   import { connection } from '../stores/connection.svelte';
   import { appSettings } from '../stores/settings.svelte';
+  import { speech } from '../lib/speech.svelte';
   import { transport } from '../transport';
   import {
     EVENT_INSTALL_PROGRESS,
     DEFAULT_THEME,
+    STT_LANGUAGES,
+    STT_MODELS,
     THEMES,
+    type AppSettings,
     type BackendInfo,
     type InstallProgressEvent,
   } from '../transport/types';
@@ -77,6 +82,20 @@
   const FONT_MIN = 12;
   const FONT_MAX = 18;
 
+  /** Download size per dictation model (frontend-only wiring; task 6
+   * whisper downloads on first use). */
+  const STT_MODEL_SIZES: Record<(typeof STT_MODELS)[number], string> = {
+    tiny: '75 MB',
+    base: '142 MB',
+    small: '466 MB',
+  };
+
+  const STT_LANGUAGE_LABELS: Record<(typeof STT_LANGUAGES)[number], string> = {
+    auto: 'Auto',
+    en: 'English',
+    ru: 'Russian',
+  };
+
   /** Conditional rows: controlled key -> governing app-enum definition. */
   const GOVERNING = new Map<string, KeyDef>();
   for (const s of SECTIONS) {
@@ -103,6 +122,21 @@
   // count nowhere.
   const compatInstanceCount = $derived(model.compatDraft.filter((inst) => !instanceIgnored(inst)).length);
   const theme = $derived(appSettings.settings?.theme ?? DEFAULT_THEME);
+  // Voice block (app-level, applied immediately like the theme).
+  const ttsEnabled = $derived(appSettings.settings?.ttsEnabled ?? true);
+  const ttsRate = $derived(appSettings.settings?.ttsRate ?? 1);
+  const ttsVoice = $derived(appSettings.settings?.ttsVoice ?? '');
+  const sttLanguage = $derived(appSettings.settings?.sttLanguage ?? 'auto');
+  const sttModel = $derived(appSettings.settings?.sttModel ?? 'base');
+  // Live mirror of the slider while dragging; persisted on release.
+  let rateUi = $state(1);
+  $effect(() => {
+    rateUi = ttsRate;
+  });
+  // Voice picker groups: per-language optgroups so a language (Russian,
+  // Polish, ...) is findable without scrolling the flat list; "System
+  // default" stays the first option in the markup.
+  const voiceGroups = $derived(groupVoicesByLanguage(speech.voices));
   const backendState = $derived(connection.connection.state);
   const hasQuery = $derived(globalQuery.trim() !== '');
   const totalMatches = $derived(SECTIONS.reduce((n, s) => n + visibleRowCount(s), 0));
@@ -111,6 +145,7 @@
     window.addEventListener('focus', recheckConflict);
     const unlisten = transport.on(EVENT_INSTALL_PROGRESS, onInstallProgress);
     consumeDeepLink();
+    speech.init();
     void init();
     return () => {
       window.removeEventListener('focus', recheckConflict);
@@ -388,6 +423,25 @@
     }
   }
 
+  // -- voice -----------------------------------------------------------------
+
+  /** Persist one voice pref immediately (app-level prefs apply on the spot,
+   * same contract as the theme). */
+  async function saveVoicePref(patch: Partial<AppSettings>): Promise<void> {
+    const s = appSettings.settings;
+    if (!s) return;
+    try {
+      await appSettings.save({ ...s, ...patch });
+    } catch {
+      // Voice persistence failing must not block the rest of the screen.
+    }
+  }
+
+  /** The saved voice name may not be in the current enumeration (voice list
+   * loads asynchronously, or the system voice disappeared): keep it visible
+   * so the select never silently shows a blank. */
+  const savedVoiceMissing = $derived(ttsVoice !== '' && !speech.voices.some((v) => v.name === ttsVoice));
+
   function stepFont(delta: number): void {
     const next = appFontSize + delta;
     if (next >= FONT_MIN && next <= FONT_MAX) appFontSize = next;
@@ -542,6 +596,7 @@
         <div class="nav-group-title">Application</div>
         <button type="button" class="nav-link" class:active={activeNav === 'sec-backend'} onclick={() => scrollToSection('sec-backend')}>Backend runtime</button>
         <button type="button" class="nav-link" class:active={activeNav === 'sec-appearance'} onclick={() => scrollToSection('sec-appearance')}>Appearance</button>
+        <button type="button" class="nav-link" class:active={activeNav === 'sec-voice'} onclick={() => scrollToSection('sec-voice')}>Voice</button>
         <button type="button" class="nav-link" class:active={activeNav === 'sec-about'} onclick={() => scrollToSection('sec-about')}>About</button>
       </div>
       <div>
@@ -727,6 +782,136 @@
           <div class="row-full">
             <div class="font-preview" class:serif={appFontFamily === 'serif'} class:mono={appFontFamily === 'mono'} style="--preview-size: {appFontSize}px">
               The quick brown fox jumps over the lazy dog. <span class="m">cargo build --release</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ Voice (app-level) ============ -->
+      <section class="section" id="sec-voice" data-testid="section-voice">
+        <div class="section-head">
+          <div class="section-title-row">
+            <span class="section-title">Voice</span>
+            <span class="lvl-tag">app-level</span>
+          </div>
+          <p class="section-desc">Local speech features: read-aloud runs on the system voices (Web Speech API), dictation on an on-device model downloaded on first use. They apply immediately and are never part of the backend configuration.</p>
+        </div>
+        <div class="card app-card">
+          <div class="app-note">Application preference — stored by the desktop app itself, same settings file as the theme. The "Local" prefix keeps these rows apart from the cloud dotenv keys (TTS_MODEL / TTS_VOICE / STT_MODEL).</div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Local read aloud</h3>
+              <p>Speak assistant messages with the system voices. When off, the message speaker button is hidden.</p>
+            </div>
+            <div class="control">
+              <label class="switch">
+                <input
+                  type="checkbox"
+                  checked={ttsEnabled}
+                  aria-label="Local read aloud"
+                  data-testid="control-tts-enabled"
+                  onchange={(e) => void saveVoicePref({ ttsEnabled: e.currentTarget.checked })}
+                />
+                <span class="track"></span>
+                <span class="thumb"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Local read aloud rate</h3>
+              <p>Utterance rate for read-aloud speech (0.5 to 2.0).</p>
+            </div>
+            <div class="control">
+              <div class="rate-control">
+                <input
+                  class="rate-slider"
+                  type="range"
+                  min="0.5"
+                  max="2"
+                  step="0.1"
+                  value={ttsRate}
+                  aria-label="Local read aloud rate"
+                  data-testid="control-tts-rate"
+                  oninput={(e) => (rateUi = Number(e.currentTarget.value))}
+                  onchange={(e) => void saveVoicePref({ ttsRate: Number(e.currentTarget.value) })}
+                />
+                <span class="rate-value" data-testid="tts-rate-value">{rateUi.toFixed(1)}×</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Local read aloud voice</h3>
+              <p>System voice for read-aloud; empty picks the system default. Changing the voice plays a short preview in its own language.</p>
+            </div>
+            <div class="control">
+              <select
+                class="select"
+                aria-label="Local read aloud voice"
+                data-testid="control-tts-voice"
+                value={ttsVoice}
+                onchange={(e) => {
+                  const name = e.currentTarget.value;
+                  void saveVoicePref({ ttsVoice: name });
+                  speech.previewVoice(name, ttsRate);
+                }}
+              >
+                <option value="">System default</option>
+                {#if savedVoiceMissing}
+                  <option value={ttsVoice}>{ttsVoice}</option>
+                {/if}
+                {#each voiceGroups as group (group.lang)}
+                  <optgroup label={group.label}>
+                    {#each group.voices as v (v.voiceURI)}
+                      <option value={v.name}>{v.name} ({v.lang})</option>
+                    {/each}
+                  </optgroup>
+                {/each}
+              </select>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Local dictation language</h3>
+              <p>Language hint for on-device dictation.</p>
+            </div>
+            <div class="control">
+              <select
+                class="select"
+                aria-label="Local dictation language"
+                data-testid="control-stt-language"
+                value={sttLanguage}
+                onchange={(e) => void saveVoicePref({ sttLanguage: e.currentTarget.value })}
+              >
+                {#each STT_LANGUAGES as lang (lang)}
+                  <option value={lang}>{STT_LANGUAGE_LABELS[lang]}</option>
+                {/each}
+              </select>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="label">
+              <h3>Local dictation model</h3>
+              <p>On-device whisper model; downloaded on first use, larger is more accurate.</p>
+            </div>
+            <div class="control">
+              <select
+                class="select"
+                aria-label="Local dictation model"
+                data-testid="control-stt-model"
+                value={sttModel}
+                onchange={(e) => void saveVoicePref({ sttModel: e.currentTarget.value })}
+              >
+                {#each STT_MODELS as m (m)}
+                  <option value={m}>{m} ({STT_MODEL_SIZES[m]})</option>
+                {/each}
+              </select>
             </div>
           </div>
         </div>
@@ -1706,6 +1891,24 @@
   }
   .select:hover {
     border-color: var(--text-faint);
+  }
+
+  .rate-control {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-3);
+  }
+  .rate-slider {
+    width: 180px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .rate-value {
+    font-family: var(--font-mono);
+    font-size: var(--fs-sm);
+    color: var(--text-primary);
+    min-width: 44px;
+    text-align: right;
   }
 
   .font-preview {
