@@ -112,9 +112,19 @@
 
   /** Distance from the bottom (px) that still counts as "reading the newest". */
   const NEAR_BOTTOM = 40;
+  /** Bounded memory of recent programmatic anchor positions (echo matching). */
+  const ANCHOR_ECHO_LIMIT = 8;
+  /** Position tolerance (px) for calling a scroll event an anchor's echo. */
+  const ANCHOR_ECHO_EPSILON = 1;
 
   /** True while the view follows the newest content; false once the user scrolls up. */
   let pinned = $state(true);
+  /**
+   * The scrollTop the engine actually landed on for each recent programmatic
+   * anchor (newest last). The scroll event a programmatic anchor fires is the
+   * echo of that anchor, not a reader action.
+   */
+  let anchoredTops: number[] = [];
   /** User-turn count and thread as of the last effect run (own-send detection). */
   let userTurns = -1;
   let lastThreadId = '';
@@ -123,13 +133,41 @@
     return el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM;
   }
 
+  /**
+   * Programmatic anchor to the end of history. Records the post-assignment
+   * position (the engine clamps the value to `scrollHeight - clientHeight`),
+   * so the echo scroll event can be recognized and ignored by the probe.
+   */
+  function anchorToBottom(): void {
+    const el = conversation;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    anchoredTops.push(el.scrollTop);
+    if (anchoredTops.length > ANCHOR_ECHO_LIMIT) anchoredTops.shift();
+  }
+
   // A cheap, passive proximity probe: the reader's position decides whether
-  // arriving content is allowed to move the viewport.
+  // arriving content is allowed to move the viewport. The probe must not
+  // unpin on the echo of the view's own anchor: the engine dispatches that
+  // scroll event on a later rendering update, and a media batch that grows
+  // the transcript in between (a media-heavy thread open mounts attachment
+  // blocks in parallel bursts) makes the echo read a far-from-bottom
+  // position. Evaluating it would clear `pinned` although the reader never
+  // scrolled, the ResizeObserver would stop re-anchoring, and the open would
+  // land mid-history. An echo is recognized by the position matching a
+  // recent programmatic anchor (a list, because the next anchor can record
+  // its position before an older echo is dispatched). Only the unpin
+  // direction is suppressed: a scroll toward the bottom always re-pins, even
+  // when it coincides with a stale anchor position.
   $effect(() => {
     const el = conversation;
     if (!el) return;
     const onScroll = (): void => {
-      pinned = isNearBottom(el);
+      const near = isNearBottom(el);
+      if (!near && anchoredTops.some((top) => Math.abs(el.scrollTop - top) <= ANCHOR_ECHO_EPSILON)) {
+        return;
+      }
+      pinned = near;
     };
     el.addEventListener('scroll', onScroll, { passive: true });
     onScroll();
@@ -160,10 +198,15 @@
     // The switch itself lands the viewport at the bottom, so following the
     // newest content re-arms with the switch: a scrolled-up reading position
     // in the outgoing thread must not suppress the anchor in the new one
-    // (including before the switch scroll fires its own scroll event).
-    if (switched) pinned = true;
+    // (including before the switch scroll fires its own scroll event). The
+    // outgoing thread's anchor positions are meaningless in the new one: the
+    // echo memory resets with the switch.
+    if (switched) {
+      pinned = true;
+      anchoredTops = [];
+    }
 
-    if (ownSend || switched || pinned) conversation.scrollTop = conversation.scrollHeight;
+    if (ownSend || switched || pinned) anchorToBottom();
   });
 
   // Media blocks and rendered rich content (lazy images, video posters,
@@ -179,7 +222,7 @@
     const el = transcript;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      if (pinned && conversation) conversation.scrollTop = conversation.scrollHeight;
+      if (pinned) anchorToBottom();
     });
     observer.observe(el);
     return () => observer.disconnect();

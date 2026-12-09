@@ -1371,6 +1371,161 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('stays anchored when the anchor scroll echo races a media growth burst', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-echo',
+          title: 'Echo race thread',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 40,
+          lastModel: 'glm-5.3',
+        },
+      ],
+    });
+    const messages = Array.from({ length: 40 }, (_, i) => ({
+      id: `m${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `message ${i}`,
+    }));
+    mock()
+      .respond('thread_load', {
+        id: 't-echo',
+        title: 'Echo race thread',
+        messages,
+        lastModel: 'glm-5.3',
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const box = conversationBox();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Echo race thread',
+      );
+    });
+
+    // First settle burst: the ResizeObserver anchors the view to the end
+    // (4000). The engine dispatches that anchor's own scroll event only on a
+    // later rendering update.
+    box.setContent(4000);
+    MockResizeObserver.resizeAll();
+    flushSync();
+    expect(box.top()).toBe(4000);
+
+    // The real-world failure: the NEXT media batch grows the transcript
+    // before the anchor's scroll echo is dispatched. The echo then arrives
+    // with the previously anchored position against the grown document. That
+    // echo is not a reader action: it must not clear `pinned`, or the
+    // observer below stops re-anchoring and the open lands mid-history.
+    box.setContent(9000);
+    (document.body.querySelector('[data-testid="conversation"]') as HTMLElement).dispatchEvent(
+      new Event('scroll'),
+    );
+    flushSync();
+
+    MockResizeObserver.resizeAll();
+    flushSync();
+    expect(box.top()).toBe(9000);
+    unmount(instance);
+  });
+
+  it('recognizes an older anchor echo after a newer anchor recorded its position', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-echo2',
+          title: 'Stale echo thread',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 40,
+          lastModel: 'glm-5.3',
+        },
+      ],
+    });
+    const messages = Array.from({ length: 40 }, (_, i) => ({
+      id: `m${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `message ${i}`,
+    }));
+    mock()
+      .respond('thread_load', {
+        id: 't-echo2',
+        title: 'Stale echo thread',
+        messages,
+        lastModel: 'glm-5.3',
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const box = conversationBox();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Stale echo thread',
+      );
+    });
+
+    // Two settle bursts in a row: each anchors and records its landed
+    // position. The first anchor's echo is still in flight when the second
+    // anchor overwrites the recorded position, so the echo must be matched
+    // against the recent anchors, not only the latest one.
+    box.setContent(4000);
+    MockResizeObserver.resizeAll();
+    flushSync();
+    box.setContent(6500);
+    MockResizeObserver.resizeAll();
+    flushSync();
+    expect(box.top()).toBe(6500);
+
+    // The delayed echo of the FIRST anchor arrives (position 4000) against a
+    // document that has grown again: not a reader action, the view must stay
+    // pinned and re-anchor to the new end.
+    box.setContent(9000);
+    (document.body.querySelector('[data-testid="conversation"]') as HTMLElement).dispatchEvent(
+      new Event('scroll'),
+    );
+    flushSync();
+
+    MockResizeObserver.resizeAll();
+    flushSync();
+    expect(box.top()).toBe(9000);
+    unmount(instance);
+  });
+
+  it('re-pins when the reader scrolls back to the bottom after scrolling up', async () => {
+    seed();
+    mock()
+      .respond('send_request', { requestId: 'r-scroll-repin' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const box = conversationBox();
+    box.setContent(1200);
+    await sendPrompt('repin me');
+    const threadId = currentThreadId();
+
+    // Reading history: a genuine user scroll up unpins the view.
+    box.scrollTo(0);
+    box.setContent(1600);
+    mock().emit('backend://delta', { requestId: 'r-scroll-repin', threadId, text: 'chunk' });
+    flushSync();
+    expect(box.top()).toBe(0);
+
+    // The reader returns to the bottom (matching an old anchor position must
+    // still re-pin: only the unpin direction is echo-suppressed), and the
+    // next growth follows again.
+    box.scrollTo(1600);
+    box.setContent(2000);
+    mock().emit('backend://delta', { requestId: 'r-scroll-repin', threadId, text: ' more' });
+    flushSync();
+    expect(box.top()).toBe(2000);
+    unmount(instance);
+  });
+
   it('keeps a scrolled-up reading position while the opening history settles', async () => {
     seed({
       threadList: [
