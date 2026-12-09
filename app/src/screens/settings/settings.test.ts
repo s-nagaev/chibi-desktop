@@ -65,7 +65,12 @@ function seedBase(): void {
     .respond('backend_settings_reload', snapshot([['TEMPERATURE', kv('active', '0.7')]]))
     .respond('reconnect', undefined)
     .respond('shutdown_backend', undefined)
-    .respond('set_app_settings', APP_SETTINGS);
+    .respond('set_app_settings', APP_SETTINGS)
+    .respond('voice_model_status', [
+      { id: 'tiny', path: '/models/ggml-tiny.bin', present: true, size: 1, expectedBytes: 1 },
+      { id: 'base', path: '/models/ggml-base.bin', present: true, size: 1, expectedBytes: 1 },
+      { id: 'small', path: '/models/ggml-small.bin', present: true, size: 1, expectedBytes: 1 },
+    ]);
 }
 
 function seedSnapshot(values: [string, KeyValueWire][]): void {
@@ -937,15 +942,20 @@ describe('SettingsScreen voice block (app-level, over MockTransport)', () => {
     expect(voiceSelect.value).toBe('');
     expect(voiceSelect.options[0].textContent).toBe('System default');
 
-    // Dictation pickers: language options and model sizes in the labels.
+    // Dictation pickers: language options and model labels with trade-offs.
     const langSelect = q(el, '[data-testid="control-stt-language"]') as HTMLSelectElement;
     expect(Array.from(langSelect.options).map((o) => o.value)).toEqual(['auto', 'en', 'ru']);
+    expect(Array.from(langSelect.options).map((o) => o.textContent)).toEqual([
+      'Auto-detect',
+      'English',
+      'Russian',
+    ]);
     const modelSelect = q(el, '[data-testid="control-stt-model"]') as HTMLSelectElement;
     expect(modelSelect.value).toBe('base');
     expect(Array.from(modelSelect.options).map((o) => o.textContent)).toEqual([
-      'tiny (75 MB)',
-      'base (142 MB)',
-      'small (466 MB)',
+      'Tiny (75 MB, fastest)',
+      'Base (142 MB, default)',
+      'Small (466 MB, most accurate)',
     ]);
 
     // No collision with the cloud dotenv rows: the registry keys stay bare
@@ -1041,6 +1051,43 @@ describe('SettingsScreen voice block (app-level, over MockTransport)', () => {
     voiceSelect.dispatchEvent(new Event('change', { bubbles: true }));
     flushSync();
     expect(lastSavedVoice().ttsVoice).toBe('');
+
+    unmount(instance);
+  });
+
+  it('hints "will download on first use" only while the picked model is missing on disk', async () => {
+    mock()
+      .respondWith('set_app_settings', (args) => (args as { settings: typeof APP_SETTINGS }).settings)
+      .respond('voice_model_status', [
+        { id: 'tiny', path: '/models/ggml-tiny.bin', present: true, size: 1, expectedBytes: 1 },
+        { id: 'base', path: '/models/ggml-base.bin', present: false, size: 0, expectedBytes: 1 },
+        { id: 'small', path: '/models/ggml-small.bin', present: true, size: 1, expectedBytes: 1 },
+      ]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="stt-download-hint"]')?.textContent).toContain('Will download on first use');
+    });
+
+    // Switch to a model that is on disk: the hint claims nothing.
+    const modelSelect = q(el, '[data-testid="control-stt-model"]') as HTMLSelectElement;
+    modelSelect.value = 'tiny';
+    modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="stt-download-hint"]')).toBeNull();
+    });
+
+    unmount(instance);
+  });
+
+  it('shows no download hint when the model status is unavailable', async () => {
+    mock().respond('voice_model_status', new Error('voice_model_status failed'));
+    const { instance, el } = mountScreen();
+    await settle();
+
+    expect(q(el, '[data-testid="stt-download-hint"]')).toBeNull();
 
     unmount(instance);
   });

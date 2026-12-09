@@ -332,7 +332,8 @@ export interface AppSettings {
   ttsRate: number;
   /** System voice name; '' means the system default voice. */
   ttsVoice: string;
-  /** Local dictation language hint; one of [`STT_LANGUAGES`]. */
+  /** Local dictation language hint; one of [`STT_LANGUAGES`] (`auto` or a
+   * two-letter code the whisper task pins). */
   sttLanguage: string;
   /** On-device dictation model; one of [`STT_MODELS`]. */
   sttModel: string;
@@ -350,11 +351,13 @@ export const THEMES = ['claude', 'light', 'tokyo-night', 'github-dark', 'dracula
 export type ThemeId = (typeof THEMES)[number];
 export const DEFAULT_THEME: ThemeId = 'claude';
 
-/** Dictation languages (`STT_LANGUAGES` in app_settings.rs). */
+/** Dictation languages offered by the settings pickers (a subset of what
+ * `voice_transcribe::whisper_language` accepts: `auto` plus two-letter codes). */
 export const STT_LANGUAGES = ['auto', 'en', 'ru'] as const;
 export type SttLanguage = (typeof STT_LANGUAGES)[number];
 
-/** On-device dictation models (`STT_MODELS` in app_settings.rs). */
+/** On-device dictation models (exactly the ids `voice_transcribe::parse_model`
+ * accepts). */
 export const STT_MODELS = ['tiny', 'base', 'small'] as const;
 export type SttModel = (typeof STT_MODELS)[number];
 

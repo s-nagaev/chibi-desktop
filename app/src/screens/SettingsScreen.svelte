@@ -19,8 +19,6 @@
   import {
     EVENT_INSTALL_PROGRESS,
     DEFAULT_THEME,
-    STT_LANGUAGES,
-    STT_MODELS,
     THEMES,
     type AppSettings,
     type BackendInfo,
@@ -39,6 +37,7 @@
     type SectionDef,
   } from './settings/registry';
   import { SettingsModel } from './settings/model.svelte';
+  import { sttDownloadHint, sttLanguageOptions, sttModelOptions } from './settings/dictation';
   import CompatProviders from './settings/CompatProviders.svelte';
   import {
     BUILTIN_PROVIDER_NAMES,
@@ -82,19 +81,9 @@
   const FONT_MIN = 12;
   const FONT_MAX = 18;
 
-  /** Download size per dictation model (frontend-only wiring; task 6
-   * whisper downloads on first use). */
-  const STT_MODEL_SIZES: Record<(typeof STT_MODELS)[number], string> = {
-    tiny: '75 MB',
-    base: '142 MB',
-    small: '466 MB',
-  };
-
-  const STT_LANGUAGE_LABELS: Record<(typeof STT_LANGUAGES)[number], string> = {
-    auto: 'Auto',
-    en: 'English',
-    ru: 'Russian',
-  };
+  // Dictation pickers: option lists mirror the Rust engine (settings/dictation.ts).
+  const sttLanguageRows = sttLanguageOptions();
+  const sttModelRows = sttModelOptions();
 
   /** Conditional rows: controlled key -> governing app-enum definition. */
   const GOVERNING = new Map<string, KeyDef>();
@@ -128,6 +117,26 @@
   const ttsVoice = $derived(appSettings.settings?.ttsVoice ?? '');
   const sttLanguage = $derived(appSettings.settings?.sttLanguage ?? 'auto');
   const sttModel = $derived(appSettings.settings?.sttModel ?? 'base');
+  // Live download state per model id (`voice_model_status`): null = status
+  // unavailable, the row then claims nothing. Refetched when the picked
+  // model changes; never starts a download (the dictation pre-flight owns
+  // that flow).
+  let sttModelPresent = $state<Record<string, boolean> | null>(null);
+
+  async function refreshModelStatus(): Promise<void> {
+    try {
+      const rows = await transport.invoke('voice_model_status');
+      sttModelPresent = Object.fromEntries(rows.map((r) => [r.id, r.present]));
+    } catch {
+      sttModelPresent = null;
+    }
+  }
+
+  $effect(() => {
+    void sttModel;
+    void refreshModelStatus();
+  });
+  const sttModelHint = $derived(sttDownloadHint(sttModelPresent?.[sttModel]));
   // Live mirror of the slider while dragging; persisted on release.
   let rateUi = $state(1);
   $effect(() => {
@@ -888,8 +897,8 @@
                 value={sttLanguage}
                 onchange={(e) => void saveVoicePref({ sttLanguage: e.currentTarget.value })}
               >
-                {#each STT_LANGUAGES as lang (lang)}
-                  <option value={lang}>{STT_LANGUAGE_LABELS[lang]}</option>
+                {#each sttLanguageRows as opt (opt.value)}
+                  <option value={opt.value}>{opt.label}</option>
                 {/each}
               </select>
             </div>
@@ -908,10 +917,13 @@
                 value={sttModel}
                 onchange={(e) => void saveVoicePref({ sttModel: e.currentTarget.value })}
               >
-                {#each STT_MODELS as m (m)}
-                  <option value={m}>{m} ({STT_MODEL_SIZES[m]})</option>
+                {#each sttModelRows as opt (opt.value)}
+                  <option value={opt.value}>{opt.label}</option>
                 {/each}
               </select>
+              {#if sttModelHint}
+                <p class="stt-hint" data-testid="stt-download-hint">{sttModelHint}</p>
+              {/if}
             </div>
           </div>
         </div>
@@ -1534,6 +1546,12 @@
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
     color: var(--text-secondary);
+  }
+  .stt-hint {
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+    font-style: italic;
+    margin-top: 6px;
   }
 
   .krow {
