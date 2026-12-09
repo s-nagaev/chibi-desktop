@@ -20,6 +20,12 @@ tokio = { version = "1", features = ["full"] }
 uuid = { version = "1.25.0", features = ["v4"] }
 dirs = "6.0.0"
 base64 = "0.23.1"
+cpal = "0.18"
+hound = "3"
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+# Base whisper-rs without Metal: the `metal` feature is enabled per-OS in
+# src-tauri (ggml-metal's CMake probes macOS Foundation and breaks Linux CI).
+whisper-rs = { version = "0.16" }
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-build = "2"
 tauri-plugin-dialog = "2"

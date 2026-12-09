@@ -23,6 +23,8 @@ pub mod collection_store;
 pub mod commands;
 pub mod install;
 pub mod thread_store;
+pub mod voice_capture;
+pub mod voice_transcribe;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -171,6 +173,11 @@ pub fn run() {
             commands::collection_load,
             commands::collection_save,
             commands::collection_delete,
+            commands::voice_start_capture,
+            commands::voice_stop_capture,
+            commands::voice_transcribe,
+            commands::voice_model_status,
+            commands::voice_download_model,
             commands::app_version,
         ])
         // Section 5.3: closing the window takes the same graceful path as the

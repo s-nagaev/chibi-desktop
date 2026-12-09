@@ -15,6 +15,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::voice_transcribe;
+
 /// The six shipped theme ids (mockup `themes.css`; the frontend pickers are
 /// generated from the same set).
 pub const THEMES: [&str; 6] = [
@@ -34,13 +36,6 @@ const DEFAULT_FONT_FAMILY: &str = "system";
 const DEFAULT_TTS_RATE: f32 = 1.0;
 const MIN_TTS_RATE: f32 = 0.5;
 const MAX_TTS_RATE: f32 = 2.0;
-
-/// Dictation language hint: `auto` detects per utterance, `en`/`ru` pin it.
-pub const STT_LANGUAGES: [&str; 3] = ["auto", "en", "ru"];
-/// On-device whisper model ids; the download size lives in the UI labels.
-pub const STT_MODELS: [&str; 3] = ["tiny", "base", "small"];
-const DEFAULT_STT_LANGUAGE: &str = "auto";
-const DEFAULT_STT_MODEL: &str = "base";
 
 /// File name inside the app data dir.
 const FILE_NAME: &str = "app-settings.json";
@@ -85,10 +80,12 @@ pub struct AppSettings {
     /// System voice name (`SpeechSynthesisVoice.name`); empty = system
     /// default (the utterance's `voice` stays unset).
     pub tts_voice: String,
-    /// Dictation language hint; one of [`STT_LANGUAGES`].
-    pub stt_language: String,
-    /// On-device dictation model; one of [`STT_MODELS`].
+    /// Local dictation whisper model id (voice_transcribe.rs): `tiny`,
+    /// `base` or `small`; anything else normalizes to the default.
     pub stt_model: String,
+    /// Local dictation language: `auto` (whisper detects) or a two-letter
+    /// language code (`en`, `ru`, ...); anything else normalizes to `auto`.
+    pub stt_language: String,
     pub window: WindowPrefs,
 }
 
@@ -102,8 +99,8 @@ impl Default for AppSettings {
             tts_enabled: true,
             tts_rate: DEFAULT_TTS_RATE,
             tts_voice: String::new(),
-            stt_language: DEFAULT_STT_LANGUAGE.to_owned(),
-            stt_model: DEFAULT_STT_MODEL.to_owned(),
+            stt_model: voice_transcribe::DEFAULT_MODEL.to_owned(),
+            stt_language: voice_transcribe::DEFAULT_LANGUAGE.to_owned(),
             window: WindowPrefs::default(),
         }
     }
@@ -136,16 +133,11 @@ pub fn normalize(settings: &AppSettings) -> AppSettings {
         .filter(|p| !p.is_empty());
     let tts_rate = settings.tts_rate.clamp(MIN_TTS_RATE, MAX_TTS_RATE);
     let tts_voice = settings.tts_voice.trim().to_owned();
-    let stt_language = if STT_LANGUAGES.contains(&settings.stt_language.as_str()) {
-        settings.stt_language.clone()
-    } else {
-        DEFAULT_STT_LANGUAGE.to_owned()
-    };
-    let stt_model = if STT_MODELS.contains(&settings.stt_model.as_str()) {
-        settings.stt_model.clone()
-    } else {
-        DEFAULT_STT_MODEL.to_owned()
-    };
+    let stt_model = voice_transcribe::parse_model(&settings.stt_model)
+        .map(|spec| spec.id.to_owned())
+        .unwrap_or(voice_transcribe::DEFAULT_MODEL.to_owned());
+    let stt_language = voice_transcribe::whisper_language(&settings.stt_language)
+        .unwrap_or(voice_transcribe::DEFAULT_LANGUAGE.to_owned());
     let window = WindowPrefs {
         width: settings.window.width.clamp(400, 4000),
         height: settings.window.height.clamp(300, 4000),
@@ -159,8 +151,8 @@ pub fn normalize(settings: &AppSettings) -> AppSettings {
         tts_enabled: settings.tts_enabled,
         tts_rate,
         tts_voice,
-        stt_language,
         stt_model,
+        stt_language,
         window,
     }
 }
@@ -222,8 +214,8 @@ mod tests {
             tts_enabled: true,
             tts_rate: 1.5,
             tts_voice: "Samantha".to_owned(),
+            stt_model: "tiny".to_owned(),
             stt_language: "ru".to_owned(),
-            stt_model: "small".to_owned(),
             window: WindowPrefs {
                 width: 1600,
                 height: 1000,
@@ -296,12 +288,16 @@ mod tests {
         let unknown_stt_language = save(
             &dir,
             &AppSettings {
-                stt_language: "fr".to_owned(),
+                stt_language: "eng".to_owned(),
                 ..AppSettings::default()
             },
         )
         .unwrap();
-        assert_eq!(unknown_stt_language.stt_language, DEFAULT_STT_LANGUAGE);
+        assert_eq!(
+            unknown_stt_language.stt_language,
+            voice_transcribe::DEFAULT_LANGUAGE,
+            "unparseable language falls back to auto"
+        );
         let unknown_stt_model = save(
             &dir,
             &AppSettings {
@@ -310,7 +306,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(unknown_stt_model.stt_model, DEFAULT_STT_MODEL);
+        assert_eq!(unknown_stt_model.stt_model, voice_transcribe::DEFAULT_MODEL);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -325,8 +321,42 @@ mod tests {
         )
         .unwrap();
         let loaded = load(&dir);
-        assert_eq!(loaded.stt_language, DEFAULT_STT_LANGUAGE);
-        assert_eq!(loaded.stt_model, DEFAULT_STT_MODEL);
+        assert_eq!(loaded.stt_language, voice_transcribe::DEFAULT_LANGUAGE);
+        assert_eq!(loaded.stt_model, voice_transcribe::DEFAULT_MODEL);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stt_settings_normalize_to_known_model_and_language() {
+        let dir = temp_dir("stt");
+        let stored = save(
+            &dir,
+            &AppSettings {
+                stt_model: "LARGE".to_owned(),
+                stt_language: "RU".to_owned(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stored.stt_model, "base",
+            "unknown model falls back to default"
+        );
+        assert_eq!(stored.stt_language, "ru", "two-letter codes are pinned");
+        let auto = save(
+            &dir,
+            &AppSettings {
+                stt_model: "tiny".to_owned(),
+                stt_language: "english".to_owned(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(auto.stt_model, "tiny");
+        assert_eq!(
+            auto.stt_language, "auto",
+            "unparseable language falls back to auto"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -23,5 +23,16 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 base64 = { workspace = true }
+cpal = { workspace = true }
+hound = { workspace = true }
+ureq = { workspace = true }
+whisper-rs = { workspace = true }
+dirs = { workspace = true }
 chibi-protocol = { workspace = true }
 chibi-client = { workspace = true }
+
+# Cargo unifies features across dependency declarations, so on macOS this
+# adds the `metal` feature on top of the plain workspace dependency above;
+# on Linux (CI) whisper-rs builds CPU-only.
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { workspace = true, features = ["metal"] }

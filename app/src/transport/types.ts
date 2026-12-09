@@ -28,6 +28,8 @@ export const EVENT_ATTACHMENT = 'backend://attachment';
 export const EVENT_INSTALL_PROGRESS = 'backend://install_progress';
 /** Staging-copy progress (`commands.rs` `stage_upload`, NOT a backend frame). */
 export const EVENT_UPLOAD_PROGRESS = 'upload://progress';
+/** STT model download progress (`commands.rs` `voice_download_model`). */
+export const EVENT_STT_MODEL_DOWNLOAD = 'voice://stt-model-download';
 
 export type BackendEventName =
   | typeof EVENT_CONNECTION
@@ -45,7 +47,8 @@ export type BackendEventName =
   | typeof EVENT_MODELS
   | typeof EVENT_ATTACHMENT
   | typeof EVENT_INSTALL_PROGRESS
-  | typeof EVENT_UPLOAD_PROGRESS;
+  | typeof EVENT_UPLOAD_PROGRESS
+  | typeof EVENT_STT_MODEL_DOWNLOAD;
 
 /** `backend://connection` payload (`ConnectionState` + the stalled advisory extras). */
 export interface ConnectionEvent {
@@ -329,7 +332,8 @@ export interface AppSettings {
   ttsRate: number;
   /** System voice name; '' means the system default voice. */
   ttsVoice: string;
-  /** Local dictation language hint; one of [`STT_LANGUAGES`]. */
+  /** Local dictation language hint; one of [`STT_LANGUAGES`] (`auto` or a
+   * two-letter code the whisper task pins). */
   sttLanguage: string;
   /** On-device dictation model; one of [`STT_MODELS`]. */
   sttModel: string;
@@ -347,11 +351,13 @@ export const THEMES = ['claude', 'light', 'tokyo-night', 'github-dark', 'dracula
 export type ThemeId = (typeof THEMES)[number];
 export const DEFAULT_THEME: ThemeId = 'claude';
 
-/** Dictation languages (`STT_LANGUAGES` in app_settings.rs). */
+/** Dictation languages offered by the settings pickers (a subset of what
+ * `voice_transcribe::whisper_language` accepts: `auto` plus two-letter codes). */
 export const STT_LANGUAGES = ['auto', 'en', 'ru'] as const;
 export type SttLanguage = (typeof STT_LANGUAGES)[number];
 
-/** On-device dictation models (`STT_MODELS` in app_settings.rs). */
+/** On-device dictation models (exactly the ids `voice_transcribe::parse_model`
+ * accepts). */
 export const STT_MODELS = ['tiny', 'base', 'small'] as const;
 export type SttModel = (typeof STT_MODELS)[number];
 
@@ -631,6 +637,69 @@ export interface ForkThreadAck {
 }
 
 /**
+ * Microphone capture (STT chain): `voice_start_capture` answer. The shell is
+ * recording into the named temp WAV (16 kHz mono i16) until
+ * `voice_stop_capture` finalizes it.
+ */
+export interface CaptureStart {
+  sessionId: string;
+  path: string;
+}
+
+/** `voice_stop_capture` answer: the finalized WAV and what it holds. */
+export interface CaptureStop {
+  sessionId: string;
+  path: string;
+  durationSeconds: number;
+  sampleCount: number;
+}
+
+/** One row of `voice_model_status`: where a model would live and whether a
+ * usable copy is on disk (`size >= min_bytes` was checked shell-side). */
+export interface VoiceModelStatus {
+  /** Settings id: `tiny` | `base` | `small`. */
+  id: string;
+  /** Absolute path the model file lives at (present or not). */
+  path: string;
+  /** A usable copy is on disk. */
+  present: boolean;
+  /** Current on-disk size (0 when absent). */
+  size: number;
+  /** Expected download size of the current upstream file. */
+  expectedBytes: number;
+}
+
+/** `voice_transcribe` answer: the dictation text plus what whisper used. */
+export interface TranscribeResult {
+  text: string;
+  /** ISO code whisper detected (auto mode) or null when pinned/unknown. */
+  languageDetected: string | null;
+  /** Transcription wall time. */
+  durationMs: number;
+  /** Length of the transcribed audio. */
+  audioSeconds: number;
+  /** Model id that ran. */
+  model: string;
+}
+
+/** `voice_download_model` answer: the download was accepted and runs in the
+ * background; progress arrives as `voice://stt-model-download` events. */
+export interface DownloadStart {
+  model: string;
+  expectedBytes: number;
+}
+
+/** `voice://stt-model-download` payload: state is `progress` | `done` |
+ * `error`; `error` carries the message on the failure terminal. */
+export interface SttModelDownloadEvent {
+  model: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  state: string;
+  error: string | null;
+}
+
+/**
  * Machine-readable command failure (`CmdError`). The frontend branches on
  * `code`; `message` is for the user. Codes: not_connected, changed_on_disk,
  * invalid_value, not_found, invalid_thread_id, io, failed.
@@ -780,6 +849,32 @@ export interface CommandMap {
   collection_save: [{ collection: StoredCollection }, CollectionMeta];
   /** Delete one collection snapshot; `false` when it was already gone. */
   collection_delete: [{ collectionId: string }, boolean];
+  /**
+   * Microphone capture (STT chain task 5 spike): open the default input
+   * device and start recording a 16 kHz mono i16 temp WAV. The first
+   * invocation triggers the macOS TCC microphone prompt (click-triggered,
+   * never at startup). Denials surface as `permission_denied`, a missing
+   * device as `no_microphone`.
+   */
+  voice_start_capture: [undefined, CaptureStart];
+  /** Stop the live session, finalize the WAV, answer path + duration. */
+  voice_stop_capture: [undefined, CaptureStop];
+  /**
+   * Transcribe a capture WAV (STT chain task 6) with the configured
+   * `stt_model`/`stt_language` settings: an explicit `path`, or the most
+   * recent capture when omitted. Missing model fails with `model_missing`
+   * (the UI offers the download).
+   */
+  voice_transcribe: [{ path?: string }, TranscribeResult];
+  /** Which whisper models exist on disk and where. */
+  voice_model_status: [undefined, VoiceModelStatus[]];
+  /**
+   * Start downloading a whisper model (`model` param, else the configured
+   * `stt_model`, else the default) in the background. One download at a
+   * time (`download_active` otherwise); progress streams as
+   * `voice://stt-model-download` events.
+   */
+  voice_download_model: [{ model?: string }, DownloadStart];
   app_version: [undefined, string];
 }
 
@@ -819,6 +914,7 @@ export type EventPayloadMap = {
   [EVENT_ATTACHMENT]: AttachmentEvent;
   [EVENT_INSTALL_PROGRESS]: InstallProgressEvent;
   [EVENT_UPLOAD_PROGRESS]: UploadProgressEvent;
+  [EVENT_STT_MODEL_DOWNLOAD]: SttModelDownloadEvent;
 };
 
 export type InferEventPayload<K extends BackendEventName> = EventPayloadMap[K];
