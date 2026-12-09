@@ -128,6 +128,38 @@ function conversationBox(): ConversationBox {
   };
 }
 
+/**
+ * jsdom ships no ResizeObserver, and the settle anchor below is driven by
+ * one: stand in a controllable class that records observed elements and
+ * lets a test fire the resize callbacks at will. Callbacks fire only for
+ * observers whose element is still connected, so an unmounted screen never
+ * reacts to a later test's resize.
+ */
+class MockResizeObserver {
+  static readonly instances: MockResizeObserver[] = [];
+  private target: Element | null = null;
+  private readonly cb: ResizeObserverCallback;
+  constructor(cb: ResizeObserverCallback) {
+    this.cb = cb;
+    MockResizeObserver.instances.push(this);
+  }
+  observe(target: Element): void {
+    this.target = target;
+  }
+  unobserve(): void {}
+  disconnect(): void {
+    this.target = null;
+  }
+  static resizeAll(): void {
+    for (const instance of MockResizeObserver.instances) {
+      if (instance.target?.isConnected) {
+        instance.cb([], instance as unknown as ResizeObserver);
+      }
+    }
+  }
+}
+vi.stubGlobal('ResizeObserver', MockResizeObserver);
+
 async function sendPrompt(text: string): Promise<void> {
   type(text);
   sendCurrent();
@@ -1282,6 +1314,110 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     flushSync();
     expect(box.top()).toBe(1800);
 
+    unmount(instance);
+  });
+
+  it('anchors an opening large history to the bottom while its media settles', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-big',
+          title: 'Progressive Trance Tracks',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 40,
+          lastModel: 'glm-5.3',
+        },
+      ],
+    });
+    const messages = Array.from({ length: 40 }, (_, i) => ({
+      id: `m${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `message ${i} with media attachments`,
+    }));
+    mock()
+      .respond('thread_load', {
+        id: 't-big',
+        title: 'Progressive Trance Tracks',
+        messages,
+        lastModel: 'glm-5.3',
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const box = conversationBox();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Progressive Trance Tracks',
+      );
+    });
+
+    // The switch scroll fired against the initial paint, where every lazy
+    // image and rendered block still had a placeholder height: the document
+    // the viewport anchored to was much shorter than the settled one.
+    box.setContent(4000);
+    MockResizeObserver.resizeAll();
+    flushSync();
+    expect(box.top()).toBe(4000);
+
+    // Media finishes loading after that first anchor: the transcript grows
+    // below the viewport, and the view must re-anchor to the new end.
+    box.setContent(9000);
+    MockResizeObserver.resizeAll();
+    flushSync();
+
+    expect(box.top()).toBe(9000);
+    unmount(instance);
+  });
+
+  it('keeps a scrolled-up reading position while the opening history settles', async () => {
+    seed({
+      threadList: [
+        {
+          id: 't-big',
+          title: 'Big history',
+          createdAt: 0,
+          updatedAt: Date.now(),
+          messageCount: 40,
+          lastModel: 'glm-5.3',
+        },
+      ],
+    });
+    const messages = Array.from({ length: 40 }, (_, i) => ({
+      id: `m${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `message ${i}`,
+    }));
+    mock()
+      .respond('thread_load', {
+        id: 't-big',
+        title: 'Big history',
+        messages,
+        lastModel: 'glm-5.3',
+      })
+      .respond('get_cwd', undefined);
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const box = conversationBox();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="thread-title"]')?.textContent).toBe(
+        'Big history',
+      );
+    });
+
+    box.setContent(6000);
+    MockResizeObserver.resizeAll();
+    flushSync();
+    // The reader jumps up into the history while media is still settling.
+    box.scrollTo(500);
+
+    box.setContent(9500);
+    MockResizeObserver.resizeAll();
+    flushSync();
+
+    expect(box.top()).toBe(500);
     unmount(instance);
   });
 

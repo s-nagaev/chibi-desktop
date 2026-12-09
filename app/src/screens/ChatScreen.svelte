@@ -107,6 +107,8 @@
   });
 
   let conversation: HTMLElement | undefined = $state();
+  /** The transcript content element: its height settles after the first paint. */
+  let transcript: HTMLElement | undefined = $state();
 
   /** Distance from the bottom (px) that still counts as "reading the newest". */
   const NEAR_BOTTOM = 40;
@@ -155,8 +157,32 @@
     const switched = threadId !== lastThreadId;
     userTurns = turns;
     lastThreadId = threadId;
+    // The switch itself lands the viewport at the bottom, so following the
+    // newest content re-arms with the switch: a scrolled-up reading position
+    // in the outgoing thread must not suppress the anchor in the new one
+    // (including before the switch scroll fires its own scroll event).
+    if (switched) pinned = true;
 
     if (ownSend || switched || pinned) conversation.scrollTop = conversation.scrollHeight;
+  });
+
+  // Media blocks and rendered rich content (lazy images, video posters,
+  // mermaid diagrams, highlighted code) learn their real height only after
+  // the first paint: the bottom scroll fired by the thread switch lands on a
+  // shorter document, and the growth below it leaves the reader stranded in
+  // the middle of the history (media-heavy chats open mid-history). A
+  // transcript resize re-anchors the viewport to the end while the reader is
+  // pinned; a scrolled-up reading position is never moved. The observer
+  // watches the content element, not the scroller, so moving `scrollTop`
+  // (which changes no content height) cannot loop the observer.
+  $effect(() => {
+    const el = transcript;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (pinned && conversation) conversation.scrollTop = conversation.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
   });
 
   // --- Audio auto-advance queue (global playback) ---
@@ -391,7 +417,7 @@
     </header>
 
     <div class="conversation" bind:this={conversation} data-testid="conversation">
-      <div class="conv">
+      <div class="conv" bind:this={transcript}>
         {#if chat.messages.length === 0}
           <p class="empty" data-testid="chat-empty">Start a new conversation, or pick a thread from the sidebar.</p>
         {/if}
