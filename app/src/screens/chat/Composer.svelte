@@ -18,12 +18,18 @@
   import { transport } from '../../transport';
   import {
     EVENT_UPLOAD_PROGRESS,
-    asCmdError,
+    EVENT_STT_MODEL_DOWNLOAD,
     type ModelEntry,
     type RequestAttachmentSpec,
   } from '../../transport/types';
   import type { ChatState } from './state.svelte';
   import { isLocalCommand, matchSlashCommands, parseSlash, SLASH_COMMANDS } from './slash';
+  import {
+    DictationController,
+    appendTranscript,
+    downloadLabel,
+    formatElapsed,
+  } from './dictation.svelte';
   import {
     MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_REFERENCE_IMAGE_BYTES,
@@ -79,44 +85,38 @@
   let notice = $state<string | null>(null);
 
   // ---------------------------------------------------------------------
-  // DEV-ONLY mic capture trigger (STT chain task 5 spike). Proves the
-  // capture commands end to end; the real dictation UI replaces it in
-  // task 7. Everything below this marker is removed then.
+  // Dictation (STT chain task 7): mic button → capture → whisper → input.
+  // The controller owns the idle/recording/transcribing state machine; the
+  // composer registers the download-event listener and owns the insertion.
   // ---------------------------------------------------------------------
-  let capturing = $state(false);
-  let micStatus = $state<string | null>(null);
+  const dictation = new DictationController();
 
-  async function toggleMicCapture(): Promise<void> {
-    try {
-      if (!capturing) {
-        const started = await transport.invoke('voice_start_capture');
-        capturing = true;
-        micStatus = `DEV MIC recording → ${started.path}`;
-      } else {
-        const stopped = await transport.invoke('voice_stop_capture');
-        capturing = false;
-        micStatus = `DEV MIC stopped: ${stopped.durationSeconds.toFixed(1)}s (${stopped.sampleCount} samples) → ${stopped.path}`;
-      }
-    } catch (err) {
-      capturing = false;
-      const cmdErr = asCmdError(err);
-      micStatus = cmdErr
-        ? `DEV MIC error: [${cmdErr.code}] ${cmdErr.message}`
-        : `DEV MIC error: ${String(err)}`;
-    }
+  /** Transcript landing pad: append at the end of the draft, space-joined. */
+  function insertTranscript(text: string): void {
+    value = appendTranscript(value, text);
+    autoGrow();
+    textarea?.focus();
   }
 
   /** Determinate copy progress: the command streams the file in chunks and
    * emits `upload://progress`; the chip keyed by the picked path updates. */
-  onMount(() =>
-    transport.on(EVENT_UPLOAD_PROGRESS, (event) => {
+  onMount(() => {
+    const unlistenUpload = transport.on(EVENT_UPLOAD_PROGRESS, (event) => {
       attachments = attachments.map((a) =>
         a.state === 'copying' && a.sourcePath === event.sourcePath
           ? { ...a, progress: { copied: event.copied, total: event.total } }
           : a,
       );
-    }),
-  );
+    });
+    const unlistenDownload = transport.on(EVENT_STT_MODEL_DOWNLOAD, (event) => {
+      dictation.onDownloadEvent(event);
+    });
+    return () => {
+      unlistenUpload();
+      unlistenDownload();
+      dictation.dispose();
+    };
+  });
 
   const matches = $derived(matchSlashCommands(value, advertised));
   const popupOpen = $derived(!dismissed && matches.length > 0 && value.startsWith('/'));
@@ -514,18 +514,6 @@
       onkeydown={onKeydown}
     ></textarea>
     <div class="composer-row" data-testid="composer-models" data-models-state={modelsState}>
-      <!-- DEV-ONLY (STT task 5 spike): mic capture toggle, removed in task 7. -->
-      <button
-        type="button"
-        class="mic-dev-btn"
-        class:recording={capturing}
-        title="DEV ONLY: mic capture spike toggle (removed in STT task 7)"
-        aria-label="DEV mic capture toggle"
-        onclick={() => void toggleMicCapture()}
-        data-testid="mic-dev-btn"
-      >
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" stroke="currentColor" stroke-width="1.3"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
-      </button>
       {#if chat.mediaEnabled}
         <button
           type="button"
@@ -565,6 +553,37 @@
             / {Math.round(chat.lastUsage.contextWindow / 1000)}k context
           {/if}
         </span>
+        {#if dictation.phase === 'recording'}
+          <span class="mic-timer" data-testid="dictation-timer" aria-live="off">
+            {formatElapsed(dictation.elapsedSeconds)}
+          </span>
+        {/if}
+        <button
+          type="button"
+          class="mic-btn"
+          class:recording={dictation.phase === 'recording'}
+          class:busy={dictation.phase === 'transcribing'}
+          title={dictation.phase === 'recording'
+            ? 'Stop recording and transcribe'
+            : dictation.phase === 'transcribing'
+              ? 'Transcribing…'
+              : 'Dictate (click to record, click again to stop)'}
+          aria-label={dictation.phase === 'recording'
+            ? 'Stop recording and transcribe'
+            : dictation.phase === 'transcribing'
+              ? 'Transcribing'
+              : 'Dictate'}
+          aria-busy={dictation.phase === 'transcribing'}
+          disabled={dictation.phase === 'idle' && chat.inFlight}
+          onclick={() => void dictation.toggle(insertTranscript)}
+          data-testid="dictation-btn"
+        >
+          {#if dictation.phase === 'transcribing'}
+            <span class="mic-spin" aria-hidden="true"></span>
+          {:else}
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" stroke="currentColor" stroke-width="1.3"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          {/if}
+        </button>
         <button
         type="button"
         class="send-btn"
@@ -584,9 +603,24 @@
     <p class="composer-notice" role="alert" data-testid="composer-notice">{notice}</p>
   {/if}
 
-  {#if micStatus}
-    <!-- DEV-ONLY (STT task 5 spike): capture probe output. -->
-    <p class="mic-dev-status" data-testid="mic-dev-status">{micStatus}</p>
+  {#if dictation.notice}
+    <p class="composer-notice dictation-notice" role="status" data-testid="dictation-notice">
+      {dictation.notice}
+      {#if dictation.offerDownload}
+        <button
+          type="button"
+          class="dictation-download"
+          disabled={dictation.downloading}
+          onclick={() => void dictation.download()}
+          data-testid="dictation-download"
+        >
+          Download model
+        </button>
+      {/if}
+      {#if dictation.downloading}
+        <span class="dictation-dl-progress">{downloadLabel(dictation.downloadProgress)}</span>
+      {/if}
+    </p>
   {/if}
 
   {#if hint}
@@ -934,14 +968,14 @@
     color: var(--danger);
   }
 
-  /* DEV-ONLY (STT task 5 spike): mic capture toggle + probe output. */
-  .mic-dev-btn {
+  /* Dictation mic button (same family as the attach/refresh actions). */
+  .mic-btn {
     display: grid;
     place-items: center;
     width: 26px;
     height: 26px;
     flex: none;
-    border: 1px dashed var(--border-strong);
+    border: 1px solid transparent;
     border-radius: var(--r-sm);
     background: transparent;
     color: var(--text-faint);
@@ -949,23 +983,90 @@
     transition: color 0.12s ease, border-color 0.12s ease;
   }
 
-  .mic-dev-btn:hover {
+  .mic-btn:hover:not(:disabled) {
     color: var(--text-primary);
+    background: var(--bg-elevated);
   }
 
-  .mic-dev-btn.recording {
+  .mic-btn:disabled {
+    cursor: default;
+    opacity: 0.4;
+  }
+
+  /* Recording state: red with a soft pulse; the elapsed timer sits beside it. */
+  .mic-btn.recording {
     color: var(--danger);
     border-color: var(--danger-border);
+    animation: mic-pulse 1.4s ease-in-out infinite;
   }
 
-  .mic-dev-status {
-    margin: var(--sp-2) auto 0;
-    max-width: 100%;
-    text-align: center;
+  @keyframes mic-pulse {
+    0%,
+    100% {
+      box-shadow: 0 0 0 0 var(--danger-bg);
+    }
+    50% {
+      box-shadow: 0 0 0 3px var(--danger-bg);
+    }
+  }
+
+  .mic-timer {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--danger);
+    flex: none;
+  }
+
+  /* Transcribing state: spinner in the button, same ring as the copy chips. */
+  .mic-btn.busy {
+    color: var(--accent-text);
+    cursor: default;
+  }
+
+  .mic-spin {
+    width: 12px;
+    height: 12px;
+    border-radius: var(--r-full);
+    border: 2px solid var(--accent-dim);
+    border-top-color: var(--accent);
+    animation: mic-spin 0.9s linear infinite;
+  }
+
+  @keyframes mic-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .dictation-notice {
+    color: var(--text-muted);
+  }
+
+  .dictation-download {
+    margin-left: var(--sp-2);
+    padding: 1px 8px;
+    font-size: var(--fs-xs);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .dictation-download:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+
+  .dictation-download:disabled {
+    cursor: default;
+    opacity: 0.5;
+  }
+
+  .dictation-dl-progress {
+    margin-left: var(--sp-2);
     font-family: var(--font-mono);
     font-size: 10px;
-    color: var(--warning);
-    overflow-wrap: anywhere;
+    color: var(--text-faint);
   }
 
   /* Attach button (mockup `.attach-btn`, first in the composer row). */
