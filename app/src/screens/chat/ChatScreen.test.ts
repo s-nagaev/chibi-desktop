@@ -1880,20 +1880,24 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
   });
 
   it('renames a non-current thread through a load-mutate-save round-trip', async () => {
+    // The sidebar sorts by updatedAt descending: pin the two rows a minute
+    // apart so a millisecond tick between two Date.now() calls can never
+    // reorder them and flip the asserted indexes (a slow-CI flake).
+    const seedNow = Date.now();
     seed({
       threadList: [
         {
           id: 't-open',
           title: 'Open chat',
           createdAt: 0,
-          updatedAt: Date.now(),
+          updatedAt: seedNow,
           messageCount: 2,
         },
         {
           id: 't-far',
           title: 'Far chat',
           createdAt: 0,
-          updatedAt: Date.now(),
+          updatedAt: seedNow - 60_000,
           messageCount: 1,
         },
       ],
@@ -1947,19 +1951,22 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     input.value = 'Far chat renamed';
     input.dispatchEvent(new Event('input', { bubbles: true }));
     flushSync();
+    // Same pinned ordering as the seed: the refreshed list must keep the open
+    // row first, whatever the wall clock did between the two evaluations.
+    const refreshNow = Date.now();
     mock().respond('thread_list', [
       {
         id: 't-open',
         title: 'Open chat',
         createdAt: 0,
-        updatedAt: Date.now(),
+        updatedAt: refreshNow,
         messageCount: 2,
       },
       {
         id: 't-far',
         title: 'Far chat renamed',
         createdAt: 0,
-        updatedAt: Date.now(),
+        updatedAt: refreshNow - 60_000,
         messageCount: 1,
       },
     ]);
