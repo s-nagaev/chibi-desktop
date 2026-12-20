@@ -15,7 +15,9 @@
   import { groups } from '../../stores/groups.svelte';
   import { playback } from '../../stores/playback.svelte';
   import { threads } from '../../stores/threads.svelte';
+  import { transport } from '../../transport';
   import type { CollectionMeta, ThreadMeta } from '../../transport/types';
+  import { openFiles } from './fileOpen';
   import {
     clampSidebarWidth,
     loadSidebarWidth,
@@ -170,6 +172,26 @@
           ? 'Split view holds at most 3 chats. Close a pane first.'
           : 'Could not open this chat in split view.',
       );
+    }
+  }
+
+  /**
+   * Header entry point: pick files with the native picker and open every
+   * answer as a file pane. A cancel answers an empty list and does nothing;
+   * a refused invocation reports through the toast, never a dialog.
+   */
+  async function openFileFromPicker(): Promise<void> {
+    let paths: string[];
+    try {
+      paths = await transport.invoke('pick_view_files', { title: 'Open file' });
+    } catch {
+      showSplitToast('Could not open the file picker.');
+      return;
+    }
+    if (paths.length === 0) return;
+    const out = openFiles(paths);
+    if (out.limitSkipped > 0) {
+      showSplitToast('Split view holds at most 3 panes. Close a pane first.');
     }
   }
 
@@ -769,6 +791,18 @@
     >
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
       New chat
+    </button>
+    <!-- Entry point 1 of plan task 6: the native picker, one file pane per
+         picked path (drag and drop is the second entry point). -->
+    <button
+      type="button"
+      class="open-file"
+      title="Open file"
+      aria-label="Open file"
+      onclick={openFileFromPicker}
+      data-testid="open-file"
+    >
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M3.2 1.8h4.6L11 5v6.4a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V2.8a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M7.8 2v3H11" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M6.6 7.2v3.2M5 8.8h3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
     </button>
     <button
       type="button"
@@ -1419,10 +1453,11 @@
     background: var(--accent-dim);
   }
 
-  /* Icon buttons of the header row (search, hide sidebar): identical size
-     and hover treatment, so the row's layout never shifts. */
+  /* Icon buttons of the header row (open file, search, hide sidebar):
+     identical size and hover treatment, so the row's layout never shifts. */
   .search-btn,
-  .collapse-btn {
+  .collapse-btn,
+  .open-file {
     flex: none;
     display: flex;
     align-items: center;
@@ -1434,7 +1469,8 @@
   }
 
   .search-btn:hover,
-  .collapse-btn:hover {
+  .collapse-btn:hover,
+  .open-file:hover {
     border-color: var(--accent);
     color: var(--accent-text);
     background: var(--accent-dim);
