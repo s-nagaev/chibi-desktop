@@ -233,6 +233,16 @@
   .msg {
     margin-bottom: var(--sp-6);
     max-width: 88%;
+    /* Offscreen messages skip layout and paint: a pane drag (or any width
+       change) rewraps only the bubbles in the viewport instead of the whole
+       transcript, which is the drag lag on long chats. `auto` remembers the
+       last rendered height once the message has been seen, so scroll bars
+       stop jumping after the first pass; 120px is the first-estimate
+       placeholder for messages never rendered yet. The DOM stays in place,
+       so in-DOM queries (mermaid render, context-menu delegation, copy
+       buttons) and scroll-driven reveals keep working. */
+    content-visibility: auto;
+    contain-intrinsic-size: auto 120px;
   }
 
   .msg.assistant {

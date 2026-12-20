@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import appShell from './App.svelte?raw';
 import chatScreen from './screens/ChatScreen.svelte?raw';
 import chatPane from './screens/chat/ChatPane.svelte?raw';
+import messageBubble from './screens/chat/MessageBubble.svelte?raw';
 import onboardingScreen from './screens/OnboardingScreen.svelte?raw';
 import settingsScreen from './screens/SettingsScreen.svelte?raw';
 import subagentPanel from './screens/chat/SubagentPanel.svelte?raw';
@@ -79,5 +80,16 @@ describe('layout containment (the page never scrolls)', () => {
     const subagentBody = rule(subagentPanel, '.subagents-body');
     expect(subagentBody).toMatch(/max-height:/);
     expect(subagentBody).toMatch(/overflow-y:\s*auto/);
+  });
+
+  it('skips layout and paint for offscreen messages and contains each bubble block', () => {
+    // The divider-drag fix: offscreen messages cost no rewrap on a pane
+    // width change, and one rewrapped bubble never dirties its siblings.
+    const msg = rule(messageBubble, '.msg');
+    expect(msg).toMatch(/content-visibility:\s*auto/);
+    expect(msg).toMatch(/contain-intrinsic-size:\s*auto\s+120px/);
+
+    const block = rule(chatPane, '.msg-block');
+    expect(block).toMatch(/contain:\s*layout\s+paint/);
   });
 });

@@ -89,40 +89,86 @@
   let draggingPane = $state(false);
   let dragPaneId = $state('');
   let dragLastX = 0;
-
   /**
-   * The divider left of pane `paneId` (so between that pane and its right
-   * neighbour) starts a drag. Moves stream incremental deltas into the
-   * store, which transfers the width between the two neighbouring panes and
-   * clamps both at `PANE_MIN_WIDTH`.
+   * Pointer deltas buffered since the last applied frame. Raw pointermove
+   * events can fire several times per display frame; applying each one
+   * synchronously relayouts the panes (and every transcript) more than once
+   * per frame, which is the drag lag on long transcripts. The buffer is
+   * summed and applied by one rAF callback per frame, so no delta is lost
+   * and the store sees at most one update per frame.
    */
+  let dragBufferedDelta = 0;
+  /** The pending rAF handle; null when every buffered delta has been applied. */
+  let dragFrame: number | null = null;
+
   function startPaneDrag(paneId: string, event: PointerEvent): void {
     if (event.button !== 0) return;
     event.preventDefault();
     draggingPane = true;
     dragPaneId = paneId;
     dragLastX = event.clientX;
+    dragBufferedDelta = 0;
+    dragFrame = null;
+    // The store owns the flag panes read to suspend scroll pinning; the
+    // body class keeps the col-resize cursor and kills text selection.
+    splitView.beginDividerDrag();
     document.body.classList.add('split-resizing');
+  }
+
+  /**
+   * Drag end: a trailing buffered delta is applied synchronously (so the
+   * final pointer position is never lost to a pending frame), then the
+   * store persists once and clears the resizing flag.
+   */
+  function stopPaneDrag(): void {
+    if (dragFrame !== null) {
+      cancelAnimationFrame(dragFrame);
+      dragFrame = null;
+      const pending = dragBufferedDelta;
+      dragBufferedDelta = 0;
+      if (pending !== 0) splitView.moveDivider(dragPaneId, pending);
+    }
+    draggingPane = false;
+    splitView.endDividerDrag();
+    document.body.classList.remove('split-resizing');
   }
 
   $effect(() => {
     if (!draggingPane) return;
+    const applyBuffered = (): void => {
+      dragFrame = null;
+      // A frame that lands after the drag ended carries nothing: stopPaneDrag
+      // already flushed the buffer synchronously.
+      if (!draggingPane) {
+        dragBufferedDelta = 0;
+        return;
+      }
+      const pending = dragBufferedDelta;
+      dragBufferedDelta = 0;
+      if (pending !== 0) splitView.moveDivider(dragPaneId, pending);
+    };
     const move = (event: PointerEvent): void => {
       const delta = event.clientX - dragLastX;
       dragLastX = event.clientX;
-      if (delta !== 0) splitView.moveDivider(dragPaneId, delta);
-    };
-    const stop = (): void => {
-      draggingPane = false;
-      document.body.classList.remove('split-resizing');
+      if (delta === 0) return;
+      dragBufferedDelta += delta;
+      if (dragFrame !== null) return;
+      dragFrame = requestAnimationFrame(applyBuffered);
     };
     document.addEventListener('pointermove', move);
-    document.addEventListener('pointerup', stop);
-    document.addEventListener('pointercancel', stop);
+    document.addEventListener('pointerup', stopPaneDrag);
+    document.addEventListener('pointercancel', stopPaneDrag);
     return () => {
       document.removeEventListener('pointermove', move);
-      document.removeEventListener('pointerup', stop);
-      document.removeEventListener('pointercancel', stop);
+      document.removeEventListener('pointerup', stopPaneDrag);
+      document.removeEventListener('pointercancel', stopPaneDrag);
+      // Unmount (or an effect re-run) mid-drag must not leave a frame that
+      // fires into a torn-down drag state.
+      if (dragFrame !== null) {
+        cancelAnimationFrame(dragFrame);
+        dragFrame = null;
+        dragBufferedDelta = 0;
+      }
     };
   });
 

@@ -30,6 +30,12 @@ export const PANE_MIN_WIDTH = 320;
 export const DIVIDER_WIDTH = 6;
 export const SPLIT_VIEW_STORAGE_KEY = 'chibi-split-view';
 
+/**
+ * The drag safety net: widths changed by a drag whose end never fires still
+ * persist after this quiet period (see `scheduleDragPersist`).
+ */
+const DRAG_PERSIST_DEBOUNCE_MS = 400;
+
 /** One chat area pane: a stable id plus its own chat state machine. */
 export interface ChatPane {
   id: string;
@@ -87,6 +93,14 @@ export class SplitViewStore {
   /** Fixed px width per pane, index-aligned with `panes`, each >= `PANE_MIN_WIDTH`. */
   widths = $state<number[]>([]);
 
+  /**
+   * True while a divider drag is running (the shell brackets it with
+   * `beginDividerDrag` / `endDividerDrag`). Panes read this to suspend their
+   * scroll-pinning writes: a drag rewraps the transcript every frame, and a
+   * per-frame `scrollTop` write fights that rewrap (scroll ping-pong).
+   */
+  resizing = $state(false);
+
   private seq = 0;
   /** Pane id -> chat transport detach function (pane teardown). */
   private detachers = new Map<string, () => void>();
@@ -97,6 +111,8 @@ export class SplitViewStore {
    * pre-mount), never below `PANE_MIN_WIDTH`.
    */
   private availableWidth = 0;
+  /** Pending safety-net persist timer (see `scheduleDragPersist`). */
+  private dragPersistTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly client: ChibiTransport = transport) {}
 
@@ -225,6 +241,12 @@ export class SplitViewStore {
    * neither pane drops below `PANE_MIN_WIDTH`; the pair's total never
    * changes. Unknown ids (or a left pane with no right neighbour) are
    * ignored.
+   *
+   * Persistence is NOT done here: a drag calls this on every animation
+   * frame, and a `JSON.stringify` + `localStorage.setItem` per frame is
+   * wasted work mid-drag. The shell persists once at the drag's end
+   * (`endDividerDrag`); a debounced safety net covers a drag whose end
+   * never fires.
    */
   moveDivider(leftPaneId: string, delta: number): void {
     const idx = this.panes.findIndex((p) => p.id === leftPaneId);
@@ -239,7 +261,49 @@ export class SplitViewStore {
     if (effective === 0) return;
     this.widths[idx] = left + effective;
     this.widths[rightIdx] = right - effective;
+    this.scheduleDragPersist();
+  }
+
+  /**
+   * Drag lifecycle: the shell calls this on divider pointerdown. While the
+   * flag is up, panes suspend their scroll-pinning writes (the drag's own
+   * end-of-drag re-anchor lands the viewport instead).
+   */
+  beginDividerDrag(): void {
+    this.resizing = true;
+  }
+
+  /**
+   * Drag lifecycle: the shell calls this on pointerup and pointercancel.
+   * Persists the final dragged widths (a restore must see the dragged
+   * layout) and disarms the safety-net debounce. A call with no drag
+   * running only clears a possibly-pending safety net.
+   */
+  endDividerDrag(): void {
+    this.clearDragPersistTimer();
+    if (!this.resizing) return;
+    this.resizing = false;
     this.persist();
+  }
+
+  /**
+   * Safety net for a drag whose end never fires (a lost pointerup, a
+   * teardown mid-drag): the last widths persist after this quiet period so
+   * a restore still sees the dragged layout. `endDividerDrag` supersedes
+   * it on every normal drag.
+   */
+  private scheduleDragPersist(): void {
+    this.clearDragPersistTimer();
+    this.dragPersistTimer = setTimeout(() => {
+      this.dragPersistTimer = null;
+      this.persist();
+    }, DRAG_PERSIST_DEBOUNCE_MS);
+  }
+
+  private clearDragPersistTimer(): void {
+    if (this.dragPersistTimer === null) return;
+    clearTimeout(this.dragPersistTimer);
+    this.dragPersistTimer = null;
   }
 
   /** Show the sidebar again (also via the shell's restore button). */
@@ -261,6 +325,8 @@ export class SplitViewStore {
    * persistence instead of inheriting a previous shell's in-memory panes.
    */
   teardown(): void {
+    this.clearDragPersistTimer();
+    this.resizing = false;
     for (const pane of this.panes) {
       this.detachers.get(pane.id)?.();
       this.detachers.delete(pane.id);

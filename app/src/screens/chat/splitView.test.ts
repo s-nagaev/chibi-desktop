@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
@@ -217,9 +217,15 @@ describe('SplitViewStore widths and sidebar flag', () => {
     // A delta the right pane can absorb moves it 1:1 (left +, right -).
     const leftBefore = store.getPaneWidth(left.id);
     const rightBefore = store.getPaneWidth(right.id);
+    store.beginDividerDrag();
     store.moveDivider(left.id, -40);
     expect(store.getPaneWidth(left.id)).toBe(leftBefore - 40);
     expect(store.getPaneWidth(right.id)).toBe(rightBefore + 40);
+    // Mid-drag the widths are live but persistence is deferred to the drag
+    // end (a stringify+setItem per pointermove frame is the drag lag).
+    expect(persistedData().widths).toEqual([leftBefore, rightBefore]);
+
+    store.endDividerDrag();
     expect(persistedData().widths).toEqual([leftBefore - 40, rightBefore + 40]);
 
     // Widening clamps when the right pane reaches the floor; the pair total
@@ -232,6 +238,8 @@ describe('SplitViewStore widths and sidebar flag', () => {
     store.moveDivider(left.id, -10_000);
     expect(store.getPaneWidth(left.id)).toBe(PANE_MIN_WIDTH);
     expect(store.getPaneWidth(right.id)).toBe(1200 - 6 - PANE_MIN_WIDTH);
+    // A leftover safety-net timer must not fire into the next test.
+    store.endDividerDrag();
   });
 
   it('ignores divider moves without a right neighbour or with an unknown id', async () => {
@@ -360,6 +368,7 @@ describe('SplitViewStore widths and sidebar flag', () => {
     await store.openInSplit('thread-1');
     const [left] = store.panes;
     store.moveDivider(left.id, -100);
+    store.endDividerDrag();
     expect(store.widths).toEqual([497, 697]);
 
     // The next open resets the layout to equal widths, discarding the drag.
@@ -440,6 +449,92 @@ describe('SplitViewStore widths and sidebar flag', () => {
     store.toggleSidebar();
     expect(store.sidebarCollapsed).toBe(false);
     expect(persistedData().sidebarCollapsed).toBe(false);
+  });
+});
+
+describe('SplitViewStore divider drag lifecycle', () => {
+  it('persists dragged widths only on the drag end, not on every move', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    store.setAvailableWidth(1200);
+    await store.openInSplit('thread-1');
+    const [left] = store.panes;
+    const persistedBefore = persistedData().widths.slice();
+
+    store.beginDividerDrag();
+    expect(store.resizing).toBe(true);
+    store.moveDivider(left.id, -50);
+    store.moveDivider(left.id, -30);
+    expect(store.widths).toEqual([persistedBefore[0] - 80, persistedBefore[1] + 80]);
+    expect(persistedData().widths).toEqual(persistedBefore);
+
+    store.endDividerDrag();
+    expect(store.resizing).toBe(false);
+    // A restore sees the dragged layout: persisted == current widths.
+    expect(persistedData().widths).toEqual(store.widths.slice());
+  });
+
+  it('endDividerDrag without a running drag persists nothing', async () => {
+    const store = await blankStore();
+    store.setAvailableWidth(1200);
+    expect(store.resizing).toBe(false);
+    const persistedBefore = persistedData().widths.slice();
+    store.endDividerDrag();
+    expect(store.resizing).toBe(false);
+    // A stray end changes no persisted widths of its own.
+    expect(persistedData().widths).toEqual(persistedBefore);
+  });
+
+  it('clears the resizing flag on teardown', async () => {
+    const store = await blankStore();
+    store.beginDividerDrag();
+    expect(store.resizing).toBe(true);
+    store.teardown();
+    expect(store.resizing).toBe(false);
+  });
+
+  it('persists via the safety-net debounce when the drag end never fires', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const store = await blankStore({
+        'thread-1': storedThread('thread-1', 'One'),
+        'thread-2': storedThread('thread-2', 'Two'),
+      });
+      store.setAvailableWidth(1200);
+      await store.openInSplit('thread-1');
+      const [left] = store.panes;
+      const persistedBefore = persistedData().widths.slice();
+
+      store.beginDividerDrag();
+      store.moveDivider(left.id, -50);
+      expect(persistedData().widths).toEqual(persistedBefore);
+      // Not yet: the debounce window is still open.
+      vi.advanceTimersByTime(399);
+      expect(persistedData().widths).toEqual(persistedBefore);
+      vi.advanceTimersByTime(1);
+      expect(persistedData().widths).toEqual(store.widths.slice());
+
+      // A later move re-arms the debounce with the newer widths.
+      const afterFirstPersist = store.widths.slice();
+      store.moveDivider(left.id, -20);
+      expect(store.widths).toEqual([afterFirstPersist[0] - 20, afterFirstPersist[1] + 20]);
+      vi.advanceTimersByTime(399);
+      expect(persistedData().widths).toEqual(afterFirstPersist);
+      vi.advanceTimersByTime(1);
+      expect(persistedData().widths).toEqual(store.widths.slice());
+
+      // A normal drag end disarms the pending safety net (it persists
+      // synchronously instead).
+      store.moveDivider(left.id, 5);
+      store.endDividerDrag();
+      expect(persistedData().widths).toEqual(store.widths.slice());
+      vi.advanceTimersByTime(1_000);
+      expect(persistedData().widths).toEqual(store.widths.slice());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

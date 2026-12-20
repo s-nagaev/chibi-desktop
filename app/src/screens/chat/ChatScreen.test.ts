@@ -3200,6 +3200,113 @@ describe('ChatScreen split view: divider drag and pane activation', () => {
     unmount(instance);
   });
 
+  it('coalesces pointermoves into one width update per animation frame and persists on stop', async () => {
+    const moveSpy = vi.spyOn(splitView, 'moveDivider');
+    try {
+      const instance = await mountWithPanes(2);
+      // A controllable rAF, installed after mount so nothing else in the
+      // shell queues into it: frames fire only when the test flushes them.
+      const frames = new Map<number, FrameRequestCallback>();
+      let nextFrameId = 0;
+      vi.stubGlobal('requestAnimationFrame', vi.fn((cb: FrameRequestCallback) => {
+        frames.set(++nextFrameId, cb);
+        return nextFrameId;
+      }));
+      vi.stubGlobal('cancelAnimationFrame', vi.fn((id: number) => {
+        frames.delete(id);
+      }));
+      const [left, right] = panes();
+      const beforeLeft = basis(left);
+      const beforeRight = basis(right);
+      const leftId = splitView.panes[0].id;
+      const handle = dividers()[0];
+
+      handle.dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: 500, bubbles: true }));
+      flushSync();
+      expect(splitView.resizing).toBe(true);
+
+      // Three moves inside one frame: nothing applies synchronously.
+      document.dispatchEvent(new MouseEvent('pointermove', { clientX: 505, bubbles: true }));
+      document.dispatchEvent(new MouseEvent('pointermove', { clientX: 512, bubbles: true }));
+      document.dispatchEvent(new MouseEvent('pointermove', { clientX: 508, bubbles: true }));
+      flushSync();
+      expect(moveSpy).not.toHaveBeenCalled();
+      expect(basis(left)).toBe(beforeLeft);
+
+      // The frame flushes exactly one store call carrying the summed +8.
+      const callbacks = [...frames.values()];
+      frames.clear();
+      expect(callbacks).toHaveLength(1);
+      callbacks.forEach((cb) => cb(0));
+      flushSync();
+      expect(moveSpy).toHaveBeenCalledTimes(1);
+      expect(moveSpy).toHaveBeenCalledWith(leftId, 8);
+      expect(basis(left)).toBe(beforeLeft + 8);
+      expect(basis(right)).toBe(beforeRight - 8);
+      // Widths are not persisted mid-drag: the live widths already carry the
+      // frame's delta, the blob does not.
+      const persistedMidDrag = JSON.parse(
+        localStorage.getItem(SPLIT_VIEW_STORAGE_KEY) as string,
+      ) as { widths: number[] };
+      expect(splitView.widths.slice()).toEqual([beforeLeft + 8, beforeRight - 8]);
+      expect(persistedMidDrag.widths).not.toEqual([beforeLeft + 8, beforeRight - 8]);
+
+      // A move after the frame stays buffered; pointerup flushes it
+      // synchronously so the final pointer position is never lost.
+      document.dispatchEvent(new MouseEvent('pointermove', { clientX: 503, bubbles: true }));
+      document.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      flushSync();
+      expect(basis(left)).toBe(beforeLeft + 8 - 5);
+      expect(splitView.resizing).toBe(false);
+      const persisted = JSON.parse(
+        localStorage.getItem(SPLIT_VIEW_STORAGE_KEY) as string,
+      ) as { widths: number[] };
+      expect(persisted.widths).toEqual([beforeLeft + 3, beforeRight - 3]);
+      // The pending frame was cancelled, not left dangling.
+      expect(frames.size).toBe(0);
+
+      unmount(instance);
+    } finally {
+      moveSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('clears the resizing flag on pointercancel', async () => {
+    const instance = await mountWithPanes(2);
+    const handle = dividers()[0];
+    handle.dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: 500, bubbles: true }));
+    flushSync();
+    expect(splitView.resizing).toBe(true);
+    document.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }));
+    flushSync();
+    expect(splitView.resizing).toBe(false);
+    unmount(instance);
+  });
+
+  it('suspends the transcript re-anchor while a drag runs and re-anchors once at the end', async () => {
+    const instance = await mountWithPanes(2);
+    const box = conversationBox();
+    box.setContent(400);
+    const leftId = splitView.panes[0].id;
+
+    splitView.beginDividerDrag();
+    splitView.moveDivider(leftId, -50);
+    flushSync();
+    // The transcript "resizes" (the drag rewraps it): the pinned write is
+    // suspended while the drag runs.
+    MockResizeObserver.resizeAll();
+    expect(box.top()).toBe(0);
+
+    splitView.endDividerDrag();
+    flushSync();
+    // The drag-end re-anchor lands the pinned viewport on the newest content
+    // exactly once (scrollTop = scrollHeight = 400).
+    expect(box.top()).toBe(400);
+
+    unmount(instance);
+  });
+
   it('leaves no pane below the minimum width when a third pane opens over wide panes', async () => {
     const instance = await mountWithPanes(2);
     const result = await splitView.openInSplit('t-pane-3');

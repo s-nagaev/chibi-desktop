@@ -27,6 +27,7 @@
   import { selectedTextIn } from './selection';
   import { speech } from '../../lib/speech.svelte';
   import { appSettings } from '../../stores/settings.svelte';
+  import { splitView } from './splitView.svelte';
 
   let {
     chat,
@@ -141,7 +142,24 @@
     // (including before the switch scroll fires its own scroll event).
     if (switched) pinned = true;
 
-    if (ownSend || switched || pinned) conversation.scrollTop = conversation.scrollHeight;
+    if (ownSend || switched || pinned) {
+      // A divider drag rewraps the transcript every frame; the drag's own
+      // end-of-drag re-anchor (below) lands the viewport once at the end
+      // instead of fighting the rewrap with a write per frame.
+      if (!splitView.resizing) conversation.scrollTop = conversation.scrollHeight;
+    }
+  });
+
+  // A divider drag suppresses the per-frame re-anchors above; when it ends,
+  // a pane that was pinned to the bottom lands on the newest content once.
+  let wasPaneDragResizing = false;
+  $effect(() => {
+    const resizing = splitView.resizing;
+    const dragEnded = wasPaneDragResizing && !resizing;
+    wasPaneDragResizing = resizing;
+    if (dragEnded && pinned && conversation) {
+      conversation.scrollTop = conversation.scrollHeight;
+    }
   });
 
   // Media blocks and rendered rich content (lazy images, video posters,
@@ -152,11 +170,16 @@
   // transcript resize re-anchors the viewport to the end while the reader is
   // pinned; a scrolled-up reading position is never moved. The observer
   // watches the content element, not the scroller, so moving `scrollTop`
-  // (which changes no content height) cannot loop the observer.
+  // (which changes no content height) cannot loop the observer. While a
+  // divider drag runs, the re-anchor is suspended: the drag rewraps every
+  // message each frame, and a per-frame `scrollTop` write against that
+  // rewrap only produces scroll ping-pong (the end-of-drag re-anchor above
+  // lands the viewport once when the drag finishes).
   $effect(() => {
     const el = transcript;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
+      if (splitView.resizing) return;
       if (pinned && conversation) conversation.scrollTop = conversation.scrollHeight;
     });
     observer.observe(el);
@@ -673,6 +696,15 @@
   .msg-block:hover :global(.msg-actions),
   .msg-block:focus-within :global(.msg-actions) {
     opacity: 1;
+  }
+
+  /* One message block = one containment lane: a rewrapped bubble (a pane
+     drag, a streaming delta) cannot dirty its siblings' layout or paint.
+     Everything that visually escapes a bubble renders outside `.msg-block`
+     (the context menu and the lightbox hang off the pane/shell), so paint
+     containment clips nothing that matters. */
+  .msg-block {
+    contain: layout paint;
   }
 
   /* Restore affordance for UI-only hidden messages (transcript filter). */
