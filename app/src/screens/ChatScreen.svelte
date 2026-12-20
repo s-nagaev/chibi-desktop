@@ -16,6 +16,7 @@
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import AttachmentLightbox from './chat/AttachmentLightbox.svelte';
   import { splitView } from './chat/splitView.svelte';
+  import { attachFileDrop } from './chat/fileDrop';
   import { lightbox } from './chat/lightbox.svelte';
   import { parseLightboxDeepLink, parseLightboxThread } from './chat/media';
   import type { ChatMessage, ChatState } from './chat/state.svelte';
@@ -221,6 +222,40 @@
   function cancelHide(): void {
     hideCandidate = null;
   }
+
+  // --- Shell-level drop toast and the drag-drop listener --------------------
+
+  /** Non-modal feedback for dropped files and the same pane cap; auto-dismissed. */
+  let dropToast = $state<string | null>(null);
+  let dropToastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function showDropToast(message: string): void {
+    dropToast = message;
+    if (dropToastTimer !== undefined) clearTimeout(dropToastTimer);
+    dropToastTimer = setTimeout(() => (dropToast = null), 4000);
+  }
+
+  // One subscription for the shell's lifetime: the sidebar is not rendered
+  // while collapsed, so the drop listener cannot live there. `untrack` keeps
+  // the effect from subscribing to anything reactive.
+  $effect(() => {
+    return untrack(() => {
+      let disposed = false;
+      let unlisten: (() => void) | undefined;
+      void attachFileDrop(showDropToast).then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      });
+      return () => {
+        disposed = true;
+        unlisten?.();
+        if (dropToastTimer !== undefined) {
+          clearTimeout(dropToastTimer);
+          dropToastTimer = undefined;
+        }
+      };
+    });
+  });
 </script>
 
 <div class="chat" data-testid="chat-screen">
@@ -303,6 +338,12 @@
     </ConfirmDialog>
   {/if}
 
+  {#if dropToast !== null}
+    <!-- Shell-level split view feedback for dropped files; the sidebar owns
+         its own toast, so this one carries a distinct test id. -->
+    <div class="split-toast" role="status" data-testid="drop-toast">{dropToast}</div>
+  {/if}
+
   <AttachmentLightbox />
 </div>
 
@@ -378,6 +419,22 @@
   .split-handle:hover .drag-note {
     opacity: 1;
     color: var(--accent-text);
+  }
+
+  /* Non-modal toast for dropped files and the split view pane cap. */
+  .split-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 80;
+    padding: 8px 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
   }
 
   /* While dragging: no text selection racing the pointer, and the col-resize
