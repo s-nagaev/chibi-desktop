@@ -1,10 +1,12 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
 import chatPaneSource from './ChatPane.svelte?raw';
 import { lightbox } from './lightbox.svelte';
 import { SPLIT_VIEW_STORAGE_KEY, PANE_MIN_WIDTH, splitView } from './splitView.svelte';
+import { resetPaneOwnership } from './paneOwnership';
+import { collections } from '../../stores/collections.svelte';
 import { transport } from '../../transport';
 import { playback } from '../../stores/playback.svelte';
 import type { MockTransport } from '../../transport/mock';
@@ -3216,6 +3218,12 @@ describe('ChatScreen split view: divider drag and pane activation', () => {
 });
 
 describe('ChatScreen sidebar collapse', () => {
+  afterEach(() => {
+    // A collection opened by a test must never leak into the next one: the
+    // store is a singleton and the read-only view replaces the panes.
+    collections.close();
+  });
+
   function sidebar(): Element | null {
     return document.body.querySelector('aside.sidebar');
   }
@@ -3323,6 +3331,353 @@ describe('ChatScreen sidebar collapse', () => {
     const block = chatPaneSource.match(/\.pane-restore\s*\{([^}]*)\}/);
     expect(block).not.toBeNull();
     expect(block![1]).not.toMatch(/position:\s*(fixed|absolute)/);
+
+    unmount(instance);
+  });
+
+  it('keeps the sidebar reachable while a collection is open over the collapsed sidebar', async () => {
+    const instance = await mountWithPanes(1);
+    expect(sidebar()).not.toBeNull();
+    collapseButton().click();
+    flushSync();
+    expect(sidebar()).toBeNull();
+
+    // Open a collection over the collapsed sidebar (the store call is the
+    // app-level entry; the rows that would click it are hidden). The panes
+    // are replaced by the CollectionView, so the pane's restore button is
+    // not rendered: the sidebar must stay visible or the collapse would be
+    // unrecoverable.
+    mock()
+      .respond('collection_load', {
+        id: 'col-1',
+        title: 'Reads',
+        createdAt: 10,
+        updatedAt: 20,
+        messages: [
+          {
+            id: 'e1',
+            forwardedAt: 30,
+            sourceThreadId: 'thread-a',
+            sourceThreadTitle: 'Chat A',
+            provenance: 'agent',
+            message: { id: 'm1', role: 'assistant', content: 'Forwarded answer', createdAt: 25 },
+          },
+        ],
+      });
+    await collections.open('col-1');
+    flushSync();
+    expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+    expect(sidebar()).not.toBeNull();
+
+    // Closing the collection returns to the panes: the sidebar hides again
+    // (the collapse flag is still set) and the restore button is back in
+    // the left pane topbar.
+    (document.body.querySelector('[data-testid="collection-close"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="collection-view"]')).toBeNull();
+    expect(sidebar()).toBeNull();
+    const restore = restoreButton();
+    expect(restore).not.toBeNull();
+    expect(restore!.closest('.topbar-group')?.querySelector('[data-testid="thread-title"]')).not.toBeNull();
+
+    restore!.click();
+    flushSync();
+    expect(sidebar()).not.toBeNull();
+
+    unmount(instance);
+  });
+});
+
+describe('ChatScreen split view: cross-pane streaming integration', () => {
+  afterEach(() => {
+    // Store singletons outlive the test file: an open collection, a pane
+    // left mounted by a failing assertion or a stale ownership claim must
+    // never leak into the next test.
+    collections.close();
+    resetPaneOwnership();
+  });
+
+  function paneEls(): HTMLElement[] {
+    return [...document.body.querySelectorAll('[data-testid="chat-pane"]')] as HTMLElement[];
+  }
+
+  function composer(pane: HTMLElement): HTMLTextAreaElement {
+    return pane.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
+  }
+
+  function sendButton(pane: HTMLElement): HTMLButtonElement {
+    return pane.querySelector('[data-testid="send-btn"]') as HTMLButtonElement;
+  }
+
+  function typeIn(pane: HTMLElement, text: string): void {
+    const input = composer(pane);
+    input.value = text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+  }
+
+  /** Activate a pane the way the user does: a pointerdown on the pane. */
+  function activate(pane: HTMLElement): void {
+    pane.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    flushSync();
+  }
+
+  function transcript(pane: HTMLElement): string {
+    const box = pane.querySelector('[data-testid="conversation"]') as HTMLElement;
+    return box.textContent ?? '';
+  }
+
+  function occurrences(haystack: string, needle: string): number {
+    return haystack.split(needle).length - 1;
+  }
+
+  function savesFor(threadId: string): number {
+    return mock().invocations.filter(
+      (i) =>
+        i.cmd === 'thread_save' &&
+        (i.args as { thread: { id: string } }).thread.id === threadId,
+    ).length;
+  }
+
+  function requestsFor(threadId: string): number {
+    return mock().invocations.filter(
+      (i) => i.cmd === 'send_request' && (i.args as { threadId: string }).threadId === threadId,
+    ).length;
+  }
+
+  async function sendIn(pane: HTMLElement, text: string): Promise<void> {
+    typeIn(pane, text);
+    sendButton(pane).click();
+    await vi.waitFor(() => {
+      expect(pane.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+  }
+
+  /**
+   * Mount the shell and open two panes on two threads (the store leaves the
+   * second pane active, exactly like a real split-view session after the
+   * user opened a second chat from the context menu).
+   */
+  async function mountTwoPanes() {
+    seed();
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        return {
+          id,
+          title: `Pane ${id}`,
+          messages: [{ id: 'm1', role: 'user', content: 'question' }],
+          lastModel: null,
+        };
+      })
+      .respond('get_cwd', undefined)
+      .respondWith('send_request', (args) => {
+        // The ack carries the thread id back as the request id, so each
+        // pane's frames are addressable without shared mutable state.
+        const threadId = (args as { threadId: string }).threadId;
+        return { requestId: `r-${threadId}` };
+      })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    // The restored first pane is blank: thread A opens in it, thread B in a
+    // new pane to its right (which the store then activates).
+    await splitView.openInActivePane('thread-a');
+    flushSync();
+    const second = await splitView.openInSplit('thread-b');
+    expect(second.ok).toBe(true);
+    flushSync();
+    expect(paneEls().length).toBe(2);
+    expect(splitView.paneOfThread('thread-b')?.id).toBe(splitView.activePaneId);
+    return instance;
+  }
+
+  it('streams two panes simultaneously with no cross-pane frame bleed', async () => {
+    const instance = await mountTwoPanes();
+    const [paneA, paneB] = paneEls();
+
+    // Send in pane A (activate it first: the store left pane B active),
+    // then switch the active pane to B and send there too.
+    activate(paneA);
+    await sendIn(paneA, 'question for A');
+    activate(paneB);
+    await sendIn(paneB, 'question for B');
+
+    // Interleaved delta frames for both request ids.
+    mock().emit('backend://delta', { requestId: 'r-thread-a', threadId: 'thread-a', text: 'alpha' });
+    mock().emit('backend://delta', { requestId: 'r-thread-b', threadId: 'thread-b', text: 'beta' });
+    mock().emit('backend://delta', { requestId: 'r-thread-a', threadId: 'thread-a', text: ' more A' });
+    flushSync();
+
+    expect(transcript(paneA)).toContain('alpha more A');
+    expect(transcript(paneA)).not.toContain('beta');
+    expect(transcript(paneB)).toContain('beta');
+    expect(transcript(paneB)).not.toContain('alpha');
+
+    // Exactly one request per thread: sending in the other pane never
+    // started a second request on a thread that is already streaming.
+    expect(requestsFor('thread-a')).toBe(1);
+    expect(requestsFor('thread-b')).toBe(1);
+
+    // Terminal frames land in their own panes only.
+    mock().emit('backend://result', {
+      requestId: 'r-thread-b',
+      threadId: 'thread-b',
+      content: 'answer B',
+      model: 'glm-5.3-flash',
+    });
+    mock().emit('backend://result', {
+      requestId: 'r-thread-a',
+      threadId: 'thread-a',
+      content: 'answer A',
+      model: 'glm-5.3-flash',
+    });
+    await vi.waitFor(() => {
+      expect(paneA.querySelector('[data-testid="generating-pill"]')).toBeNull();
+      expect(paneB.querySelector('[data-testid="generating-pill"]')).toBeNull();
+    });
+    expect(transcript(paneA)).toContain('answer A');
+    expect(transcript(paneA)).not.toContain('answer B');
+    expect(transcript(paneB)).toContain('answer B');
+    expect(transcript(paneB)).not.toContain('answer A');
+
+    unmount(instance);
+  });
+
+  it('delivers a background frame for thread B to pane B only, exactly once', async () => {
+    const instance = await mountTwoPanes();
+    const paneA = paneEls()[0];
+
+    await sendIn(paneEls()[1], 'ask B');
+    const savesBefore = savesFor('thread-b');
+
+    // A `backend://message` (the frame that used to park-and-persist in
+    // every listener) plus a delta, both for pane B's thread.
+    mock().emit('backend://message', { threadId: 'thread-b', content: 'background B answer' });
+    mock().emit('backend://delta', { requestId: 'r-thread-b', threadId: 'thread-b', text: ' delta B' });
+    flushSync();
+
+    // The content appears exactly once in the whole rendered screen (pane 2).
+    const body = document.body.textContent ?? '';
+    expect(occurrences(body, 'background B answer')).toBe(1);
+    expect(occurrences(body, 'delta B')).toBe(1);
+
+    // Pane 1 (thread A) shows none of it.
+    expect(transcript(paneA)).not.toContain('background B answer');
+    expect(transcript(paneA)).not.toContain('delta B');
+
+    // Exactly one copy saved to the threads store: the owner's own save.
+    expect(savesFor('thread-b') - savesBefore).toBe(1);
+
+    unmount(instance);
+  });
+
+  it('keeps the surviving pane streaming after its neighbour pane closes', async () => {
+    const instance = await mountTwoPanes();
+    const [paneA, paneB] = paneEls();
+
+    activate(paneA);
+    await sendIn(paneA, 'question A');
+    activate(paneB);
+    await sendIn(paneB, 'question B');
+
+    // Close pane 2 mid-stream through its topbar button.
+    const savesBAfterClose = savesFor('thread-b');
+    (paneB.querySelector('[data-testid="pane-close"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(paneEls().length).toBe(1);
+    expect(paneEls()[0]).toBe(paneA);
+
+    // Pane A keeps streaming and receives its own result.
+    mock().emit('backend://delta', {
+      requestId: 'r-thread-a',
+      threadId: 'thread-a',
+      text: ' still A',
+    });
+    flushSync();
+    expect(transcript(paneA)).toContain(' still A');
+
+    // Late frames for the closed pane's old request: no crash, and nothing
+    // lands in the survivor's transcript.
+    mock().emit('backend://delta', { requestId: 'r-thread-b', threadId: 'thread-b', text: 'ghost' });
+    mock().emit('backend://result', {
+      requestId: 'r-thread-b',
+      threadId: 'thread-b',
+      content: 'ghost answer',
+    });
+    flushSync();
+    expect(transcript(paneA)).not.toContain('ghost');
+
+    // The disposed pane persisted nothing after its teardown.
+    expect(savesFor('thread-b')).toBe(savesBAfterClose);
+
+    mock().emit('backend://result', {
+      requestId: 'r-thread-a',
+      threadId: 'thread-a',
+      content: 'final A',
+      model: 'glm-5.3-flash',
+    });
+    await vi.waitFor(() => {
+      expect(paneA.querySelector('[data-testid="generating-pill"]')).toBeNull();
+    });
+    expect(transcript(paneA)).toContain('final A');
+
+    unmount(instance);
+  });
+
+  it('never opens the same thread in a second pane and never re-requests it', async () => {
+    const instance = await mountTwoPanes();
+
+    // Re-open thread A through the split entry point: the existing pane is
+    // activated, no second pane appears and the thread is not reloaded.
+    const result = await splitView.openInSplit('thread-a');
+    expect(result.ok).toBe(true);
+    flushSync();
+    expect(paneEls().length).toBe(2);
+    expect(splitView.activePaneId).toBe(splitView.paneOfThread('thread-a')?.id);
+
+    const loadsBefore = mock().invocations.filter(
+      (i) => i.cmd === 'thread_load' && (i.args as { threadId?: string }).threadId === 'thread-a',
+    ).length;
+
+    // Sending in the (now active) thread A pane goes out exactly once.
+    // Invocations accumulate across the file, so assert the delta.
+    const requestsBefore = requestsFor('thread-a');
+    const activePane = paneEls().find((p) => p.getAttribute('data-pane-active') === 'true')!;
+    expect(activePane).toBe(paneEls()[0]);
+    await sendIn(activePane, 'ask A again');
+
+    expect(requestsFor('thread-a') - requestsBefore).toBe(1);
+    expect(
+      mock().invocations.filter(
+        (i) => i.cmd === 'thread_load' && (i.args as { threadId?: string }).threadId === 'thread-a',
+      ).length,
+    ).toBe(loadsBefore);
+
+    unmount(instance);
+  });
+
+  it('keeps the inactive pane composer disabled and its draft untouched', async () => {
+    const instance = await mountTwoPanes();
+    const [paneA, paneB] = paneEls();
+
+    // The store left pane B active: pane A's composer is read-only.
+    expect(composer(paneA).disabled).toBe(true);
+    expect(composer(paneB).disabled).toBe(false);
+
+    // Typing in the active pane touches only that pane's draft.
+    activate(paneA);
+    typeIn(paneA, 'draft lives in A');
+    flushSync();
+    expect(composer(paneA).value).toBe('draft lives in A');
+    expect(composer(paneB).value).toBe('');
+    expect(composer(paneB).disabled).toBe(true);
+
+    // The read-only pane cannot send at all.
+    const requestsBefore = mock().invocations.filter((i) => i.cmd === 'send_request').length;
+    sendButton(paneB).click();
+    flushSync();
+    expect(mock().invocations.filter((i) => i.cmd === 'send_request').length).toBe(requestsBefore);
 
     unmount(instance);
   });

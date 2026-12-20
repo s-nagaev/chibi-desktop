@@ -144,7 +144,11 @@
 </script>
 
 <div class="chat" data-testid="chat-screen">
-  {#if activeChat && !splitView.sidebarCollapsed}
+  {#if activeChat && (!splitView.sidebarCollapsed || collections.selected !== null)}
+    <!-- Collapsed sidebar over an open collection: the panes (and the restore
+         button inside the left pane) are replaced by the CollectionView, so
+         hiding the sidebar here would leave no way back. The collection rule
+         (R5) stays: the panes stay hidden while the collection is open. -->
     <ThreadSidebar chat={activeChat} />
   {/if}
 
