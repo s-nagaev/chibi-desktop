@@ -57,6 +57,7 @@ import {
   loadHiddenMessageIds,
   unhideMessageId,
 } from './hiddenMessages';
+import { claimThread, isOwnedByOther, releaseOwner } from './paneOwnership';
 
 export interface ChatMessage {
   id: string;
@@ -470,7 +471,65 @@ export class ChatState {
    */
   private defaultApplied = false;
 
-  constructor(private readonly client: ChibiTransport = transport) {}
+  /**
+   * Split view pane id of this instance (null in the classic single-instance
+   * mode). When set, the instance ignores every frame that belongs to a
+   * thread owned by ANOTHER pane (see `paneOwnership.ts`): each `ChatState`
+   * subscribes to the whole transport stream, and without the guard a pane
+   * would park and persist another pane's background turns.
+   */
+  private readonly ownerId: string | null;
+  /** The thread this instance currently claims in the ownership registry. */
+  private claimedThreadId: string | null = null;
+  /**
+   * Optional hook for the split view store: invoked after the open thread
+   * changed, so the store can re-persist the pane layout (a thread switch
+   * driven from inside `ChatState`, like Fork, would otherwise go unnoticed).
+   * Null (the default) means no tracking.
+   */
+  onThreadChange: ((threadId: string) => void) | null = null;
+
+  constructor(private readonly client: ChibiTransport = transport, ownerId: string | null = null) {
+    this.ownerId = ownerId;
+  }
+
+  /**
+   * Keep the ownership claim in step with the open thread (panes only;
+   * `ownerId === null` never touches the registry). The registry claim rides
+   * the current `threadId`, so a thread switch through any path (`openThread`,
+   * `newThread`, the Fork that opens its copy) moves the claim atomically at
+   * the same point the switch settles. `onThreadChange` fires here too: the
+   * store persists the layout on every pane thread change.
+   */
+  private syncOwnershipClaim(): void {
+    if (this.ownerId === null) return;
+    if (this.claimedThreadId !== null) releaseOwner(this.ownerId);
+    this.claimedThreadId = this.threadId === '' ? null : this.threadId;
+    if (this.claimedThreadId !== null) claimThread(this.ownerId, this.claimedThreadId);
+    this.onThreadChange?.(this.threadId);
+  }
+
+  /**
+   * True when a frame names a thread owned by another split view pane: the
+   * frame is not this instance's to handle. Unclaimed threads and frames
+   * without a thread id are never foreign (the classic behavior applies).
+   */
+  private foreignFrame(threadId: string | null | undefined): boolean {
+    if (this.ownerId === null) return false;
+    if (threadId === undefined || threadId === null || threadId === '') return false;
+    return isOwnedByOther(this.ownerId, threadId);
+  }
+
+  /**
+   * Tear a pane instance down: detach from the event stream and release every
+   * ownership claim of the pane (a direct registry release, not a
+   * claimed-thread-only one, so a drifted claim cannot leak).
+   */
+  dispose(): void {
+    this.detach();
+    if (this.ownerId !== null) releaseOwner(this.ownerId);
+    this.claimedThreadId = null;
+  }
 
   /** Subscribe to the event stream. Returns the detach function. */
   attach(): () => void {
@@ -664,6 +723,7 @@ export class ChatState {
     // catalog has not arrived yet — `preselectDefault` also runs when it does.
     this.defaultApplied = false;
     this.preselectDefault();
+    this.syncOwnershipClaim();
   }
 
   async openThread(id: string): Promise<void> {
@@ -743,6 +803,7 @@ export class ChatState {
         }
       : null;
     this.adoptThread();
+    this.syncOwnershipClaim();
     // A restored background message may have completed after the last
     // successful save: snapshot it right away instead of waiting for the
     // next turn.
@@ -1514,11 +1575,15 @@ export class ChatState {
   }
 
   private onStatus(event: { requestId: string; threadId: string; state: string }): void {
+    if (this.foreignFrame(event.threadId)) return;
     if (event.threadId !== this.threadId) return;
     // Lifecycle info only; deltas and the terminal frame carry the content.
   }
 
   private onDelta(event: { requestId: string; threadId: string; text: string }): void {
+    // Another pane owns this thread: drop the frame before any lookup or
+    // stash (the orphan parking below must never hold foreign traffic).
+    if (this.foreignFrame(event.threadId)) return;
     const found = this.entry(event.requestId);
     if (!found) {
       // A superseded request keeps streaming (no cancel was sent): recover
@@ -1544,6 +1609,7 @@ export class ChatState {
     usage?: UsageWire;
     thoughts?: string;
   }): void {
+    if (this.foreignFrame(event.threadId)) return;
     const found = this.entry(event.requestId);
     if (!found) {
       // No pending entry: a superseded request's late answer recovers into
@@ -1607,6 +1673,7 @@ export class ChatState {
     code: string;
     message: string;
   }): void {
+    if (this.foreignFrame(event.threadId)) return;
     const found = this.entry(event.requestId);
     if (!found) {
       // No pending entry: a superseded request's late failure settles its
@@ -1649,6 +1716,11 @@ export class ChatState {
       console.warn('[chat] background message without a thread id: origin unknown, dropped');
       return;
     }
+    // Another pane shows this thread: the answer is its pane's business.
+    // Without this guard the non-owner parks the frame into its live-turn
+    // registry and persists it, duplicating the message across panes and
+    // into the shared snapshot (the cross-pane leak this guard exists for).
+    if (event.threadId !== this.threadId && this.foreignFrame(event.threadId)) return;
     if (event.threadId !== this.threadId) {
       // A background continuation completed while its thread was not focused:
       // park the answer on that thread's live turn and persist it there (Bug
@@ -1694,6 +1766,9 @@ export class ChatState {
   }
 
   private onAgentEvent(event: AgentEventEvent): void {
+    // Another pane owns this thread: drop before `resolveSubagentPanel`
+    // creates (and keeps growing) a background stash for it.
+    if (this.foreignFrame(event.threadId)) return;
     // Frames are routed by thread, not gated on the open one: a background
     // thread's events update its stashed panel (see `resolveSubagentPanel`),
     // which is what keeps in-flight rows alive across a chat switch.
@@ -1864,6 +1939,9 @@ export class ChatState {
    * retained request correlation instead of being parked forever.
    */
   private onToolEvent(event: ToolEventEvent): void {
+    // Another pane owns this thread: drop before the delegation stash or the
+    // orphan parking sees the frame.
+    if (this.foreignFrame(event.threadId)) return;
     // Delegation frames double as subagent-panel metadata; they are routed by
     // thread (the open thread's record, or the background thread's stash), so
     // the panel keeps its enrichment across a chat switch in both directions.
@@ -2060,6 +2138,9 @@ export class ChatState {
    * reconnect.
    */
   private onAttachment(event: AttachmentEvent): void {
+    // Another pane owns this thread: drop before the background park (a
+    // parked frame there could never drain and would leak per thread).
+    if (this.foreignFrame(event.threadId)) return;
     const view = attachmentViewFromWire(event);
     const threadId = event.threadId ?? null;
     if (event.requestId) {
@@ -2252,6 +2333,9 @@ export class ChatState {
   }
 
   private onThreadRenamed(event: ThreadRenamedEvent): void {
+    // Another pane owns this thread: its own instance applies (and persists)
+    // the rename; a second writer here would race it for nothing.
+    if (this.foreignFrame(event.threadId)) return;
     if (event.threadId !== this.threadId) {
       // A background thread has no in-memory copy: persist the rename so the
       // stored snapshot (and every later reopen) carries the new name.
