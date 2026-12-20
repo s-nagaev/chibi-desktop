@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import appShell from './App.svelte?raw';
 import chatScreen from './screens/ChatScreen.svelte?raw';
+import chatPane from './screens/chat/ChatPane.svelte?raw';
 import onboardingScreen from './screens/OnboardingScreen.svelte?raw';
 import settingsScreen from './screens/SettingsScreen.svelte?raw';
 import subagentPanel from './screens/chat/SubagentPanel.svelte?raw';
@@ -45,7 +46,8 @@ describe('layout containment (the page never scrolls)', () => {
   });
 
   it('keeps the conversation and the thread list as contained scrollers', () => {
-    const conversation = rule(chatScreen, '.conversation');
+    // Split view task 2: the conversation is a per-pane lane in ChatPane.
+    const conversation = rule(chatPane, '.conversation');
     expect(conversation).toMatch(/overflow-y:\s*auto/);
     expect(conversation).toMatch(/overscroll-behavior:\s*contain/);
 
@@ -56,8 +58,12 @@ describe('layout containment (the page never scrolls)', () => {
 
   it('holds the header and the composer still around the one scroller', () => {
     expect(rule(chatScreen, '.chat')).toMatch(/overflow:\s*hidden/);
-    expect(rule(chatScreen, '.main')).toMatch(/min-height:\s*0/);
-    expect(rule(chatScreen, '.composer-wrap')).toMatch(/flex:\s*none/);
+    // Every pane is a containment lane of its own (split view): the pane
+    // strip clips as a whole and each pane column clips its own content.
+    expect(rule(chatScreen, '.panes')).toMatch(/overflow:\s*hidden/);
+    expect(rule(chatPane, '.pane')).toMatch(/min-height:\s*0/);
+    expect(rule(chatPane, '.main')).toMatch(/min-height:\s*0/);
+    expect(rule(chatPane, '.composer-wrap')).toMatch(/flex:\s*none/);
     // The lane host clips too, so a tall lane cannot push the shell apart.
     expect(appShell).toMatch(/main\s*\{[^}]*overflow:\s*hidden/);
   });

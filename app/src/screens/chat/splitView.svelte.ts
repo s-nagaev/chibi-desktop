@@ -207,14 +207,34 @@ export class SplitViewStore {
   }
 
   /**
+   * Tear every pane down (detach + dispose, releasing the ownership claims)
+   * and empty the pane list. The shell calls this on unmount so no pane
+   * keeps listening while no screen shows it; `restore()` also runs it
+   * first, so a freshly mounted shell always rebuilds the layout from
+   * persistence instead of inheriting a previous shell's in-memory panes.
+   */
+  teardown(): void {
+    for (const pane of this.panes) {
+      this.detachers.get(pane.id)?.();
+      this.detachers.delete(pane.id);
+      pane.chat.dispose();
+    }
+    this.panes.length = 0;
+    this.widths.length = 0;
+    this.activePaneId = '';
+  }
+
+  /**
    * Startup restore: rebuild the persisted layout (panes for the saved
    * threadIds, skipping threads that fail to load, blank panes for saved `''`
    * ids), then the saved widths, active pane and sidebar flag. Always ends
    * with at least one pane: with nothing (or nothing restorable) persisted,
    * a single blank pane is created for the shell's startup flow. Safe to
-   * call when nothing was persisted.
+   * call when nothing was persisted. Idempotent: any panes left over from a
+   * previous shell are torn down first.
    */
   async restore(): Promise<void> {
+    this.teardown();
     const saved = loadPersistedSplitView();
     this.sidebarCollapsed = saved?.sidebarCollapsed ?? false;
     if (saved !== null) {
