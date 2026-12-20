@@ -15,6 +15,8 @@
   import { transport } from '../../transport';
   import { asCmdError } from '../../transport/types';
   import { formatBytes } from './attachments';
+  import CodeViewer from './CodeViewer.svelte';
+  import TextViewer from './TextViewer.svelte';
   import { fileNameOf, parentDirectoryOf, viewerForPath } from './fileViewers';
   import { splitView } from './splitView.svelte';
   import type { FilePaneView } from './splitView.svelte';
@@ -54,9 +56,12 @@
     | { status: 'binary' }
     | { status: 'text'; content: string; truncated: boolean; size: number };
 
-  let state = $state<PaneLoadState>({ status: 'loading' });
+  let loadState = $state<PaneLoadState>({ status: 'loading' });
   /** Sequence guard: a read that lands after a newer read or unmount is dropped. */
   let requestSeq = 0;
+  /** Line wrap for the code and text viewers; local, defaults off, not saved. */
+  let codeWrap = $state<boolean>(false);
+  let textWrap = $state<boolean>(false);
 
   /**
    * Narrow the `read_text_file` answer once, at the transport boundary. The
@@ -88,25 +93,28 @@
 
   async function load(path: string): Promise<void> {
     const seq = ++requestSeq;
-    state = { status: 'loading' };
+    loadState = { status: 'loading' };
     try {
       const answer: unknown = await transport.invoke('read_text_file', { path });
       if (seq !== requestSeq) return;
-      state = stateFromAnswer(answer);
+      loadState = stateFromAnswer(answer);
     } catch (err) {
       if (seq !== requestSeq) return;
       const cmdError = asCmdError(err);
       const reason =
         cmdError?.message ?? (err instanceof Error ? err.message : String(err));
-      state = { status: 'error', reason };
+      loadState = { status: 'error', reason };
     }
   }
 
   // Read on mount and on every path change; the cleanup bumps the sequence so
   // a continuation that arrives after the effect re-runs (or after unmount)
-  // never writes the state of a path this pane no longer shows.
+  // never writes the state of a path this pane no longer shows. A new file
+  // also starts with line wrap off (the wrap state is never persisted).
   $effect(() => {
     const path = pane.path;
+    codeWrap = false;
+    textWrap = false;
     void load(path);
     return () => {
       requestSeq++;
@@ -117,16 +125,26 @@
     void load(pane.path);
   }
 
-  const status = $derived(state.status);
-  const content = $derived(state.status === 'text' ? state.content : '');
-  const truncated = $derived(state.status === 'text' && state.truncated);
-  const size = $derived(state.status === 'text' ? state.size : 0);
-  const errorReason = $derived(state.status === 'error' ? state.reason : '');
+  const status = $derived(loadState.status);
+  const content = $derived(loadState.status === 'text' ? loadState.content : '');
+  const truncated = $derived(loadState.status === 'text' && loadState.truncated);
+  const size = $derived(loadState.status === 'text' ? loadState.size : 0);
+  const errorReason = $derived(loadState.status === 'error' ? loadState.reason : '');
   const viewer = $derived(viewerForPath(pane.path));
+  /** Whether the wrap toggle applies to the current viewer (code and text only). */
+  const hasWrap = $derived(viewer === 'code' || viewer === 'text');
+  const wrapOn = $derived(viewer === 'code' ? codeWrap : textWrap);
+  /** The wrap toggle shows only on a rendered text body of a code/text viewer. */
+  const showWrapToggle = $derived(status === 'text' && hasWrap);
+
+  function toggleWrap(): void {
+    if (viewer === 'code') codeWrap = !codeWrap;
+    else if (viewer === 'text') textWrap = !textWrap;
+  }
   const title = $derived(fileNameOf(pane.path));
   const parentDir = $derived(parentDirectoryOf(pane.path));
   /** Human size once a text read reported it; null while unknown. */
-  const sizeLabel = $derived(state.status === 'text' ? formatBytes(state.size) : null);
+  const sizeLabel = $derived(loadState.status === 'text' ? formatBytes(loadState.size) : null);
   /** The head the backend sent on a truncated read (the cap or the whole file). */
   const shownLabel = $derived(
     truncated ? formatBytes(Math.min(size, READ_CAP_BYTES)) : '',
@@ -134,8 +152,8 @@
 </script>
 
 {#snippet plainText(body: string)}
-  <!-- Plain pre body for every viewer kind until tasks 4 and 5 swap the code
-       and markdown renderers in behind the registry dispatch below. -->
+  <!-- Plain pre body for the markdown viewer until task 5 swaps the markdown
+       renderer in behind the registry dispatch below. -->
   <pre class="file-pre" data-testid="file-content">{body}</pre>
 {/snippet}
 
@@ -178,6 +196,22 @@
         {/if}
       </div>
       <div class="topbar-group topbar-right">
+        <!-- Wrap toggle: only while a code or text body is shown, before the
+             close button (same placement and SVG as the approved mockup). -->
+        {#if showWrapToggle}
+          <button
+            type="button"
+            class="tool-btn"
+            class:on={wrapOn}
+            title="Toggle line wrap"
+            aria-label="Toggle line wrap"
+            aria-pressed={wrapOn}
+            onclick={toggleWrap}
+            data-testid="wrap-toggle"
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.6 4.6h10.8M2.6 8.2h7.2a2.1 2.1 0 0 1 0 4.2H7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M8.4 10.9 6.7 12.4 8.4 13.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        {/if}
         {#if canClose}
           <button
             type="button"
@@ -222,9 +256,9 @@
           {#if viewer === 'md'}
             {@render plainText(content)}
           {:else if viewer === 'code'}
-            {@render plainText(content)}
+            <CodeViewer {content} path={pane.path} wrap={codeWrap} />
           {:else}
-            {@render plainText(content)}
+            <TextViewer {content} wrap={textWrap} />
           {/if}
         </div>
       {/if}
@@ -297,6 +331,27 @@
     margin-left: auto;
     justify-content: flex-end;
     flex: none;
+  }
+
+  /* Topbar icon button, same box and weight as .pane-close (mockup). */
+  .tool-btn {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    flex: none;
+    border-radius: var(--r-sm);
+    color: var(--text-faint);
+    line-height: 0;
+  }
+
+  .tool-btn:hover {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .tool-btn.on {
+    color: var(--accent-text);
   }
 
   .pane-close {

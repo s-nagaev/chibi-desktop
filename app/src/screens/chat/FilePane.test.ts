@@ -8,6 +8,7 @@ import type { MockTransport } from '../../transport/mock';
 import type { ViewFileRead } from '../../transport/types';
 import type { FilePaneView } from './splitView.svelte';
 import { splitView } from './splitView.svelte';
+import globalStyles from '../../../styles.css?raw';
 
 const mock = () => transport as MockTransport;
 
@@ -50,6 +51,46 @@ function mountPane(path: string, handlers: Handlers = {}): ReturnType<typeof mou
 
 function byId(id: string): HTMLElement | null {
   return document.body.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+}
+
+function codeViewer(): HTMLElement | null {
+  return byId('code-viewer');
+}
+
+function codeBody(): HTMLElement | null {
+  return document.body.querySelector('[data-testid="code-viewer"] pre.code-body');
+}
+
+function codeEl(): HTMLElement | null {
+  return document.body.querySelector('[data-testid="code-viewer"] code.hljs');
+}
+
+function gutter(): HTMLElement | null {
+  return document.body.querySelector('[data-testid="code-viewer"] .gutter');
+}
+
+function textViewer(): HTMLElement | null {
+  return byId('text-viewer');
+}
+
+function wrapToggle(): HTMLButtonElement | null {
+  return byId('wrap-toggle') as HTMLButtonElement | null;
+}
+
+/**
+ * Adds the global stylesheet to the document for one assertion: the app
+ * ships `pre code { white-space: pre }`, which lands on the inner code
+ * element itself and would otherwise defeat a wrap rule set on the pre.
+ */
+function withGlobalStyles<T>(run: () => T): T {
+  const style = document.createElement('style');
+  style.textContent = globalStyles;
+  document.head.appendChild(style);
+  try {
+    return run();
+  } finally {
+    style.remove();
+  }
 }
 
 function textRead(content: string, extra: Partial<Extract<ViewFileRead, { kind: 'text' }>> = {}): ViewFileRead {
@@ -150,12 +191,12 @@ describe('FilePane read states', () => {
     );
     mountPane('/tmp/notes.ts');
     expect(byId('file-loading')).not.toBeNull();
-    expect(byId('file-content')).toBeNull();
+    expect(byId('file-view')).toBeNull();
 
     resolveRead(textRead('const answer = 42;'));
-    await vi.waitFor(() => expect(byId('file-content')).not.toBeNull());
+    await vi.waitFor(() => expect(codeViewer()).not.toBeNull());
     flushSync();
-    expect(byId('file-content')?.textContent).toBe('const answer = 42;');
+    expect(codeEl()?.textContent).toBe('const answer = 42;');
     expect(byId('file-loading')).toBeNull();
   });
 
@@ -168,13 +209,13 @@ describe('FilePane read states', () => {
     setHarnessPath('/tmp/first.txt');
     flushSync();
     await vi.waitFor(() =>
-      expect(byId('file-content')?.textContent).toBe('content of /tmp/first.txt'),
+      expect(textViewer()?.textContent).toBe('content of /tmp/first.txt'),
     );
 
     setHarnessPath('/tmp/second.ts');
     flushSync();
     await vi.waitFor(() =>
-      expect(byId('file-content')?.textContent).toBe('content of /tmp/second.ts'),
+      expect(codeEl()?.textContent).toBe('content of /tmp/second.ts'),
     );
     expect(byId('file-pane-title')?.textContent).toBe('second.ts');
     // The viewer kind followed the extension: the code dispatch point is what
@@ -196,8 +237,8 @@ describe('FilePane read states', () => {
     const retry = byId('file-retry') as HTMLButtonElement;
     expect(retry).not.toBeNull();
     retry.click();
-    await vi.waitFor(() => expect(byId('file-content')).not.toBeNull());
-    expect(byId('file-content')?.textContent).toBe('recovered');
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
+    expect(textViewer()?.textContent).toBe('recovered');
     expect(calls).toBe(2);
   });
 
@@ -214,7 +255,7 @@ describe('FilePane read states', () => {
     await vi.waitFor(() => expect(byId('file-binary')).not.toBeNull());
     expect(byId('file-binary')?.textContent).toContain('Unsupported preview');
     expect(byId('file-binary-name')?.textContent).toBe('picture.png');
-    expect(byId('file-content')).toBeNull();
+    expect(byId('file-view')).toBeNull();
   });
 
   it('shows the truncation banner above the content of a truncated read', async () => {
@@ -223,19 +264,187 @@ describe('FilePane read states', () => {
       textRead('first chunk', { truncated: true, size: 5 * 1024 * 1024 }),
     );
     mountPane('/tmp/big.log');
-    await vi.waitFor(() => expect(byId('file-content')).not.toBeNull());
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
     const banner = byId('file-truncated-banner');
     expect(banner).not.toBeNull();
     expect(banner?.textContent).toContain('Showing first');
     expect(banner?.textContent).toContain('2.0 MB');
     expect(banner?.textContent).toContain('5.0 MB');
-    expect(byId('file-content')?.textContent).toBe('first chunk');
+    expect(textViewer()?.textContent).toBe('first chunk');
   });
 
   it('does not show the truncation banner for a complete read', async () => {
     mock().respond('read_text_file', textRead('whole file'));
     mountPane('/tmp/small.txt');
-    await vi.waitFor(() => expect(byId('file-content')).not.toBeNull());
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
     expect(byId('file-truncated-banner')).toBeNull();
+  });
+});
+
+describe('FilePane code and text viewers', () => {
+  it('renders a code file with hljs tokens and a line-number gutter', async () => {
+    mock().respond('read_text_file', textRead('const answer = 42;\n// note\nfn tail() {}\n'));
+    mountPane('/tmp/sample.ts');
+    await vi.waitFor(() => expect(codeViewer()).not.toBeNull());
+
+    const code = codeEl();
+    expect(code).not.toBeNull();
+    expect(code!.querySelector('span[class^="hljs-"]')).not.toBeNull();
+    expect(code!.textContent).toBe('const answer = 42;\n// note\nfn tail() {}\n');
+
+    const numbers = Array.from(gutter()!.querySelectorAll('span')).map((span) => span.textContent);
+    expect(numbers).toEqual(['1', '2', '3']);
+    expect(gutter()!.getAttribute('aria-hidden')).toBe('true');
+  });
+
+  it('renders a txt file with the text viewer and no gutter', async () => {
+    mock().respond('read_text_file', textRead('plain notes\nsecond line'));
+    mountPane('/tmp/notes.txt');
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
+
+    expect(textViewer()!.tagName).toBe('PRE');
+    expect(textViewer()!.textContent).toBe('plain notes\nsecond line');
+    expect(gutter()).toBeNull();
+    expect(codeEl()).toBeNull();
+    expect(textViewer()!.innerHTML).not.toContain('<span');
+  });
+
+  it('keeps the md viewer on the plain pre body without a wrap toggle', async () => {
+    mock().respond('read_text_file', textRead('# Heading'));
+    mountPane('/tmp/notes.md');
+    await vi.waitFor(() => expect(byId('file-content')).not.toBeNull());
+
+    expect(byId('file-content')!.textContent).toBe('# Heading');
+    expect(wrapToggle()).toBeNull();
+    expect(codeViewer()).toBeNull();
+    expect(textViewer()).toBeNull();
+  });
+
+  it('toggles wrap on the code body and reflects it in aria-pressed', async () => {
+    mock().respond('read_text_file', textRead('const line = 1;\nconst next = 2;'));
+    mountPane('/tmp/sample.ts');
+    await vi.waitFor(() => expect(codeViewer()).not.toBeNull());
+
+    const toggle = wrapToggle()!;
+    expect(toggle).not.toBeNull();
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(toggle.classList.contains('on')).toBe(false);
+    expect(codeBody()!.classList.contains('wrap')).toBe(false);
+    expect(gutter()).not.toBeNull();
+
+    toggle.click();
+    flushSync();
+
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle.classList.contains('on')).toBe(true);
+    expect(codeBody()!.classList.contains('wrap')).toBe(true);
+    expect(gutter()).toBeNull();
+
+    toggle.click();
+    flushSync();
+
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(codeBody()!.classList.contains('wrap')).toBe(false);
+    expect(gutter()).not.toBeNull();
+  });
+
+  it('wraps the code element itself, not only the pre, when wrap is on', async () => {
+    mock().respond('read_text_file', textRead('const line = 1;\nconst next = 2;'));
+    mountPane('/tmp/sample.ts');
+    await vi.waitFor(() => expect(codeViewer()).not.toBeNull());
+
+    // The global `pre code { white-space: pre }` rule sets white-space on the
+    // inner code element, so the wrap mode has to reach that element.
+    const whiteSpace = () =>
+      withGlobalStyles(() => getComputedStyle(codeEl()!).whiteSpace);
+
+    expect(whiteSpace()).toBe('pre');
+
+    wrapToggle()!.click();
+    flushSync();
+
+    expect(codeEl()!.classList.contains('wrap')).toBe(true);
+    expect(whiteSpace()).toBe('pre-wrap');
+
+    wrapToggle()!.click();
+    flushSync();
+
+    expect(codeEl()!.classList.contains('wrap')).toBe(false);
+    expect(whiteSpace()).toBe('pre');
+  });
+
+  it('toggles wrap on the text viewer body', async () => {
+    mock().respond('read_text_file', textRead('a long plain text line'));
+    mountPane('/tmp/notes.txt');
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
+
+    const toggle = wrapToggle()!;
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(textViewer()!.classList.contains('wrap')).toBe(false);
+
+    toggle.click();
+    flushSync();
+
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(textViewer()!.classList.contains('wrap')).toBe(true);
+
+    toggle.click();
+    flushSync();
+    expect(textViewer()!.classList.contains('wrap')).toBe(false);
+  });
+
+  it('places the wrap toggle before the close button in the topbar right group', async () => {
+    mock().respond('read_text_file', textRead('const a = 1;'));
+    mountPane('/tmp/sample.ts');
+    await vi.waitFor(() => expect(codeViewer()).not.toBeNull());
+
+    const toggle = wrapToggle()!;
+    const close = byId('pane-close')!;
+    expect(toggle.compareDocumentPosition(close) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('shows no wrap toggle in the error state', async () => {
+    mock().respondWith('read_text_file', () => Promise.reject(new Error('gone')));
+    mountPane('/tmp/sample.ts');
+    await vi.waitFor(() => expect(byId('file-error')).not.toBeNull());
+    expect(wrapToggle()).toBeNull();
+  });
+
+  it('shows no wrap toggle in the binary state', async () => {
+    mock().respond('read_text_file', { kind: 'binary' });
+    mountPane('/tmp/picture.ts');
+    await vi.waitFor(() => expect(byId('file-binary')).not.toBeNull());
+    expect(wrapToggle()).toBeNull();
+  });
+
+  it('omits the gutter for a file over 5000 lines and keeps the content', async () => {
+    const content = Array.from({ length: 5001 }, (_, index) => `line ${index}`).join('\n');
+    mock().respond('read_text_file', textRead(content));
+    mountPane('/tmp/long.ts');
+    await vi.waitFor(() => expect(codeViewer()).not.toBeNull());
+
+    expect(gutter()).toBeNull();
+    expect(codeEl()!.textContent).toContain('line 5000');
+  });
+
+  it('resets wrap to off when the pane path changes', async () => {
+    mock().respondWith('read_text_file', (args) => {
+      const path = (args as { path: string }).path;
+      return textRead(`content of ${path}\nmore`);
+    });
+    mount(FilePaneHarness, { target: target() });
+    setHarnessPath('/tmp/first.ts');
+    flushSync();
+    await vi.waitFor(() => expect(codeViewer()).not.toBeNull());
+
+    wrapToggle()!.click();
+    flushSync();
+    expect(wrapToggle()!.getAttribute('aria-pressed')).toBe('true');
+
+    setHarnessPath('/tmp/second.ts');
+    flushSync();
+    await vi.waitFor(() => expect(codeEl()?.textContent).toBe('content of /tmp/second.ts\nmore'));
+    expect(wrapToggle()!.getAttribute('aria-pressed')).toBe('false');
+    expect(codeBody()!.classList.contains('wrap')).toBe(false);
   });
 });

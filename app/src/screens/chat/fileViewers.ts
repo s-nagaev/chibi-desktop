@@ -120,3 +120,81 @@ export function viewerForPath(path: string): FileViewer {
   if (CODE_EXTENSIONS.has(ext)) return 'code';
   return 'text';
 }
+
+/**
+ * Extension to highlight.js language id for the code viewer's highlighting.
+ * Only ids registered in `highlight.js/lib/common` are listed: an extension
+ * whose language is not in the common bundle (dart, elixir, zig, ...) maps to
+ * null and the highlight helper falls back to auto-detection on small files.
+ */
+const HLJS_LANGUAGE_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
+  // JS / TS family
+  ['ts', 'typescript'],
+  ['tsx', 'typescript'],
+  ['mts', 'typescript'],
+  ['cts', 'typescript'],
+  ['js', 'javascript'],
+  ['jsx', 'javascript'],
+  ['mjs', 'javascript'],
+  ['cjs', 'javascript'],
+  ['svelte', 'xml'],
+  ['vue', 'xml'],
+  // Other languages
+  ['rs', 'rust'],
+  ['py', 'python'],
+  ['go', 'go'],
+  ['java', 'java'],
+  ['kt', 'kotlin'],
+  ['kts', 'kotlin'],
+  ['c', 'cpp'],
+  ['h', 'cpp'],
+  ['cc', 'cpp'],
+  ['cpp', 'cpp'],
+  ['cxx', 'cpp'],
+  ['hpp', 'cpp'],
+  ['hh', 'cpp'],
+  ['cs', 'csharp'],
+  ['rb', 'ruby'],
+  ['php', 'php'],
+  ['swift', 'swift'],
+  ['m', 'objectivec'],
+  ['mm', 'objectivec'],
+  ['lua', 'lua'],
+  ['pl', 'perl'],
+  ['r', 'r'],
+  // Shell and scripts
+  ['sh', 'bash'],
+  ['bash', 'bash'],
+  ['zsh', 'bash'],
+  ['fish', 'bash'],
+  // Data and markup
+  ['sql', 'sql'],
+  ['json', 'json'],
+  ['jsonc', 'json'],
+  ['yaml', 'yaml'],
+  ['yml', 'yaml'],
+  ['toml', 'ini'],
+  ['ini', 'ini'],
+  ['cfg', 'ini'],
+  ['conf', 'ini'],
+  ['html', 'xml'],
+  ['htm', 'xml'],
+  ['xml', 'xml'],
+  ['css', 'less'],
+  ['less', 'less'],
+  ['scss', 'scss'],
+  ['sass', 'scss'],
+  ['graphql', 'graphql'],
+  ['gql', 'graphql'],
+]);
+
+/**
+ * The highlight.js language id for a file path, by extension, case-insensitive;
+ * null for an empty or unknown extension or a language outside the common
+ * bundle.
+ */
+export function languageForPath(path: string): string | null {
+  const ext = extensionOf(path);
+  if (ext === '') return null;
+  return HLJS_LANGUAGE_BY_EXTENSION.get(ext) ?? null;
+}

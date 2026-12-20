@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { extensionOf, fileNameOf, parentDirectoryOf, viewerForPath } from './fileViewers';
+import {
+  extensionOf,
+  fileNameOf,
+  languageForPath,
+  parentDirectoryOf,
+  viewerForPath,
+} from './fileViewers';
 
 describe('fileViewers path helpers', () => {
   it('extracts the file name from unix and windows paths', () => {
@@ -50,5 +56,34 @@ describe('viewerForPath', () => {
     expect(viewerForPath('/tmp/NOTES.MD')).toBe('md');
     expect(viewerForPath('/tmp/MAIN.TS')).toBe('code');
     expect(viewerForPath('/tmp/README.TXT')).toBe('text');
+  });
+});
+
+describe('languageForPath', () => {
+  it('maps common extensions to hljs language ids', () => {
+    expect(languageForPath('/tmp/main.ts')).toBe('typescript');
+    expect(languageForPath('/tmp/main.tsx')).toBe('typescript');
+    expect(languageForPath('/tmp/lib.rs')).toBe('rust');
+    expect(languageForPath('/tmp/run.sh')).toBe('bash');
+    expect(languageForPath('/tmp/config.yml')).toBe('yaml');
+    expect(languageForPath('/tmp/App.svelte')).toBe('xml');
+    expect(languageForPath('/tmp/readme.json')).toBe('json');
+    expect(languageForPath('/tmp/style.scss')).toBe('scss');
+    expect(languageForPath('/tmp/style.css')).toBe('less');
+    expect(languageForPath('/tmp/style.less')).toBe('less');
+  });
+
+  it('is case-insensitive', () => {
+    expect(languageForPath('/tmp/MAIN.TS')).toBe('typescript');
+    expect(languageForPath('/tmp/Lib.RS')).toBe('rust');
+    expect(languageForPath('/tmp/App.SVELTE')).toBe('xml');
+  });
+
+  it('returns null for unknown, missing and non-common-bundle extensions', () => {
+    expect(languageForPath('/tmp/notes.txt')).toBeNull();
+    expect(languageForPath('/tmp/LICENSE')).toBeNull();
+    expect(languageForPath('/tmp/.bashrc')).toBeNull();
+    expect(languageForPath('/tmp/archive.tar.gz')).toBeNull();
+    expect(languageForPath('/tmp/main.dart')).toBeNull();
   });
 });
