@@ -147,11 +147,11 @@ export class SplitViewStore {
     const insertIndex = insertAt === -1 ? this.panes.length : insertAt + 1;
     const pane = this.createPane();
     this.panes.splice(insertIndex, 0, pane);
-    // Seed the new pane's width at the SAME index as the pane insert so
-    // `widths` stays index-aligned with `panes` (a push would attach the
-    // seed to the last pane and shift every later width).
-    this.widths.splice(insertIndex, 0, this.defaultPaneWidth());
-    this.rebalance();
+    // Keep `widths` index-aligned during the insert (a push would attach the
+    // placeholder to the last pane and shift every later width); the even
+    // redistribution right after overwrites every width anyway.
+    this.widths.splice(insertIndex, 0, PANE_MIN_WIDTH);
+    this.evenRedistribute();
     try {
       await pane.chat.openThread(threadId);
     } catch {
@@ -360,6 +360,27 @@ export class SplitViewStore {
     if (this.availableWidth > 0) return this.availableWidth;
     const windowWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
     return Math.max(windowWidth - SIDEBAR_WIDTH_DEFAULT, PANE_MIN_WIDTH);
+  }
+
+  /**
+   * Even distribution across ALL panes: every open resets the layout to
+   * equal widths, deliberately overriding previously dragged widths. Each
+   * pane gets `floor((usable - (n - 1) * DIVIDER_WIDTH) / n)` px and the
+   * sub-px remainder (0..n-1 px) goes to the first panes, so the panes plus
+   * the dividers fill the strip exactly. When the strip cannot hold n panes
+   * at the floor, every pane pins at `PANE_MIN_WIDTH` (the overflow layout).
+   */
+  private evenRedistribute(): void {
+    const n = this.panes.length;
+    if (n === 0) return;
+    const usable = Math.max(this.usableWidth() - (n - 1) * DIVIDER_WIDTH, 0);
+    if (usable < n * PANE_MIN_WIDTH) {
+      this.widths = this.panes.map(() => PANE_MIN_WIDTH);
+      return;
+    }
+    const base = Math.floor(usable / n);
+    const remainder = usable - base * n;
+    this.widths = this.panes.map((_, i) => base + (i < remainder ? 1 : 0));
   }
 
   /**

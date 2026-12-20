@@ -250,7 +250,7 @@ describe('SplitViewStore widths and sidebar flag', () => {
     expect(store.widths).toEqual(before);
   });
 
-  it('rebalances so every pane keeps its minimum when a third pane opens', async () => {
+  it('gives every pane an equal share when a third pane opens', async () => {
     const store = await blankStore({
       'thread-1': storedThread('thread-1', 'One'),
       'thread-2': storedThread('thread-2', 'Two'),
@@ -258,13 +258,16 @@ describe('SplitViewStore widths and sidebar flag', () => {
     store.setAvailableWidth(1200);
     await store.openInSplit('thread-1');
     await store.openInSplit('thread-2');
-    const widths = store.panes.map((p) => store.getPaneWidth(p.id));
-    expect(widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
-    // The three panes plus both dividers fill the strip with no dead space.
-    expect(widths.reduce((s, w) => s + w, 0)).toBe(1200 - 2 * 6);
+    // The even distribution: three equal shares of the budget left after
+    // the two dividers.
+    const budget = 1200 - 2 * 6;
+    const base = Math.floor(budget / 3);
+    expect(store.widths).toEqual([base, base, budget - 2 * base]);
+    expect(store.widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
+    expect(store.widths.reduce((s, w) => s + w, 0)).toBe(budget);
   });
 
-  it('keeps widths index-aligned on a mid-strip insert: the neighbours shrink, the new pane does not steal a width', async () => {
+  it('keeps widths index-aligned on a mid-strip insert: every pane ends at the same even share', async () => {
     seedThreads({
       'thread-1': storedThread('thread-1', 'One'),
       'thread-2': storedThread('thread-2', 'Two'),
@@ -296,21 +299,88 @@ describe('SplitViewStore widths and sidebar flag', () => {
       'thread-2',
     ]);
     const usable = 2560 - 2 * 6;
+    const base = Math.floor(usable / 3);
     const widths = store.widths;
     expect(widths).toHaveLength(3);
-    // Every pane keeps the floor and the strip is filled exactly.
-    expect(widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
+    // The even distribution: every pane sits at the shared width (the first
+    // panes absorb the sub-px remainder, one px each) and the strip is
+    // filled exactly. The previously dragged widths are gone.
+    expect(widths.every((w) => w === base || w === base + 1)).toBe(true);
+    expect(widths[0]).toBe(base + (usable % 3 > 0 ? 1 : 0));
     expect(widths.reduce((s, w) => s + w, 0)).toBe(usable);
-    // Both pre-existing panes shrink by a comparable (proportional) amount:
-    // the untouched right neighbour does NOT collapse to the floor, and the
-    // new pane does NOT inherit its neighbour's old width.
-    expect(Math.abs(widths[0] - widths[2])).toBeLessThanOrEqual(1);
-    expect(widths[0]).toBeGreaterThan(PANE_MIN_WIDTH);
-    expect(widths[2]).toBeGreaterThan(PANE_MIN_WIDTH);
-    expect(widths[1]).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
-    expect(widths[1]).toBeLessThan(widths[0]);
     // The persisted widths mirror the on-screen pane order.
     expect(persistedData().widths).toEqual(widths);
+  });
+
+  it('opens the second pane with an equal share of the strip', async () => {
+    const store = await blankStore({ 'thread-1': storedThread('thread-1', 'One') });
+    store.setAvailableWidth(1200);
+    await store.openInSplit('thread-1');
+    const budget = 1200 - 6;
+    expect(store.widths).toEqual([Math.floor(budget / 2), budget - Math.floor(budget / 2)]);
+  });
+
+  it('gives equal widths on an end insert regardless of which pane is active', async () => {
+    seedThreads({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+      'thread-3': storedThread('thread-3', 'Three'),
+    });
+    // Right pane active: the new pane lands at the end of the strip.
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        threadIds: ['thread-1', 'thread-2'],
+        activeIndex: 1,
+        widths: [700, 500],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    store.setAvailableWidth(2560);
+    await store.restore();
+    await store.openInSplit('thread-3');
+    expect(store.panes.map((p) => p.chat.threadId)).toEqual([
+      'thread-1',
+      'thread-2',
+      'thread-3',
+    ]);
+    const budget = 2560 - 2 * 6;
+    const base = Math.floor(budget / 3);
+    expect(store.widths.every((w) => w === base || w === base + 1)).toBe(true);
+    expect(store.widths.reduce((s, w) => s + w, 0)).toBe(budget);
+  });
+
+  it('overrides dragged widths with the even distribution on the next open', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    store.setAvailableWidth(1200);
+    await store.openInSplit('thread-1');
+    const [left] = store.panes;
+    store.moveDivider(left.id, -100);
+    expect(store.widths).toEqual([497, 697]);
+
+    // The next open resets the layout to equal widths, discarding the drag.
+    await store.openInSplit('thread-2');
+    const budget = 1200 - 2 * 6;
+    const base = Math.floor(budget / 3);
+    expect(store.widths).toEqual([base, base, budget - 2 * base]);
+  });
+
+  it('pins every pane at the floor when an open cannot fit them', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    store.setAvailableWidth(700);
+    await store.openInSplit('thread-1');
+    // Two panes still fit: 700 - 6 >= 2 * PANE_MIN_WIDTH.
+    expect(store.widths).toEqual([347, 347]);
+    await store.openInSplit('thread-2');
+    // Three panes do not: every pane pins at the floor.
+    expect(store.widths).toEqual([PANE_MIN_WIDTH, PANE_MIN_WIDTH, PANE_MIN_WIDTH]);
   });
 
   it('refills the strip when a pane closes and lets the last survivor take it all', async () => {
