@@ -459,6 +459,16 @@
         </div>
       {/if}
       <Composer {chat} {advertised} models={chat.models} disabled={!active} />
+      {#if !active}
+        <!-- Browsers do not dispatch pointer events from disabled form
+             controls (and none bubble from them), so a click landing on the
+             read-only composer, the pane's largest target, would never reach
+             the section and never activate the pane. This transparent layer
+             sits above the disabled controls while the pane is inactive and
+             restores the click flow (mockup: clicking anywhere in the pane
+             activates it). It disappears the moment the pane is active. -->
+        <div class="activate-hit" data-testid="pane-activate-overlay" aria-hidden="true"></div>
+      {/if}
     </div>
   </div>
 </section>
@@ -664,9 +674,20 @@
   }
 
   .composer-wrap {
+    position: relative;
     flex: none;
     padding: 0 var(--sp-5) var(--sp-4);
     background: linear-gradient(to top, var(--bg-app) 78%, transparent);
+  }
+
+  /* The inactive pane's click-through layer over the read-only composer:
+     pointer events swallowed by the disabled controls land here instead and
+     bubble to the section's activation handler. */
+  .pane.readonly .activate-hit {
+    position: absolute;
+    inset: 0;
+    z-index: 10;
+    cursor: default;
   }
 
   .activity-line {

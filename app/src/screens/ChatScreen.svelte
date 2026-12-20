@@ -114,9 +114,11 @@
     };
     document.addEventListener('pointermove', move);
     document.addEventListener('pointerup', stop);
+    document.addEventListener('pointercancel', stop);
     return () => {
       document.removeEventListener('pointermove', move);
       document.removeEventListener('pointerup', stop);
+      document.removeEventListener('pointercancel', stop);
     };
   });
 
@@ -155,15 +157,18 @@
     <div class="panes" data-testid="split-panes">
       {#each splitView.panes as pane, i (pane.id)}
         {#if i > 0}
-          <!-- Thin col-resize divider; dragging writes the left pane's
-               flex-basis through the store (clamped + persisted). -->
+          <!-- Thin col-resize divider between pane i-1 and pane i. Dragging
+               writes the LEFT pane's (i-1) flex-basis through the store
+               (clamped + persisted): the divider's position is the sum of the
+               widths left of it, so moving widths[i-1] is what moves the
+               handle under the pointer. -->
           <div
             class="split-handle"
-            class:dragging={draggingPane && dragPaneId === pane.id}
+            class:dragging={draggingPane && dragPaneId === splitView.panes[i - 1].id}
             role="separator"
             aria-orientation="vertical"
             aria-label="Resize panes"
-            onpointerdown={(event) => startPaneDrag(pane.id, event)}
+            onpointerdown={(event) => startPaneDrag(splitView.panes[i - 1].id, event)}
             oncontextmenu={(event) => event.preventDefault()}
             data-testid="pane-divider"
           >

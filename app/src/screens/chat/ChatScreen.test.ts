@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
 import { lightbox } from './lightbox.svelte';
-import { SPLIT_VIEW_STORAGE_KEY } from './splitView.svelte';
+import { SPLIT_VIEW_STORAGE_KEY, PANE_MIN_WIDTH, splitView } from './splitView.svelte';
 import { transport } from '../../transport';
 import { playback } from '../../stores/playback.svelte';
 import type { MockTransport } from '../../transport/mock';
@@ -3065,5 +3065,151 @@ describe('Composer model refresh button', () => {
       playback.stop();
       unmount(instance);
     }
+  });
+});
+
+describe('ChatScreen split view: divider drag and pane activation', () => {
+  function panes(): HTMLElement[] {
+    return [...document.body.querySelectorAll('[data-testid="chat-pane"]')] as HTMLElement[];
+  }
+
+  function dividers(): HTMLElement[] {
+    return [...document.body.querySelectorAll('[data-testid="pane-divider"]')] as HTMLElement[];
+  }
+
+  /** The pane's inline flex shorthand, e.g. "0 0 756px" or "1 1 0". */
+  function flex(el: HTMLElement): string {
+    return el.style.flex;
+  }
+
+  /**
+   * True when the pane flexes into leftover space (`flex: 1 1 0`; jsdom
+   * serializes the basis as `0px`).
+   */
+  function flexes(el: HTMLElement): boolean {
+    return el.style.flex.replace(/px$/, '') === '1 1 0';
+  }
+
+  /** The fixed pixel basis of a `0 0 <n>px` pane. */
+  function basis(el: HTMLElement): number {
+    const match = flex(el).match(/^0 0 (\d+)px$/);
+    if (match === null) throw new Error(`not a fixed-basis pane: "${flex(el)}"`);
+    return Number(match[1]);
+  }
+
+  /**
+   * Pointer drag on a divider: pointerdown at startX, pointermove to endX,
+   * pointerup. Mirrors the sidebar-handle drag pattern (jsdom has no
+   * PointerEvent constructor; a MouseEvent with a pointer type reaches the
+   * same listener).
+   */
+  function dragDivider(handle: HTMLElement, startX: number, endX: number): void {
+    handle.dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: startX, bubbles: true }));
+    flushSync();
+    document.dispatchEvent(new MouseEvent('pointermove', { clientX: endX, bubbles: true }));
+    flushSync();
+    document.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    flushSync();
+  }
+
+  /** Mount the shell, then open `count` panes total through the store. */
+  async function mountWithPanes(count: 2 | 3) {
+    seed();
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        return {
+          id,
+          title: `Pane ${id}`,
+          messages: [{ id: 'm1', role: 'user', content: 'question' }],
+          lastModel: null,
+        };
+      })
+      .respond('get_cwd', undefined);
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    for (let n = 2; n <= count; n++) {
+      const result = await splitView.openInSplit(`t-pane-${n}`);
+      expect(result.ok).toBe(true);
+      flushSync();
+    }
+    return instance;
+  }
+
+  it('drags the divider to resize the pane on its left', async () => {
+    const instance = await mountWithPanes(2);
+    const left = panes()[0];
+    const before = basis(left);
+
+    // The single divider sits between the panes: dragging it left by 40px
+    // narrows the pane on its LEFT by 40 (not the flexing last pane).
+    dragDivider(dividers()[0], 500, 460);
+    expect(flex(left)).toBe(`0 0 ${before - 40}px`);
+    // The last pane keeps flexing into the leftover space.
+    expect(flexes(panes()[1])).toBe(true);
+
+    unmount(instance);
+  });
+
+  it('clamps a divider drag at the minimum pane width', async () => {
+    const instance = await mountWithPanes(2);
+
+    // A huge negative delta must stop at the store's PANE_MIN_WIDTH floor,
+    // never collapse the pane to zero or write a negative basis.
+    dragDivider(dividers()[0], 500, -1500);
+    expect(flex(panes()[0])).toBe(`0 0 ${PANE_MIN_WIDTH}px`);
+
+    unmount(instance);
+  });
+
+  it('moves both three-pane dividers with their left neighbour and keeps the last pane flexing', async () => {
+    const instance = await mountWithPanes(3);
+    const [p0, p1, p2] = panes();
+    const w0 = basis(p0);
+    const w1 = basis(p1);
+    expect(flexes(p2)).toBe(true);
+
+    // Divider 0 (between p0 and p1) resizes p0; p1 is untouched.
+    dragDivider(dividers()[0], 500, 560);
+    expect(flex(p0)).toBe(`0 0 ${w0 + 60}px`);
+    expect(flex(p1)).toBe(`0 0 ${w1}px`);
+
+    // Divider 1 (between p1 and p2) resizes p1 (a -60 delta would clamp at
+    // the 320 floor here, so the drag widens instead); p2 stays flexing.
+    dragDivider(dividers()[1], 900, 960);
+    expect(flex(p1)).toBe(`0 0 ${w1 + 60}px`);
+    expect(flexes(p2)).toBe(true);
+
+    unmount(instance);
+  });
+
+  it('activates an inactive pane through the overlay above its disabled composer', async () => {
+    const instance = await mountWithPanes(2);
+    // openInSplit activated the new pane, so pane 0 is the inactive one.
+    const inactive = panes()[0];
+    expect(inactive.getAttribute('data-pane-active')).toBe('false');
+    expect(
+      (inactive.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement).disabled,
+    ).toBe(true);
+    // The active pane has no hit layer.
+    expect(panes()[1].querySelector('[data-testid="pane-activate-overlay"]')).toBeNull();
+
+    // A disabled textarea swallows pointer events in real browsers; the
+    // overlay is the click target that must reach the activation handler.
+    const overlay = inactive.querySelector(
+      '[data-testid="pane-activate-overlay"]',
+    ) as HTMLElement;
+    expect(overlay).not.toBeNull();
+    overlay.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    flushSync();
+
+    expect(inactive.getAttribute('data-pane-active')).toBe('true');
+    // The overlay is gone and the composer is live again.
+    expect(inactive.querySelector('[data-testid="pane-activate-overlay"]')).toBeNull();
+    expect(
+      (inactive.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement).disabled,
+    ).toBe(false);
+
+    unmount(instance);
   });
 });
