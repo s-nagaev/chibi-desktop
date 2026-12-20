@@ -16,6 +16,7 @@
   import { asCmdError } from '../../transport/types';
   import { formatBytes } from './attachments';
   import CodeViewer from './CodeViewer.svelte';
+  import MarkdownViewer from './MarkdownViewer.svelte';
   import TextViewer from './TextViewer.svelte';
   import { fileNameOf, parentDirectoryOf, viewerForPath } from './fileViewers';
   import { splitView } from './splitView.svelte';
@@ -151,12 +152,6 @@
   );
 </script>
 
-{#snippet plainText(body: string)}
-  <!-- Plain pre body for the markdown viewer until task 5 swaps the markdown
-       renderer in behind the registry dispatch below. -->
-  <pre class="file-pre" data-testid="file-content">{body}</pre>
-{/snippet}
-
 <!-- Clicking or focusing anywhere in the pane activates it (same pattern as
      ChatPane). -->
 <section
@@ -254,7 +249,7 @@
         {/if}
         <div class="file-view" data-testid="file-view" data-viewer={viewer}>
           {#if viewer === 'md'}
-            {@render plainText(content)}
+            <MarkdownViewer {content} />
           {:else if viewer === 'code'}
             <CodeViewer {content} path={pane.path} wrap={codeWrap} />
           {:else}
@@ -434,22 +429,10 @@
     font-family: var(--font-mono);
   }
 
-  /* ---- plain viewer body ---- */
+  /* ---- viewer body ---- */
 
   .file-view {
     min-height: 0;
-  }
-
-  .file-pre {
-    margin: 0;
-    padding: var(--sp-4) var(--sp-5) var(--sp-7);
-    font-family: var(--font-mono);
-    font-size: var(--fs-sm);
-    line-height: 1.65;
-    color: var(--text-secondary);
-    white-space: pre;
-    tab-size: 2;
-    overflow-x: auto;
   }
 
   /* ---- loading / error / binary states ---- */

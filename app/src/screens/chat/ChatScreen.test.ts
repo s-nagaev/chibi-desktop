@@ -3929,7 +3929,7 @@ describe('ChatScreen split view: file panes', () => {
   it('reads the file through read_text_file and renders the content', async () => {
     const instance = await mountWithFilePane();
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-testid="file-content"]')?.textContent).toBe(
+      expect(document.body.querySelector('[data-testid="md-viewer"]')?.textContent).toContain(
         'hello from the file',
       );
     });

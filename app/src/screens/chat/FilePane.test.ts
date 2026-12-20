@@ -309,15 +309,42 @@ describe('FilePane code and text viewers', () => {
     expect(textViewer()!.innerHTML).not.toContain('<span');
   });
 
-  it('keeps the md viewer on the plain pre body without a wrap toggle', async () => {
-    mock().respond('read_text_file', textRead('# Heading'));
+  it('renders an md file with the markdown viewer and no wrap toggle', async () => {
+    mock().respond('read_text_file', textRead('# Heading\n\n- one\n- two'));
     mountPane('/tmp/notes.md');
-    await vi.waitFor(() => expect(byId('file-content')).not.toBeNull());
+    await vi.waitFor(() => expect(byId('md-viewer')).not.toBeNull());
 
-    expect(byId('file-content')!.textContent).toBe('# Heading');
+    const viewer = byId('md-viewer')!;
+    const body = viewer.querySelector('.md')!;
+    expect(body.querySelector('h1')?.textContent).toBe('Heading');
+    expect([...body.querySelectorAll('li')].map((li) => li.textContent)).toEqual(['one', 'two']);
+    // Real markup, not the raw source in a plain pre body.
+    expect(viewer.querySelector('pre')).toBeNull();
+    expect(byId('file-content')).toBeNull();
     expect(wrapToggle()).toBeNull();
     expect(codeViewer()).toBeNull();
     expect(textViewer()).toBeNull();
+  });
+
+  it('renders an md table inside the shared table wrapper', async () => {
+    mock().respond('read_text_file', textRead('| a | b |\n| --- | --- |\n| 1 | 2 |'));
+    mountPane('/tmp/readme.md');
+    await vi.waitFor(() => expect(byId('md-viewer')).not.toBeNull());
+
+    expect(byId('md-viewer')!.querySelector('.table-wrap table')).not.toBeNull();
+  });
+
+  it('copies a fenced block of an md file through the delegated handler', async () => {
+    mock().respond('read_text_file', textRead('```bash\necho "$HOME"\n```'));
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    mountPane('/tmp/notes.md');
+    await vi.waitFor(() => expect(byId('md-viewer')).not.toBeNull());
+
+    const button = byId('md-viewer')!.querySelector('.code-copy') as HTMLButtonElement;
+    button.click();
+    expect(writeText).toHaveBeenCalledWith('echo "$HOME"\n');
+    expect(button.textContent).toBe('Copied');
   });
 
   it('toggles wrap on the code body and reflects it in aria-pressed', async () => {

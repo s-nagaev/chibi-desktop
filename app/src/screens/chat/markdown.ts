@@ -114,8 +114,12 @@ const md = createRenderer(false);
 /** User pipeline: chat input, `breaks: true` so a lone newline stays visible. */
 const mdUser = createRenderer(true);
 
-/** First token of a fence info string, lowercased (`rust`, `js`, `bash`). */
-function languageOf(info: string): string {
+/**
+ * First token of a fence info string, lowercased (`rust`, `js`, `bash`).
+ * Shared with the file-pane pipeline (`fileMarkdown.ts`), which installs the
+ * same fence rule on its own instance.
+ */
+export function languageOf(info: string): string {
   const [first = ''] = info.trim().split(/\s+/);
   return first.toLowerCase();
 }
@@ -135,8 +139,11 @@ function highlight(code: string, lang: string): string {
  * One fenced block: a header with the language and a copy button, then the
  * highlighted body. The button carries the raw source in `data-code` so the
  * bubble can stay a single sanitised HTML island and still copy code.
+ *
+ * Exported because the file-pane pipeline renders the same block markup; a
+ * second copy of this string would drift from the `.code-head` styles.
  */
-function renderCodeBlock(code: string, lang: string): string {
+export function renderCodeBlock(code: string, lang: string): string {
   const label = lang || PLAIN_TEXT;
   return (
     '<div class="code-head">' +
@@ -167,8 +174,11 @@ function decodeCode(payload: string): string {
  * (`renderCodeBlock`) is a `<button>`, so forbidding the tag would break it.
  * A message-authored `<button>` is inert anyway — event handlers are stripped
  * and `form` is forbidden, so there is nothing to submit or trigger.
+ *
+ * Exported as the shared denylist: `fileMarkdown.ts` uses the same list minus
+ * `img`, which a document viewer has to allow.
  */
-const FORBIDDEN_TAGS = [
+export const FORBIDDEN_TAGS = [
   'script',
   'iframe',
   'object',
@@ -188,8 +198,10 @@ const FORBIDDEN_TAGS = [
  * attributes (`on*`) never appear here because DOMPurify's default html
  * allowlist does not permit any of them (see the `onclick` test); `srcdoc`
  * is denied explicitly as the iframe inline-document escape hatch.
+ *
+ * Exported as the shared denylist for both pipelines.
  */
-const FORBIDDEN_ATTRS = ['srcdoc'];
+export const FORBIDDEN_ATTRS = ['srcdoc'];
 
 /**
  * Final pipeline stage: drops anything a message has no business carrying
