@@ -346,8 +346,25 @@ export interface WindowPrefs {
   maximized: boolean;
 }
 
-/** The six themes of the app store (`THEMES` in app_settings.rs). */
-export const THEMES = ['claude', 'light', 'tokyo-night', 'github-dark', 'dracula', 'monokai'] as const;
+/** The sixteen themes of the app store (`THEMES` in app_settings.rs). */
+export const THEMES = [
+  'claude',
+  'light',
+  'tokyo-night',
+  'github-dark',
+  'dracula',
+  'monokai',
+  'catppuccin-mocha',
+  'catppuccin-latte',
+  'rose-pine',
+  'rose-pine-dawn',
+  'kanagawa',
+  'nord',
+  'gruvbox',
+  'everforest',
+  'vesper',
+  'solarized-light',
+] as const;
 export type ThemeId = (typeof THEMES)[number];
 export const DEFAULT_THEME: ThemeId = 'claude';
 
