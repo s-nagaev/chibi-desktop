@@ -264,6 +264,55 @@ describe('SplitViewStore widths and sidebar flag', () => {
     expect(widths.reduce((s, w) => s + w, 0)).toBe(1200 - 2 * 6);
   });
 
+  it('keeps widths index-aligned on a mid-strip insert: the neighbours shrink, the new pane does not steal a width', async () => {
+    seedThreads({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+      'thread-3': storedThread('thread-3', 'Three'),
+    });
+    // Two panes at equal, wide shares with the LEFT pane active.
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        threadIds: ['thread-1', 'thread-2'],
+        activeIndex: 0,
+        widths: [1277, 1277],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    store.setAvailableWidth(2560);
+    await store.restore();
+    expect(store.panes.map((p) => p.chat.threadId)).toEqual(['thread-1', 'thread-2']);
+    expect(store.activePane?.chat.threadId).toBe('thread-1');
+    expect(store.widths[0]).toBe(store.widths[1]);
+
+    // Open the third thread from the left pane: the new pane lands in the
+    // middle of the strip.
+    await store.openInSplit('thread-3');
+    expect(store.panes.map((p) => p.chat.threadId)).toEqual([
+      'thread-1',
+      'thread-3',
+      'thread-2',
+    ]);
+    const usable = 2560 - 2 * 6;
+    const widths = store.widths;
+    expect(widths).toHaveLength(3);
+    // Every pane keeps the floor and the strip is filled exactly.
+    expect(widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
+    expect(widths.reduce((s, w) => s + w, 0)).toBe(usable);
+    // Both pre-existing panes shrink by a comparable (proportional) amount:
+    // the untouched right neighbour does NOT collapse to the floor, and the
+    // new pane does NOT inherit its neighbour's old width.
+    expect(Math.abs(widths[0] - widths[2])).toBeLessThanOrEqual(1);
+    expect(widths[0]).toBeGreaterThan(PANE_MIN_WIDTH);
+    expect(widths[2]).toBeGreaterThan(PANE_MIN_WIDTH);
+    expect(widths[1]).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
+    expect(widths[1]).toBeLessThan(widths[0]);
+    // The persisted widths mirror the on-screen pane order.
+    expect(persistedData().widths).toEqual(widths);
+  });
+
   it('refills the strip when a pane closes and lets the last survivor take it all', async () => {
     const store = await blankStore({
       'thread-1': storedThread('thread-1', 'One'),

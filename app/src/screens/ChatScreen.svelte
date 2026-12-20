@@ -18,6 +18,7 @@
   import { lightbox } from './chat/lightbox.svelte';
   import { parseLightboxDeepLink, parseLightboxThread } from './chat/media';
   import type { ChatMessage, ChatState } from './chat/state.svelte';
+  import { untrack } from 'svelte';
 
   // Restore the persisted layout at shell construction, synchronously up to
   // the store's first await (blank panes need none), so the first paint
@@ -136,7 +137,11 @@
     const el = panesEl;
     if (!el) return;
     const report = (): void => {
-      if (el.clientWidth > 0) splitView.setAvailableWidth(el.clientWidth);
+      // `setAvailableWidth` rebalances (reads pane/width state): report
+      // outside the tracked path so this effect subscribes only to the
+      // container, never to the widths it feeds.
+      const width = el.clientWidth;
+      if (width > 0) untrack(() => splitView.setAvailableWidth(width));
     };
     report();
     if (typeof ResizeObserver === 'undefined') {

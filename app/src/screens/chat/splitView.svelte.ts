@@ -144,12 +144,13 @@ export class SplitViewStore {
     }
     if (this.panes.length >= MAX_PANES) return { ok: false, reason: 'limit' };
     const insertAt = this.panes.findIndex((p) => p.id === this.activePaneId);
+    const insertIndex = insertAt === -1 ? this.panes.length : insertAt + 1;
     const pane = this.createPane();
-    this.panes.splice(insertAt === -1 ? this.panes.length : insertAt + 1, 0, pane);
-    this.ensureWidths();
-    // The new pane takes at least its minimum; the existing panes shrink
-    // proportionally (a mid-strip insert squeezes its right neighbour
-    // through the same proportional pass).
+    this.panes.splice(insertIndex, 0, pane);
+    // Seed the new pane's width at the SAME index as the pane insert so
+    // `widths` stays index-aligned with `panes` (a push would attach the
+    // seed to the last pane and shift every later width).
+    this.widths.splice(insertIndex, 0, this.defaultPaneWidth());
     this.rebalance();
     try {
       await pane.chat.openThread(threadId);
@@ -344,10 +345,13 @@ export class SplitViewStore {
     this.widths.length = this.panes.length;
   }
 
-  /** Equal-split default: the window width minus the sidebar, shared evenly. */
+  /**
+   * Equal-split seed width: the known strip width (the shell-reported
+   * container width when set, the window-based fallback before that),
+   * shared evenly.
+   */
   private defaultPaneWidth(): number {
-    const windowWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const usable = Math.max(windowWidth - SIDEBAR_WIDTH_DEFAULT, PANE_MIN_WIDTH);
+    const usable = Math.max(this.usableWidth(), PANE_MIN_WIDTH);
     return clampPaneWidth(Math.floor(usable / Math.max(this.panes.length, 1)));
   }
 
