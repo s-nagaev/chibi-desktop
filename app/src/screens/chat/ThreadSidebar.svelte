@@ -775,6 +775,18 @@
     >
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="6" cy="6" r="4" stroke="currentColor" stroke-width="1.6"/><path d="M9.2 9.2 12 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
     </button>
+    <!-- Hide the sidebar (plan task 4): the store owns the flag and its
+         persistence; the shell stops rendering this component when it is set. -->
+    <button
+      type="button"
+      class="collapse-btn"
+      title="Hide sidebar"
+      aria-label="Hide sidebar"
+      onclick={() => splitView.setSidebarCollapsed(true)}
+      data-testid="sidebar-collapse"
+    >
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M2.5 2.5v9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M11.5 3.5 8 7l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
   </div>
 
   <nav class="thread-scroll" data-testid="thread-scroll" oncontextmenu={openBackgroundMenu}>
@@ -1403,7 +1415,10 @@
     background: var(--accent-dim);
   }
 
-  .search-btn {
+  /* Icon buttons of the header row (search, hide sidebar): identical size
+     and hover treatment, so the row's layout never shifts. */
+  .search-btn,
+  .collapse-btn {
     flex: none;
     display: flex;
     align-items: center;
@@ -1414,7 +1429,8 @@
     color: var(--text-secondary);
   }
 
-  .search-btn:hover {
+  .search-btn:hover,
+  .collapse-btn:hover {
     border-color: var(--accent);
     color: var(--accent-text);
     background: var(--accent-dim);

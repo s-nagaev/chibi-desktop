@@ -2,6 +2,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
+import chatPaneSource from './ChatPane.svelte?raw';
 import { lightbox } from './lightbox.svelte';
 import { SPLIT_VIEW_STORAGE_KEY, PANE_MIN_WIDTH, splitView } from './splitView.svelte';
 import { transport } from '../../transport';
@@ -3209,6 +3210,119 @@ describe('ChatScreen split view: divider drag and pane activation', () => {
     expect(
       (inactive.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement).disabled,
     ).toBe(false);
+
+    unmount(instance);
+  });
+});
+
+describe('ChatScreen sidebar collapse', () => {
+  function sidebar(): Element | null {
+    return document.body.querySelector('aside.sidebar');
+  }
+
+  function restoreButton(): HTMLButtonElement | null {
+    return document.body.querySelector(
+      '[data-testid="sidebar-restore"]',
+    ) as HTMLButtonElement | null;
+  }
+
+  function collapseButton(): HTMLButtonElement {
+    return document.body.querySelector(
+      '[data-testid="sidebar-collapse"]',
+    ) as HTMLButtonElement;
+  }
+
+  /** Mount the shell, then open `count` panes total through the store. */
+  async function mountWithPanes(count: 1 | 2) {
+    seed();
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        return {
+          id,
+          title: `Pane ${id}`,
+          messages: [{ id: 'm1', role: 'user', content: 'question' }],
+          lastModel: null,
+        };
+      })
+      .respond('get_cwd', undefined);
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    for (let n = 2; n <= count; n++) {
+      const result = await splitView.openInSplit(`t-pane-${n}`);
+      expect(result.ok).toBe(true);
+      flushSync();
+    }
+    return instance;
+  }
+
+  it('hides the sidebar on the collapse button and restores it from the pane topbar', async () => {
+    const instance = await mountWithPanes(1);
+    expect(sidebar()).not.toBeNull();
+    expect(restoreButton()).toBeNull();
+
+    collapseButton().click();
+    flushSync();
+
+    // The sidebar (and its resize handle) leave the DOM entirely; the pane
+    // area inherits the freed width.
+    expect(sidebar()).toBeNull();
+    expect(document.body.querySelector('[data-testid="sidebar-resize-handle"]')).toBeNull();
+    const restore = restoreButton();
+    expect(restore).not.toBeNull();
+    // The restore button sits inside the pane topbar's title group, in flow
+    // before the title (the approved mockup fix, never position: fixed).
+    const group = restore!.closest('.topbar-group');
+    expect(group?.querySelector('[data-testid="thread-title"]')).not.toBeNull();
+    expect(group?.firstElementChild).toBe(restore);
+
+    // Restoring brings the sidebar back and removes the button.
+    restore!.click();
+    flushSync();
+    expect(sidebar()).not.toBeNull();
+    expect(restoreButton()).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('shows the restore button only in the leftmost pane', async () => {
+    const instance = await mountWithPanes(2);
+    collapseButton().click();
+    flushSync();
+
+    expect(sidebar()).toBeNull();
+    const panes = [...document.body.querySelectorAll('[data-testid="chat-pane"]')];
+    expect(panes.length).toBe(2);
+    expect(panes[0].querySelector('[data-testid="sidebar-restore"]')).not.toBeNull();
+    expect(panes[1].querySelector('[data-testid="sidebar-restore"]')).toBeNull();
+
+    // With the sidebar visible again, no pane carries the button.
+    restoreButton()!.click();
+    flushSync();
+    expect(document.body.querySelectorAll('[data-testid="sidebar-restore"]').length).toBe(0);
+
+    unmount(instance);
+  });
+
+  it('keeps the title in flow after the restore button, never overlaid', async () => {
+    const instance = await mountWithPanes(1);
+    collapseButton().click();
+    flushSync();
+
+    const restore = restoreButton()!;
+    const title = document.body.querySelector('[data-testid="thread-title"]') as HTMLElement;
+    expect(title).not.toBeNull();
+    // DOM order pins the flow position: the title follows the button inside
+    // the same group, so the button pushes it right and cannot cover it.
+    expect(
+      restore.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Source-level guard: the restore button's rule introduces no fixed or
+    // absolute positioning (jsdom applies no stylesheet, so read the source).
+    const block = chatPaneSource.match(/\.pane-restore\s*\{([^}]*)\}/);
+    expect(block).not.toBeNull();
+    expect(block![1]).not.toMatch(/position:\s*(fixed|absolute)/);
 
     unmount(instance);
   });

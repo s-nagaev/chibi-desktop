@@ -33,6 +33,8 @@
     active,
     canClose,
     width = null,
+    restoreSidebar,
+    onRestoreSidebar,
     onActivate,
     onClose,
     onHideRequest,
@@ -48,6 +50,10 @@
      * overflows the window).
      */
     width?: number | null;
+    /** The leftmost pane hosts the sidebar restore button while it is hidden. */
+    restoreSidebar: boolean;
+    /** Show the sidebar again (the restore button's click). */
+    onRestoreSidebar: () => void;
     onActivate: () => void;
     onClose: () => void;
     /** Ask the shell to confirm hiding the message (shell-owned dialog). */
@@ -363,6 +369,21 @@
   <div class="main">
     <header class="topbar">
       <div class="topbar-group">
+        <!-- Sidebar restore (approved mockup fix): an in-flow member of the
+             title group, before the title, so it pushes the title right and
+             can never sit on top of it. No fixed or absolute positioning. -->
+        {#if restoreSidebar}
+          <button
+            type="button"
+            class="pane-restore"
+            title="Show sidebar"
+            aria-label="Show sidebar"
+            onclick={onRestoreSidebar}
+            data-testid="sidebar-restore"
+          >
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M9.5 2.5v7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M3.5 2.5 7 6 3.5 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        {/if}
         <h1 data-testid="thread-title">{chat.title}</h1>
         {#if chat.cwd}
           <span class="chip" title="Working directory sent with every request">
@@ -588,6 +609,25 @@
   }
 
   .pane-close:hover {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  /* Sidebar restore button (plan task 4): same weight as the pane close
+     button. It stays a plain in-flow flex member of the title group, so it
+     pushes the title right instead of overlaying it. */
+  .pane-restore {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    flex: none;
+    border-radius: var(--r-sm);
+    color: var(--text-faint);
+    line-height: 0;
+  }
+
+  .pane-restore:hover {
     background: var(--bg-elevated);
     color: var(--text-primary);
   }

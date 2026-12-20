@@ -144,7 +144,7 @@
 </script>
 
 <div class="chat" data-testid="chat-screen">
-  {#if activeChat}
+  {#if activeChat && !splitView.sidebarCollapsed}
     <ThreadSidebar chat={activeChat} />
   {/if}
 
@@ -180,6 +180,8 @@
           active={pane.id === splitView.activePaneId}
           canClose={splitView.panes.length > 1}
           width={i < splitView.panes.length - 1 ? splitView.getPaneWidth(pane.id) : null}
+          restoreSidebar={splitView.sidebarCollapsed && i === 0}
+          onRestoreSidebar={() => splitView.setSidebarCollapsed(false)}
           onActivate={() => splitView.setActivePane(pane.id)}
           onClose={() => splitView.closePane(pane.id)}
           onHideRequest={(message) => (hideCandidate = { chat: pane.chat, message })}
