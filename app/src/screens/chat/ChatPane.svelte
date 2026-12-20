@@ -32,7 +32,7 @@
     chat,
     active,
     canClose,
-    width = null,
+    width,
     restoreSidebar,
     onRestoreSidebar,
     onActivate,
@@ -44,12 +44,8 @@
     active: boolean;
     /** The close button shows only while more than one pane is open. */
     canClose: boolean;
-    /**
-     * Fixed flex-basis in px; `null` lets the pane flex into the leftover
-     * space (the shell gives this to the last pane so the strip never
-     * overflows the window).
-     */
-    width?: number | null;
+    /** Fixed px width the store rebalanced for this pane (always >= its floor). */
+    width: number;
     /** The leftmost pane hosts the sidebar restore button while it is hidden. */
     restoreSidebar: boolean;
     /** Show the sidebar again (the restore button's click). */
@@ -362,7 +358,7 @@
   aria-label="Chat pane"
   data-testid="chat-pane"
   data-pane-active={active}
-  style="flex: {width === null ? '1 1 0' : `0 0 ${width}px`};"
+  style="flex: 0 0 {width}px;"
   onpointerdown={onActivate}
   onfocusin={onActivate}
 >
@@ -521,9 +517,8 @@
 {/if}
 
 <style>
-  /* The pane strip member: a fixed flex-basis when the shell passes a width,
-     otherwise the leftover space (the last pane always flexes, so the strip
-     never overflows the window). */
+  /* The pane strip member: a fixed flex-basis the store rebalanced so the
+     panes plus the dividers fill the strip exactly. */
   .pane {
     display: flex;
     flex-direction: column;

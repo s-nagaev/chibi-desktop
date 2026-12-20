@@ -1019,8 +1019,8 @@
     style="left: {menuX}px; top: {menuY}px;"
   >
     {#if moveFor === null}
-      <!-- Split view entry (plan task 3, approved mockup): first item,
-           accented, with the NEW badge and a separator below it. -->
+      <!-- Split view entry (plan task 3, owner follow-up): first item,
+           accented, with a separator below it. -->
       <button
         type="button"
         class="ctx-item is-new"
@@ -1029,7 +1029,6 @@
         data-testid="thread-split-action"
       >
         Open in split view
-        <span class="badge-new">NEW</span>
       </button>
       <div class="ctx-sep" role="separator"></div>
       <button
@@ -1722,8 +1721,8 @@
     color: var(--text-primary);
   }
 
-  /* "Open in split view" (plan task 3, approved mockup): accented entry with
-     the NEW badge, set off from the older items by a separator. */
+  /* "Open in split view" (plan task 3): accented entry, set off from the
+     older items by a separator. */
   .ctx-item.is-new {
     display: flex;
     align-items: center;
@@ -1735,18 +1734,6 @@
 
   .ctx-item.is-new:hover {
     background: var(--accent-ring);
-    color: var(--accent-text);
-  }
-
-  .ctx-item .badge-new {
-    margin-left: auto;
-    padding: 1px 5px;
-    border: 1px solid var(--accent-ring);
-    border-radius: var(--r-full);
-    font-family: var(--font-mono);
-    font-size: 9px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
     color: var(--accent-text);
   }
 

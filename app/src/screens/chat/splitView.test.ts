@@ -201,18 +201,115 @@ describe('SplitViewStore pane lifecycle', () => {
 });
 
 describe('SplitViewStore widths and sidebar flag', () => {
-  it('clamps widths to the floor and persists them', async () => {
-    const store = await blankStore();
-    const pane = store.panes[0];
-    expect(store.getPaneWidth(pane.id)).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
+  it('transfers width between neighbouring panes on divider move and clamps at the floor', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    store.setAvailableWidth(1200);
+    await store.openInSplit('thread-1');
+    const [left, right] = store.panes;
+    // The rebalanced pair plus the divider fills the strip exactly.
+    expect(store.getPaneWidth(left.id) + store.getPaneWidth(right.id)).toBe(1200 - 6);
+    expect(store.getPaneWidth(left.id)).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
+    expect(store.getPaneWidth(right.id)).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
 
-    store.setPaneWidth(pane.id, 40);
-    expect(store.getPaneWidth(pane.id)).toBe(PANE_MIN_WIDTH);
-    store.setPaneWidth(pane.id, 640);
-    expect(store.getPaneWidth(pane.id)).toBe(640);
-    expect(persistedData().widths[0]).toBe(640);
-    store.setPaneWidth('unknown-id', 500);
-    expect(persistedData().widths[0]).toBe(640);
+    // A delta the right pane can absorb moves it 1:1 (left +, right -).
+    const leftBefore = store.getPaneWidth(left.id);
+    const rightBefore = store.getPaneWidth(right.id);
+    store.moveDivider(left.id, -40);
+    expect(store.getPaneWidth(left.id)).toBe(leftBefore - 40);
+    expect(store.getPaneWidth(right.id)).toBe(rightBefore + 40);
+    expect(persistedData().widths).toEqual([leftBefore - 40, rightBefore + 40]);
+
+    // Widening clamps when the right pane reaches the floor; the pair total
+    // never changes.
+    store.moveDivider(left.id, 10_000);
+    expect(store.getPaneWidth(left.id)).toBe(1200 - 6 - PANE_MIN_WIDTH);
+    expect(store.getPaneWidth(right.id)).toBe(PANE_MIN_WIDTH);
+
+    // Narrowing below the floor clamps the same way on the left pane.
+    store.moveDivider(left.id, -10_000);
+    expect(store.getPaneWidth(left.id)).toBe(PANE_MIN_WIDTH);
+    expect(store.getPaneWidth(right.id)).toBe(1200 - 6 - PANE_MIN_WIDTH);
+  });
+
+  it('ignores divider moves without a right neighbour or with an unknown id', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    store.setAvailableWidth(1200);
+    await store.openInSplit('thread-1');
+    const [, right] = store.panes;
+    const before = store.widths.slice();
+
+    // The rightmost pane has no right neighbour; an unknown id matches no pane.
+    store.moveDivider(right.id, 100);
+    store.moveDivider('unknown-id', 100);
+    expect(store.widths).toEqual(before);
+  });
+
+  it('rebalances so every pane keeps its minimum when a third pane opens', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    store.setAvailableWidth(1200);
+    await store.openInSplit('thread-1');
+    await store.openInSplit('thread-2');
+    const widths = store.panes.map((p) => store.getPaneWidth(p.id));
+    expect(widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
+    // The three panes plus both dividers fill the strip with no dead space.
+    expect(widths.reduce((s, w) => s + w, 0)).toBe(1200 - 2 * 6);
+  });
+
+  it('refills the strip when a pane closes and lets the last survivor take it all', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    store.setAvailableWidth(1200);
+    await store.openInSplit('thread-1');
+    await store.openInSplit('thread-2');
+    const [, second, third] = store.panes;
+
+    store.closePane(store.panes[0].id);
+    const widths = store.panes.map((p) => store.getPaneWidth(p.id));
+    expect(widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
+    expect(widths.reduce((s, w) => s + w, 0)).toBe(1200 - 6);
+
+    // Down to one pane: it fills the whole strip.
+    store.closePane(second.id);
+    expect(store.panes).toHaveLength(1);
+    expect(store.getPaneWidth(third.id)).toBe(1200);
+  });
+
+  it('refits the widths when the available strip width changes', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    store.setAvailableWidth(1200);
+    await store.openInSplit('thread-1');
+    store.setAvailableWidth(800);
+    const widths = store.panes.map((p) => store.getPaneWidth(p.id));
+    expect(widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
+    expect(widths.reduce((s, w) => s + w, 0)).toBe(800 - 6);
+  });
+
+  it('pins every pane at the floor when the strip cannot hold them', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    store.setAvailableWidth(1200);
+    await store.openInSplit('thread-1');
+    await store.openInSplit('thread-2');
+    // 700 - 2 dividers < 3 * PANE_MIN_WIDTH: overflow is accepted, but no
+    // pane ever drops below the floor (and none collapses to zero).
+    store.setAvailableWidth(700);
+    expect(store.widths).toEqual([PANE_MIN_WIDTH, PANE_MIN_WIDTH, PANE_MIN_WIDTH]);
   });
 
   it('persists the sidebar collapse flag and toggles it', async () => {
@@ -233,17 +330,44 @@ describe('SplitViewStore persistence round trip', () => {
       'thread-1': storedThread('thread-1', 'One'),
       'thread-2': storedThread('thread-2', 'Two'),
     });
+    store.setAvailableWidth(1200);
     await store.openInSplit('thread-1');
     await store.openInSplit('thread-2');
-    store.setPaneWidth(store.panes[1].id, 500);
     store.setSidebarCollapsed(true);
 
     const restored = new SplitViewStore(transport);
     await restored.restore();
+    // The shell reports the real strip width after mount; the restored
+    // widths end refitted against it: every pane at its floor or above, no
+    // dead space.
+    restored.setAvailableWidth(1200);
     expect(restored.panes.map((p) => p.chat.threadId)).toEqual(['', 'thread-1', 'thread-2']);
-    expect(restored.getPaneWidth(restored.panes[1].id)).toBe(500);
+    expect(restored.widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
+    expect(restored.widths.reduce((s, w) => s + w, 0)).toBe(1200 - 2 * 6);
     expect(restored.sidebarCollapsed).toBe(true);
     expect(restored.activePane?.chat.threadId).toBe('thread-2');
+  });
+
+  it('rebalances a restored layout against the pre-mount fallback width', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        threadIds: ['', 'thread-1', 'thread-2'],
+        activeIndex: 2,
+        widths: [900, 500, 400],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    await store.restore();
+    // No strip width reported yet: the fallback (window - default sidebar)
+    // cannot hold three floors, so every pane pins at PANE_MIN_WIDTH until
+    // the shell reports the real width.
+    expect(store.widths).toEqual([PANE_MIN_WIDTH, PANE_MIN_WIDTH, PANE_MIN_WIDTH]);
   });
 
   it('skips threads that fail to load during restore', async () => {

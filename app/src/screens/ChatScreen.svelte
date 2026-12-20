@@ -87,26 +87,29 @@
 
   let draggingPane = $state(false);
   let dragPaneId = $state('');
-  let dragStartX = 0;
-  let dragStartWidth = 0;
+  let dragLastX = 0;
 
-  /** The divider left of pane `paneId` drags that pane's flex-basis. */
+  /**
+   * The divider left of pane `paneId` (so between that pane and its right
+   * neighbour) starts a drag. Moves stream incremental deltas into the
+   * store, which transfers the width between the two neighbouring panes and
+   * clamps both at `PANE_MIN_WIDTH`.
+   */
   function startPaneDrag(paneId: string, event: PointerEvent): void {
     if (event.button !== 0) return;
     event.preventDefault();
     draggingPane = true;
     dragPaneId = paneId;
-    dragStartX = event.clientX;
-    dragStartWidth = splitView.getPaneWidth(paneId);
+    dragLastX = event.clientX;
     document.body.classList.add('split-resizing');
   }
 
   $effect(() => {
     if (!draggingPane) return;
     const move = (event: PointerEvent): void => {
-      // The store clamps at PANE_MIN_WIDTH, so a drag can never collapse a
-      // pane to zero (and never writes a negative basis).
-      splitView.setPaneWidth(dragPaneId, dragStartWidth + (event.clientX - dragStartX));
+      const delta = event.clientX - dragLastX;
+      dragLastX = event.clientX;
+      if (delta !== 0) splitView.moveDivider(dragPaneId, delta);
     };
     const stop = (): void => {
       draggingPane = false;
@@ -120,6 +123,29 @@
       document.removeEventListener('pointerup', stop);
       document.removeEventListener('pointercancel', stop);
     };
+  });
+
+  // The pane strip's real width feeds the store's rebalance: opening,
+  // closing and container resizes (sidebar collapse, window resize) refit
+  // the widths against it. A guarded ResizeObserver (jsdom and old webviews
+  // ship none) reports the container; without one, a window resize listener
+  // re-reads the width. A 0 width (jsdom, hidden container) is never
+  // reported: the store keeps its pre-mount fallback.
+  let panesEl: HTMLElement | undefined = $state();
+  $effect(() => {
+    const el = panesEl;
+    if (!el) return;
+    const report = (): void => {
+      if (el.clientWidth > 0) splitView.setAvailableWidth(el.clientWidth);
+    };
+    report();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', report);
+      return () => window.removeEventListener('resize', report);
+    }
+    const observer = new ResizeObserver(report);
+    observer.observe(el);
+    return () => observer.disconnect();
   });
 
   // --- Shell-owned delete confirmation (the per-pane trigger) ---------------
@@ -158,14 +184,15 @@
   {:else if collections.selected !== null}
     <CollectionView chat={activeChat} />
   {:else}
-    <div class="panes" data-testid="split-panes">
+    <div class="panes" bind:this={panesEl} data-testid="split-panes">
       {#each splitView.panes as pane, i (pane.id)}
         {#if i > 0}
           <!-- Thin col-resize divider between pane i-1 and pane i. Dragging
-               writes the LEFT pane's (i-1) flex-basis through the store
-               (clamped + persisted): the divider's position is the sum of the
-               widths left of it, so moving widths[i-1] is what moves the
-               handle under the pointer. -->
+               transfers width between the two neighbouring panes through the
+               store (both clamped at PANE_MIN_WIDTH, total unchanged): the
+               divider's position is the sum of the widths left of it, so
+               moving widths[i-1] against widths[i] is what moves the handle
+               under the pointer. -->
           <div
             class="split-handle"
             class:dragging={draggingPane && dragPaneId === splitView.panes[i - 1].id}
@@ -183,7 +210,7 @@
           chat={pane.chat}
           active={pane.id === splitView.activePaneId}
           canClose={splitView.panes.length > 1}
-          width={i < splitView.panes.length - 1 ? splitView.getPaneWidth(pane.id) : null}
+          width={splitView.getPaneWidth(pane.id)}
           restoreSidebar={splitView.sidebarCollapsed && i === 0}
           onRestoreSidebar={() => splitView.setSidebarCollapsed(false)}
           onActivate={() => splitView.setActivePane(pane.id)}
@@ -231,7 +258,9 @@
   }
 
   /* Thin col-resize dividers. The 6px box is the hit area; the visible
-     hairline is drawn by ::before and takes the accent on hover. */
+     hairline is drawn by ::before and takes the accent on hover. Keep the
+     width in sync with DIVIDER_WIDTH in `splitView.svelte.ts`, which the
+     rebalance subtracts per divider. */
   .split-handle {
     position: relative;
     flex: none;

@@ -705,11 +705,12 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
     contextMenu(row('t-a'));
     const menu = document.body.querySelector('[data-testid="thread-context-menu"]');
     expect(menu).not.toBeNull();
-    // First item, accented, with the NEW badge (approved mockup).
+    // First item, accented, no NEW badge (owner follow-up: badge dropped).
     const first = menu?.firstElementChild as HTMLElement;
     expect(first.getAttribute('data-testid')).toBe('thread-split-action');
     expect(first.classList.contains('is-new')).toBe(true);
-    expect(first.querySelector('.badge-new')?.textContent).toBe('NEW');
+    expect(first.textContent?.trim()).toBe('Open in split view');
+    expect(first.querySelector('.badge-new')).toBeNull();
 
     menuAction('thread-split-action').click();
     flushSync();

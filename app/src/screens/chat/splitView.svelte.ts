@@ -20,8 +20,14 @@ import { SIDEBAR_WIDTH_DEFAULT } from './sidebarWidth';
 
 /** Hard pane cap; opening beyond it returns the typed limit result. */
 export const MAX_PANES = 3;
-/** Pane floor in px (flex-basis); a drag setter can never go below it. */
+/** Pane floor in px; no rebalance or drag may push a pane below it. */
 export const PANE_MIN_WIDTH = 320;
+/**
+ * Divider width in px: must stay in sync with the `.split-handle` CSS width
+ * in `ChatScreen.svelte` (the rebalance budget subtracts one of these per
+ * divider from the available strip width).
+ */
+export const DIVIDER_WIDTH = 6;
 export const SPLIT_VIEW_STORAGE_KEY = 'chibi-split-view';
 
 /** One chat area pane: a stable id plus its own chat state machine. */
@@ -78,12 +84,19 @@ export class SplitViewStore {
   activePaneId = $state('');
   /** The left sidebar is hidden (persisted; default false). */
   sidebarCollapsed = $state(false);
-  /** Flex-basis width per pane, index-aligned with `panes`. */
+  /** Fixed px width per pane, index-aligned with `panes`, each >= `PANE_MIN_WIDTH`. */
   widths = $state<number[]>([]);
 
   private seq = 0;
   /** Pane id -> chat transport detach function (pane teardown). */
   private detachers = new Map<string, () => void>();
+  /**
+   * The pane strip's container width in px, reported by the shell after
+   * mount (and on every resize). `0` means "not reported yet": the width
+   * math falls back to `window.innerWidth - SIDEBAR_WIDTH_DEFAULT` (tests,
+   * pre-mount), never below `PANE_MIN_WIDTH`.
+   */
+  private availableWidth = 0;
 
   constructor(private readonly client: ChibiTransport = transport) {}
 
@@ -134,6 +147,10 @@ export class SplitViewStore {
     const pane = this.createPane();
     this.panes.splice(insertAt === -1 ? this.panes.length : insertAt + 1, 0, pane);
     this.ensureWidths();
+    // The new pane takes at least its minimum; the existing panes shrink
+    // proportionally (a mid-strip insert squeezes its right neighbour
+    // through the same proportional pass).
+    this.rebalance();
     try {
       await pane.chat.openThread(threadId);
     } catch {
@@ -162,6 +179,8 @@ export class SplitViewStore {
     pane.chat.dispose();
     this.panes.splice(idx, 1);
     this.widths.splice(idx, 1);
+    // The survivors refill the freed strip (a single survivor takes it all).
+    this.rebalance();
     if (this.activePaneId === pane.id) {
       const neighbour = this.panes[Math.max(idx - 1, 0)] ?? this.panes[0];
       this.activePaneId = neighbour.id;
@@ -177,7 +196,7 @@ export class SplitViewStore {
     this.persist();
   }
 
-  /** The pane's flex-basis width: persisted value, else the equal-split default. */
+  /** The pane's width: the rebalanced store value, floored for safety. */
   getPaneWidth(paneId: string): number {
     const idx = this.panes.findIndex((p) => p.id === paneId);
     const stored = idx >= 0 ? this.widths[idx] : undefined;
@@ -185,13 +204,40 @@ export class SplitViewStore {
   }
 
   /**
-   * Drag setter: clamp to the `PANE_MIN_WIDTH` floor and persist. Unknown
-   * pane ids are ignored.
+   * The shell reports the pane strip's real container width (it already
+   * excludes the sidebar and includes the dividers). A change refits the
+   * widths proportionally with the floor. Non-positive or non-finite
+   * reports (jsdom, a hidden container) are ignored.
    */
-  setPaneWidth(paneId: string, px: number): void {
-    const idx = this.panes.findIndex((p) => p.id === paneId);
-    if (idx === -1) return;
-    this.widths[idx] = clampPaneWidth(px);
+  setAvailableWidth(px: number): void {
+    if (!Number.isFinite(px) || px <= 0) return;
+    const next = Math.floor(px);
+    if (this.availableWidth === next) return;
+    this.availableWidth = next;
+    this.rebalance();
+  }
+
+  /**
+   * Divider drag between pane `leftPaneId` and its right neighbour: a delta
+   * of `delta` px moves the boundary, adding to the left pane and
+   * subtracting from the right one. The effective delta is clamped so
+   * neither pane drops below `PANE_MIN_WIDTH`; the pair's total never
+   * changes. Unknown ids (or a left pane with no right neighbour) are
+   * ignored.
+   */
+  moveDivider(leftPaneId: string, delta: number): void {
+    const idx = this.panes.findIndex((p) => p.id === leftPaneId);
+    const rightIdx = idx + 1;
+    if (idx === -1 || rightIdx >= this.panes.length) return;
+    const left = this.widths[idx];
+    const right = this.widths[rightIdx];
+    const effective = Math.max(
+      -(left - PANE_MIN_WIDTH),
+      Math.min(right - PANE_MIN_WIDTH, delta),
+    );
+    if (effective === 0) return;
+    this.widths[idx] = left + effective;
+    this.widths[rightIdx] = right - effective;
     this.persist();
   }
 
@@ -265,6 +311,10 @@ export class SplitViewStore {
       this.panes.push(this.createPane());
       this.ensureWidths();
     }
+    // Refit the saved widths against the currently known strip width (the
+    // pre-mount fallback here; the shell reports the real container width
+    // after mount, which rebalances again).
+    this.rebalance();
     const savedIndex = saved?.activeIndex ?? 0;
     const active =
       this.panes[Math.min(Math.max(savedIndex, 0), this.panes.length - 1)] ?? this.panes[0];
@@ -299,6 +349,68 @@ export class SplitViewStore {
     const windowWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
     const usable = Math.max(windowWidth - SIDEBAR_WIDTH_DEFAULT, PANE_MIN_WIDTH);
     return clampPaneWidth(Math.floor(usable / Math.max(this.panes.length, 1)));
+  }
+
+  /** The strip width the widths are fitted into (fallback before the shell reports). */
+  private usableWidth(): number {
+    if (this.availableWidth > 0) return this.availableWidth;
+    const windowWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    return Math.max(windowWidth - SIDEBAR_WIDTH_DEFAULT, PANE_MIN_WIDTH);
+  }
+
+  /**
+   * Refit `widths` so the panes plus the dividers fill the strip exactly:
+   * `sum(widths) + (n - 1) * DIVIDER_WIDTH == usable` whenever
+   * `usable >= n * PANE_MIN_WIDTH`. Every pane keeps at least
+   * `PANE_MIN_WIDTH`; when the strip cannot hold n floors the overflow is
+   * accepted (every pane at the floor, never a zero-width pane). Panes that
+   * would scale below the floor take exactly the floor and the rest rescale
+   * over the remaining budget.
+   */
+  private rebalance(): void {
+    const n = this.panes.length;
+    if (n === 0) return;
+    this.ensureWidths();
+    const usable = this.usableWidth() - (n - 1) * DIVIDER_WIDTH;
+    if (usable < n * PANE_MIN_WIDTH) {
+      this.widths = this.panes.map(() => PANE_MIN_WIDTH);
+      return;
+    }
+    // Water-filling: proportionally scale the current widths into the
+    // budget, pinning any pane that would dip below the floor at exactly
+    // the floor and redistributing its share of the budget to the rest.
+    const shares = this.widths.map((w) => (Number.isFinite(w) && w > 0 ? w : 1));
+    const atFloor: boolean[] = new Array(n).fill(false);
+    let flooredTotal = 0;
+    for (let guard = 0; guard < n; guard++) {
+      const freeSum = shares.reduce((s, w, i) => (atFloor[i] ? s : s + w), 0);
+      const scale = (usable - flooredTotal) / freeSum;
+      let pinnedAny = false;
+      for (let i = 0; i < n; i++) {
+        if (!atFloor[i] && shares[i] * scale < PANE_MIN_WIDTH) {
+          atFloor[i] = true;
+          flooredTotal += PANE_MIN_WIDTH;
+          pinnedAny = true;
+        }
+      }
+      if (!pinnedAny) break;
+    }
+    const freeSum = shares.reduce((s, w, i) => (atFloor[i] ? s : s + w), 0);
+    const scaled = shares.map((w, i) =>
+      atFloor[i] ? PANE_MIN_WIDTH : w * ((usable - flooredTotal) / freeSum),
+    );
+    // Integer rounding that preserves the total: floor every pane, then
+    // hand the (sub-px) rounding remainder out one px at a time, largest
+    // fractional part first.
+    const widths = scaled.map((w) => Math.floor(w));
+    const byFraction = scaled
+      .map((w, i) => ({ i, frac: w - Math.floor(w) }))
+      .sort((a, b) => b.frac - a.frac);
+    let remainder = usable - widths.reduce((s, w) => s + w, 0);
+    for (let k = 0; remainder > 0 && k < byFraction.length; k++, remainder--) {
+      widths[byFraction[k].i] += 1;
+    }
+    this.widths = widths;
   }
 
   /** Persist the layout; private mode (or a blocked store) degrades silently. */

@@ -3080,17 +3080,9 @@ describe('ChatScreen split view: divider drag and pane activation', () => {
     return [...document.body.querySelectorAll('[data-testid="pane-divider"]')] as HTMLElement[];
   }
 
-  /** The pane's inline flex shorthand, e.g. "0 0 756px" or "1 1 0". */
+  /** The pane's inline flex shorthand, e.g. "0 0 874px". */
   function flex(el: HTMLElement): string {
     return el.style.flex;
-  }
-
-  /**
-   * True when the pane flexes into leftover space (`flex: 1 1 0`; jsdom
-   * serializes the basis as `0px`).
-   */
-  function flexes(el: HTMLElement): boolean {
-    return el.style.flex.replace(/px$/, '') === '1 1 0';
   }
 
   /** The fixed pixel basis of a `0 0 <n>px` pane. */
@@ -3136,52 +3128,90 @@ describe('ChatScreen split view: divider drag and pane activation', () => {
       expect(result.ok).toBe(true);
       flushSync();
     }
+    // jsdom reports a 0 clientWidth (which the store ignores), so the tests
+    // report a real strip width the way the shell does after mount.
+    splitView.setAvailableWidth(1200);
+    flushSync();
     return instance;
   }
 
-  it('drags the divider to resize the pane on its left', async () => {
+  it('renders every pane with a fixed basis that fills the strip', async () => {
     const instance = await mountWithPanes(2);
-    const left = panes()[0];
-    const before = basis(left);
-
-    // The single divider sits between the panes: dragging it left by 40px
-    // narrows the pane on its LEFT by 40 (not the flexing last pane).
-    dragDivider(dividers()[0], 500, 460);
-    expect(flex(left)).toBe(`0 0 ${before - 40}px`);
-    // The last pane keeps flexing into the leftover space.
-    expect(flexes(panes()[1])).toBe(true);
+    const [p0, p1] = panes();
+    // No pane flexes into leftover space anymore: the store rebalanced the
+    // pair so the panes plus the divider fill the reported strip exactly.
+    expect(basis(p0) + basis(p1)).toBe(1200 - 6);
+    expect(basis(p0)).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
+    expect(basis(p1)).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
 
     unmount(instance);
   });
 
-  it('clamps a divider drag at the minimum pane width', async () => {
+  it('transfers width between the two panes a divider separates', async () => {
     const instance = await mountWithPanes(2);
+    const [left, right] = panes();
+    const beforeLeft = basis(left);
+    const beforeRight = basis(right);
+
+    // Dragging the divider left by 40 narrows the pane on its LEFT by 40
+    // and widens its right neighbour by the same 40 (total unchanged).
+    dragDivider(dividers()[0], 500, 460);
+    expect(flex(left)).toBe(`0 0 ${beforeLeft - 40}px`);
+    expect(flex(right)).toBe(`0 0 ${beforeRight + 40}px`);
+
+    unmount(instance);
+  });
+
+  it('clamps a divider drag at the minimum pane width on both sides', async () => {
+    const instance = await mountWithPanes(2);
+    const [left, right] = panes();
 
     // A huge negative delta must stop at the store's PANE_MIN_WIDTH floor,
-    // never collapse the pane to zero or write a negative basis.
+    // never collapse a pane to zero or write a negative basis; the freed
+    // width lands in the right neighbour.
     dragDivider(dividers()[0], 500, -1500);
-    expect(flex(panes()[0])).toBe(`0 0 ${PANE_MIN_WIDTH}px`);
+    expect(flex(left)).toBe(`0 0 ${PANE_MIN_WIDTH}px`);
+    expect(basis(right)).toBe(1200 - 6 - PANE_MIN_WIDTH);
 
     unmount(instance);
   });
 
-  it('moves both three-pane dividers with their left neighbour and keeps the last pane flexing', async () => {
+  it('moves each three-pane divider between exactly its two neighbours', async () => {
     const instance = await mountWithPanes(3);
+    // A wider strip lifts every pane off the floor so the drags can move.
+    splitView.setAvailableWidth(1800);
+    flushSync();
     const [p0, p1, p2] = panes();
-    const w0 = basis(p0);
-    const w1 = basis(p1);
-    expect(flexes(p2)).toBe(true);
+    const [w0, w1, w2] = panes().map(basis);
+    expect([w0, w1, w2].every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
 
-    // Divider 0 (between p0 and p1) resizes p0; p1 is untouched.
+    // Divider 0 (between p0 and p1) trades width between p0 and p1 only.
     dragDivider(dividers()[0], 500, 560);
-    expect(flex(p0)).toBe(`0 0 ${w0 + 60}px`);
-    expect(flex(p1)).toBe(`0 0 ${w1}px`);
+    expect(basis(p0)).toBe(w0 + 60);
+    expect(basis(p1)).toBe(w1 - 60);
+    expect(basis(p2)).toBe(w2);
 
-    // Divider 1 (between p1 and p2) resizes p1 (a -60 delta would clamp at
-    // the 320 floor here, so the drag widens instead); p2 stays flexing.
-    dragDivider(dividers()[1], 900, 960);
-    expect(flex(p1)).toBe(`0 0 ${w1 + 60}px`);
-    expect(flexes(p2)).toBe(true);
+    // Divider 1 (between p1 and p2) trades between p1 and p2 only.
+    dragDivider(dividers()[1], 900, 840);
+    expect(basis(p0)).toBe(w0 + 60);
+    expect(basis(p1)).toBe(w1 - 120);
+    expect(basis(p2)).toBe(w2 + 60);
+
+    unmount(instance);
+  });
+
+  it('leaves no pane below the minimum width when a third pane opens over wide panes', async () => {
+    const instance = await mountWithPanes(2);
+    const result = await splitView.openInSplit('t-pane-3');
+    expect(result.ok).toBe(true);
+    flushSync();
+
+    const widths = panes().map(basis);
+    expect(widths).toHaveLength(3);
+    // The old behaviour squeezed the new (flexing) pane below its minimum;
+    // the rebalance gives it its floor and shrinks the others instead.
+    expect(widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
+    expect(widths.reduce((s, w) => s + w, 0)).toBe(1200 - 2 * 6);
 
     unmount(instance);
   });
