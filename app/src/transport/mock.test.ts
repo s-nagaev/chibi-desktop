@@ -97,3 +97,42 @@ describe('MockTransport', () => {
     await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
   });
 });
+
+describe('MockTransport file-pane defaults', () => {
+  it('answers pick_view_files with an empty list when unscripted', async () => {
+    const transport = await freshTransport();
+    await expect(transport.invoke('pick_view_files', { title: 'Open file' })).resolves.toEqual(
+      [],
+    );
+  });
+
+  it('echoes the path for approve_view_file and answers empty text for read_text_file', async () => {
+    const transport = await freshTransport();
+    await expect(transport.invoke('approve_view_file', { path: '/tmp/notes.md' })).resolves.toBe(
+      '/tmp/notes.md',
+    );
+    await expect(
+      transport.invoke('read_text_file', { path: '/tmp/notes.md' }),
+    ).resolves.toEqual({ kind: 'text', content: '', truncated: false, size: 0, mtime: null });
+  });
+
+  it('lets a scripted responder override the defaults', async () => {
+    const transport = await freshTransport();
+    transport.respond('pick_view_files', ['/tmp/picked.md']);
+    transport.respond('read_text_file', {
+      kind: 'text',
+      content: 'hi',
+      truncated: false,
+      size: 2,
+      mtime: null,
+    });
+    await expect(transport.invoke('pick_view_files', {})).resolves.toEqual(['/tmp/picked.md']);
+    await expect(transport.invoke('read_text_file', { path: '/tmp/picked.md' })).resolves.toEqual({
+      kind: 'text',
+      content: 'hi',
+      truncated: false,
+      size: 2,
+      mtime: null,
+    });
+  });
+});

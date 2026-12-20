@@ -16,6 +16,7 @@
 //! `initialize`, the handshake and the poll loops are not commands: the bridge
 //! owns them, and their results reach the frontend as `backend://*` events.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -67,6 +68,12 @@ pub struct AppState {
     /// Local whisper transcription (STT chain task 6): the loaded model
     /// cache (hot-swapped on `stt_model` change) and the download slot.
     pub whisper: std::sync::Arc<voice_transcribe::ModelCache>,
+    /// Canonical paths the user approved for viewing in a file pane
+    /// (`pick_view_files` / `approve_view_file`). The only gate between the
+    /// webview and an arbitrary file: `read_text_file` re-canonicalizes the
+    /// requested path and requires membership here, so a swapped symlink
+    /// resolves to an unapproved target and is refused.
+    view_files: std::sync::Mutex<HashSet<PathBuf>>,
 }
 
 /// Machine-readable command failure. The frontend branches on `code`; `message`
@@ -353,6 +360,7 @@ impl AppState {
             settings_guard: Mutex::new(None),
             voice: voice_capture::CaptureManager::default(),
             whisper: std::sync::Arc::default(),
+            view_files: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -607,6 +615,34 @@ impl AppState {
     /// Delete one collection snapshot; `false` when it was already gone.
     pub fn collection_delete(&self, collection_id: &str) -> Result<bool, CmdError> {
         Ok(collection_store::delete(&self.data_dir, collection_id)?)
+    }
+
+    // -- file panes: allowlisted view-file access (splitview_file_access) ----
+
+    /// Approve one path for viewing: canonicalize it (a missing path is
+    /// `not_found`) and register the canonical form in the allowlist.
+    pub fn approve_view_file(&self, path: &Path) -> Result<PathBuf, CmdError> {
+        let mut allowlist = self
+            .view_files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        allow_view_path(&mut allowlist, path)
+    }
+
+    /// Read one approved file for a text viewer. The incoming path is
+    /// re-canonicalized at read time and must still be in the allowlist: a
+    /// symlink swapped in after approval resolves to its unapproved target
+    /// and is refused with `invalid_value`.
+    pub fn read_text_file(
+        &self,
+        path: &Path,
+        max_bytes: Option<u32>,
+    ) -> Result<ViewFileRead, CmdError> {
+        let allowlist = self
+            .view_files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        read_view_file(&allowlist, path, max_bytes)
     }
 
     /// Clone a source thread's backend history into a fresh thread: the
@@ -1340,6 +1376,235 @@ pub(crate) fn asset_uri(path: &str) -> String {
 #[tauri::command]
 pub fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// File panes: allowlisted view-file access (splitview_file_access)
+// ---------------------------------------------------------------------------
+
+/// Hard cap on the bytes a text viewer ever receives in one `read_text_file`
+/// answer: a larger request is clamped, never honored.
+pub const VIEW_MAX_BYTES: u32 = 8 * 1024 * 1024;
+/// Default cap when the caller does not pass `maxBytes` (2 MB head).
+pub const DEFAULT_VIEW_MAX_BYTES: u32 = 2 * 1024 * 1024;
+/// A binary sniff window: a NUL byte in the first 8 KB marks the file binary.
+const VIEW_BINARY_SNIFF_BYTES: usize = 8192;
+
+/// `read_text_file` answer: either the (possibly truncated) text head with
+/// the full file size and its mtime, or a binary placeholder. `size` is the
+/// full file size in bytes; `mtime` is seconds since the UNIX epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ViewFileRead {
+    #[serde(rename_all = "camelCase")]
+    Text {
+        content: String,
+        truncated: bool,
+        size: u64,
+        mtime: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Binary {},
+}
+
+/// Register one user-chosen path for viewing: canonicalize it (a missing path
+/// is `not_found`) and insert the canonical form into the allowlist. The
+/// allowlist only ever holds canonical paths, so every later membership check
+/// compares like with like.
+fn allow_view_path(allowlist: &mut HashSet<PathBuf>, path: &Path) -> Result<PathBuf, CmdError> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| CmdError::new(codes::NOT_FOUND, format!("file not found: {e}")))?;
+    allowlist.insert(canonical.clone());
+    Ok(canonical)
+}
+
+/// Approve every path a picker returned: a path that fails to canonicalize
+/// (disappeared, unreadable) is skipped rather than failing the whole pick.
+fn approve_picked_paths<I>(allowlist: &mut HashSet<PathBuf>, picked: I) -> Vec<String>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    picked
+        .into_iter()
+        .filter_map(|path| allow_view_path(allowlist, &path).ok())
+        .map(|canonical| canonical.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The read-time allowlist gate: re-canonicalize the incoming path and require
+/// membership in the allowlist. A path that vanished is `not_found`; a path
+/// that now resolves elsewhere (a swapped symlink) or was never approved is
+/// `invalid_value`. The canonical form is what gets read.
+fn canonical_allowed_path(allowlist: &HashSet<PathBuf>, path: &Path) -> Result<PathBuf, CmdError> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| CmdError::new(codes::NOT_FOUND, format!("file not found: {e}")))?;
+    if !allowlist.contains(&canonical) {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            format!("{} is not approved for viewing", path.display()),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Truncate a byte buffer to at most `cap` bytes at a UTF-8 character
+/// boundary: when the cut would split a multi-byte sequence, back up to the
+/// sequence's start so the head decodes without a trailing replacement char.
+/// Genuinely invalid bytes in the middle are left in place for the lossy
+/// decoder to replace.
+fn utf8_floor(bytes: &[u8], cap: usize) -> usize {
+    let mut cut = bytes.len().min(cap);
+    while cut > 0 {
+        match std::str::from_utf8(&bytes[..cut]) {
+            Ok(_) => break,
+            // An incomplete sequence at the very end: drop only those bytes.
+            Err(e) if e.error_len().is_none() => cut = e.valid_up_to(),
+            // Invalid bytes are the lossy decoder's job: keep the cut.
+            Err(_) => break,
+        }
+    }
+    cut
+}
+
+/// The pure read behind `read_text_file`: allowlist gate, binary sniff (a NUL
+/// in the first 8 KB), capped head read with a UTF-8-boundary cut, and the
+/// full size plus mtime. `max_bytes` is clamped to [`VIEW_MAX_BYTES`].
+pub(crate) fn read_view_file(
+    allowlist: &HashSet<PathBuf>,
+    path: &Path,
+    max_bytes: Option<u32>,
+) -> Result<ViewFileRead, CmdError> {
+    use std::io::Read;
+
+    let canonical = canonical_allowed_path(allowlist, path)?;
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|e| CmdError::new(codes::NOT_FOUND, format!("file not found: {e}")))?;
+    if !metadata.is_file() {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            "the path is not a regular file",
+        ));
+    }
+    let size = metadata.len();
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+
+    let cap = max_bytes
+        .unwrap_or(DEFAULT_VIEW_MAX_BYTES)
+        .min(VIEW_MAX_BYTES) as usize;
+    let mut file = std::fs::File::open(&canonical)
+        .map_err(|e| CmdError::new(codes::IO, format!("open failed: {e}")))?;
+
+    // The sniff window is always the first 8 KB (or the whole file if
+    // shorter), independent of the content cap: a NUL anywhere there marks
+    // the file binary and no content is returned.
+    let mut sniff = vec![0u8; VIEW_BINARY_SNIFF_BYTES];
+    let mut sniff_len = 0;
+    while sniff_len < sniff.len() {
+        match file.read(&mut sniff[sniff_len..]) {
+            Ok(0) => break,
+            Ok(read) => sniff_len += read,
+            Err(e) => return Err(CmdError::new(codes::IO, format!("read failed: {e}"))),
+        }
+    }
+    if sniff[..sniff_len].contains(&0) {
+        return Ok(ViewFileRead::Binary {});
+    }
+
+    // The returned head is at most `cap` bytes: whatever the sniff already
+    // holds plus a bounded tail when the file is larger than the window.
+    let mut head = Vec::new();
+    head.extend_from_slice(&sniff[..sniff_len.min(cap)]);
+    let remaining = cap.saturating_sub(head.len());
+    if remaining > 0 {
+        let mut tail = Vec::new();
+        (&mut file)
+            .take(remaining as u64)
+            .read_to_end(&mut tail)
+            .map_err(|e| CmdError::new(codes::IO, format!("read failed: {e}")))?;
+        head.extend_from_slice(&tail);
+    }
+    let truncated = size > cap as u64;
+    let cut = utf8_floor(&head, cap);
+    let content = String::from_utf8_lossy(&head[..cut]).into_owned();
+    Ok(ViewFileRead::Text {
+        content,
+        truncated,
+        size,
+        mtime,
+    })
+}
+
+/// Native multi-file picker for file panes: `invoke("pick_view_files", {
+/// title? })` opens the platform multi-select dialog, canonicalizes every
+/// picked path, registers it in the view allowlist and answers the canonical
+/// paths. Cancel answers an empty list, never an error; a picked path that
+/// fails to canonicalize is skipped.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn pick_view_files(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    title: Option<String>,
+) -> Result<Vec<String>, CmdError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+    let mut builder = app.dialog().file();
+    if let Some(title) = title {
+        builder = builder.set_title(title);
+    }
+    builder.pick_files(move |files| {
+        let paths = files
+            .map(|picked| picked.iter().map(|file| file.to_string()).collect())
+            .unwrap_or_default();
+        let _ = tx.send(paths);
+    });
+    let picked = rx
+        .await
+        .map_err(|_| CmdError::new(codes::FAILED, "file picker was dropped"))?;
+    let mut allowlist = state
+        .view_files
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Ok(approve_picked_paths(
+        &mut allowlist,
+        picked.into_iter().map(PathBuf::from),
+    ))
+}
+
+/// Approve one persisted file-pane path for viewing (store restore): the path
+/// must exist (`not_found` otherwise); the answer is its canonical form, which
+/// the store then keeps as the pane's path.
+#[tauri::command(rename_all = "camelCase")]
+pub fn approve_view_file(state: State<'_, AppState>, path: String) -> Result<String, CmdError> {
+    let canonical = state.approve_view_file(Path::new(&path))?;
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
+/// Read one approved file for a file pane: the path is re-canonicalized and
+/// checked against the view allowlist at read time (an unapproved or swapped
+/// path fails with `invalid_value`), then the capped text head or the binary
+/// placeholder is answered. Never writes and never broadens the asset scope.
+/// The read may touch up to the 8 MB hard cap, so it runs off the main thread.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn read_text_file(
+    app: tauri::AppHandle,
+    path: String,
+    max_bytes: Option<u32>,
+) -> Result<ViewFileRead, CmdError> {
+    use tauri::Manager;
+
+    tokio::task::spawn_blocking(move || {
+        app.state::<AppState>()
+            .read_text_file(Path::new(&path), max_bytes)
+    })
+    .await
+    .map_err(|e| CmdError::new(codes::FAILED, format!("read task failed: {e}")))?
 }
 
 // ---------------------------------------------------------------------------
@@ -2567,5 +2832,320 @@ mod tests {
 
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // View-file allowlist (splitview_file_access)
+    // -----------------------------------------------------------------------
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("chibi-view-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// An approved text file reads back with its content, full size and a
+    /// present mtime; the allowlist gate passes the canonical path through.
+    #[test]
+    fn allowlisted_read_returns_the_text_content_size_and_mtime() {
+        let root = temp_root("read");
+        let file = root.join("notes.txt");
+        std::fs::write(&file, "hello, file pane").unwrap();
+        let mut allowlist = HashSet::new();
+        let approved = allow_view_path(&mut allowlist, &file).unwrap();
+        assert_eq!(approved, file.canonicalize().unwrap());
+
+        let read = read_view_file(&allowlist, &file, None).expect("approved read succeeds");
+        match read {
+            ViewFileRead::Text {
+                content,
+                truncated,
+                size,
+                mtime,
+            } => {
+                assert_eq!(content, "hello, file pane");
+                assert!(!truncated);
+                assert_eq!(size, 16);
+                assert!(mtime.is_some(), "mtime is reported in seconds");
+            }
+            ViewFileRead::Binary {} => panic!("text file must not sniff as binary"),
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A path that was never approved is refused with `invalid_value`, and the
+    /// message names the path as not approved for viewing.
+    #[test]
+    fn non_allowlisted_read_is_rejected() {
+        let root = temp_root("denied");
+        let file = root.join("secret.txt");
+        std::fs::write(&file, "do not show").unwrap();
+        let allowlist = HashSet::new();
+
+        let err = read_view_file(&allowlist, &file, None).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(
+            err.message.contains("not approved for viewing"),
+            "message names the gate: {}",
+            err.message
+        );
+        assert!(err.message.contains("secret.txt"), "message names the path");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Symlink-swap protection: approve a real file, then replace it with a
+    /// symlink to another (unapproved) file. The read-time canonicalization
+    /// resolves the link to its target, which is not allowlisted, so the read
+    /// is refused and the target's bytes never leave.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_swap_after_approval_is_rejected() {
+        let root = temp_root("swap");
+        let approved = root.join("approved.txt");
+        std::fs::write(&approved, "public").unwrap();
+        let target = root.join("other.txt");
+        std::fs::write(&target, "private").unwrap();
+
+        let mut allowlist = HashSet::new();
+        let canonical = allow_view_path(&mut allowlist, &approved).unwrap();
+
+        std::fs::remove_file(&canonical).unwrap();
+        std::os::unix::fs::symlink(&target, &canonical).unwrap();
+
+        let err = read_view_file(&allowlist, &canonical, None).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        // The literal original path resolves the same way: symlink target is
+        // not approved.
+        let err = read_view_file(&allowlist, &approved, None).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(!allowlist.contains(&target.canonicalize().unwrap()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A NUL byte inside the first 8 KB marks the file binary; no content is
+    /// returned.
+    #[test]
+    fn binary_sniff_returns_the_binary_placeholder() {
+        let root = temp_root("binary");
+        let file = root.join("picture.bin");
+        let mut bytes = vec![0x89u8, b'P', b'N', b'G'];
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(b"tail");
+        std::fs::write(&file, &bytes).unwrap();
+
+        let mut allowlist = HashSet::new();
+        allow_view_path(&mut allowlist, &file).unwrap();
+        assert_eq!(
+            read_view_file(&allowlist, &file, None).unwrap(),
+            ViewFileRead::Binary {}
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A text file is returned up to the requested cap with `truncated: true`
+    /// and the full file size; a file at or under the cap is not truncated.
+    #[test]
+    fn cap_truncates_the_head_and_flags_it() {
+        let root = temp_root("cap");
+        let file = root.join("log.txt");
+        std::fs::write(&file, "0123456789abcdef").unwrap();
+
+        let mut allowlist = HashSet::new();
+        allow_view_path(&mut allowlist, &file).unwrap();
+
+        let read = read_view_file(&allowlist, &file, Some(5)).unwrap();
+        match read {
+            ViewFileRead::Text {
+                content,
+                truncated,
+                size,
+                ..
+            } => {
+                assert_eq!(content, "01234");
+                assert!(truncated, "a longer file is flagged truncated");
+                assert_eq!(size, 16, "size is the full file size");
+            }
+            ViewFileRead::Binary {} => panic!("text must stay text"),
+        }
+
+        let whole = read_view_file(&allowlist, &file, None).unwrap();
+        match whole {
+            ViewFileRead::Text {
+                content, truncated, ..
+            } => {
+                assert_eq!(content, "0123456789abcdef");
+                assert!(!truncated);
+            }
+            ViewFileRead::Binary {} => panic!("text must stay text"),
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The cap is clamped to `VIEW_MAX_BYTES`: asking for more than the hard
+    /// cap never reads past it, and the request is honored as the hard cap.
+    #[test]
+    fn request_beyond_the_hard_cap_is_clamped() {
+        let root = temp_root("clamp");
+        let file = root.join("big.txt");
+        let payload = vec![b'a'; VIEW_MAX_BYTES as usize + 10];
+        std::fs::write(&file, &payload).unwrap();
+
+        let mut allowlist = HashSet::new();
+        allow_view_path(&mut allowlist, &file).unwrap();
+        let read = read_view_file(&allowlist, &file, Some(u32::MAX)).unwrap();
+        match read {
+            ViewFileRead::Text {
+                content,
+                truncated,
+                size,
+                ..
+            } => {
+                assert_eq!(content.len(), VIEW_MAX_BYTES as usize);
+                assert!(truncated);
+                assert_eq!(size, payload.len() as u64);
+            }
+            ViewFileRead::Binary {} => panic!("text must stay text"),
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cap that lands inside a multi-byte UTF-8 character backs up to the
+    /// character boundary instead of emitting a broken sequence.
+    #[test]
+    fn truncation_never_splits_a_utf8_character() {
+        let root = temp_root("utf8-cut");
+        let file = root.join("unicode.txt");
+        // "a" + two-byte "é" + two-byte "é": a cap of 2 splits the first é.
+        std::fs::write(&file, "aéé").unwrap();
+
+        let mut allowlist = HashSet::new();
+        allow_view_path(&mut allowlist, &file).unwrap();
+        match read_view_file(&allowlist, &file, Some(2)).unwrap() {
+            ViewFileRead::Text {
+                content, truncated, ..
+            } => {
+                assert_eq!(content, "a", "the split character is dropped whole");
+                assert!(truncated);
+            }
+            ViewFileRead::Binary {} => panic!("text must stay text"),
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Invalid UTF-8 bytes are decoded lossily (replacement characters), never
+    /// a panic and never an error.
+    #[test]
+    fn invalid_utf8_is_decoded_lossily() {
+        let root = temp_root("lossy");
+        let file = root.join("broken.txt");
+        std::fs::write(&file, [b'a', 0xff, 0xfe, b'b']).unwrap();
+
+        let mut allowlist = HashSet::new();
+        allow_view_path(&mut allowlist, &file).unwrap();
+        match read_view_file(&allowlist, &file, None).unwrap() {
+            ViewFileRead::Text { content, size, .. } => {
+                assert!(content.starts_with('a'));
+                assert!(content.ends_with('b'));
+                assert!(content.contains('\u{FFFD}'), "lossy replacement chars");
+                assert_eq!(size, 4);
+            }
+            ViewFileRead::Binary {} => panic!("no NUL byte: not binary"),
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Approving a missing path fails with `not_found` and leaves the
+    /// allowlist untouched.
+    #[test]
+    fn approve_on_a_missing_path_returns_not_found() {
+        let root = temp_root("missing");
+        let mut allowlist = HashSet::new();
+        let err = allow_view_path(&mut allowlist, &root.join("nope.txt")).unwrap_err();
+        assert_eq!(err.code, codes::NOT_FOUND);
+        assert!(allowlist.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `approve_picked_paths` approves the canonical paths that resolve and
+    /// silently skips any path that failed to canonicalize.
+    #[test]
+    fn picked_paths_approve_and_skip_unresolvable_ones() {
+        let root = temp_root("picked");
+        let good = root.join("a.txt");
+        std::fs::write(&good, "a").unwrap();
+        let mut allowlist = HashSet::new();
+        let answered =
+            approve_picked_paths(&mut allowlist, vec![good.clone(), root.join("gone.txt")]);
+        assert_eq!(
+            answered,
+            vec![good.canonicalize().unwrap().to_string_lossy().into_owned()]
+        );
+        assert!(allowlist.contains(&good.canonicalize().unwrap()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The wire shape of `ViewFileRead`: a tagged union keyed by `kind`, the
+    /// text branch carrying camelCase fields and the binary branch nothing
+    /// but the tag (the TypeScript mirror depends on both).
+    #[test]
+    fn view_file_read_serializes_as_the_tagged_wire_shape() {
+        let text = ViewFileRead::Text {
+            content: "hi".to_owned(),
+            truncated: true,
+            size: 100,
+            mtime: Some(1_700_000_000),
+        };
+        let value = serde_json::to_value(&text).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "text",
+                "content": "hi",
+                "truncated": true,
+                "size": 100,
+                "mtime": 1700000000,
+            })
+        );
+
+        let binary = serde_json::to_value(ViewFileRead::Binary {}).unwrap();
+        assert_eq!(binary, serde_json::json!({ "kind": "binary" }));
+
+        let no_mtime = serde_json::to_value(ViewFileRead::Text {
+            content: String::new(),
+            truncated: false,
+            size: 0,
+            mtime: None,
+        })
+        .unwrap();
+        assert!(
+            no_mtime["mtime"].is_null(),
+            "missing mtime is an explicit null"
+        );
+    }
+
+    /// `read_text_file` on the state goes through the same allowlist gate: the
+    /// state starts empty, `approve_view_file` fills it, and a read of an
+    /// unapproved path fails in between.
+    #[tokio::test]
+    async fn state_approve_and_read_share_one_allowlist() {
+        let (state, root) = test_state("view-list").await;
+        let file = root.join("pane.md");
+        std::fs::write(&file, "# heading").unwrap();
+
+        let denied = state.read_text_file(&file, None).unwrap_err();
+        assert_eq!(denied.code, codes::INVALID_VALUE);
+
+        let approved = state.approve_view_file(&file).expect("approved");
+        assert_eq!(approved, file.canonicalize().unwrap());
+        match state.read_text_file(&file, None).unwrap() {
+            ViewFileRead::Text { content, .. } => assert_eq!(content, "# heading"),
+            ViewFileRead::Binary {} => panic!("markdown is text"),
+        }
+
+        let missing = state
+            .approve_view_file(&root.join("absent.md"))
+            .unwrap_err();
+        assert_eq!(missing.code, codes::NOT_FOUND);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -178,6 +178,9 @@ pub fn run() {
             commands::voice_transcribe,
             commands::voice_model_status,
             commands::voice_download_model,
+            commands::pick_view_files,
+            commands::approve_view_file,
+            commands::read_text_file,
             commands::app_version,
         ])
         // Section 5.3: closing the window takes the same graceful path as the

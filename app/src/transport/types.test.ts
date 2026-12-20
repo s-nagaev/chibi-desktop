@@ -247,3 +247,28 @@ describe('media attachment surfaces', () => {
   });
 });
 
+describe('file pane view command types', () => {
+  it('carries the three view-file commands and the tagged ViewFileRead answer', () => {
+    const pickArgs: CommandMap['pick_view_files'][0] = { title: 'Open file' };
+    const approveArgs: CommandMap['approve_view_file'][0] = { path: '/tmp/notes.md' };
+    const readArgs: CommandMap['read_text_file'][0] = {
+      path: '/tmp/notes.md',
+      maxBytes: null,
+    };
+    expect(pickArgs.title).toBe('Open file');
+    expect(approveArgs.path).toBe('/tmp/notes.md');
+    expect(readArgs.maxBytes).toBeNull();
+
+    const text: CommandMap['read_text_file'][1] = {
+      kind: 'text',
+      content: '# Notes',
+      truncated: false,
+      size: 7,
+      mtime: 1700000000,
+    };
+    const binary: CommandMap['read_text_file'][1] = { kind: 'binary' };
+    // Discriminated union narrowing: the type tag selects the branch.
+    expect(text.kind === 'text' ? text.content : '').toBe('# Notes');
+    expect(binary.kind === 'binary' ? 'binary' : '').toBe('binary');
+  });
+});

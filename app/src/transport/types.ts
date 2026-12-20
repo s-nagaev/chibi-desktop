@@ -644,6 +644,24 @@ export interface StagedUpload {
 }
 
 /**
+ * `read_text_file` answer (commands.rs `ViewFileRead`, internally tagged by
+ * `kind`): the capped text head of an approved file, or the placeholder for
+ * a file whose first 8 KB contain a NUL byte.
+ */
+export type ViewFileRead =
+  | {
+      kind: 'text';
+      content: string;
+      /** True when the file is larger than the returned head. */
+      truncated: boolean;
+      /** Full file size in bytes. */
+      size: number;
+      /** Seconds since the UNIX epoch, or null when unavailable. */
+      mtime: number | null;
+    }
+  | { kind: 'binary' };
+
+/**
  * Answer of `fork_thread`: the minted request id plus the destination thread
  * id. The fork's outcome arrives as `backend://result` / `backend://error`
  * correlated to the request id, on the destination thread's identity.
@@ -810,6 +828,25 @@ export interface CommandMap {
    * attachment storage fail with `invalid_value`.
    */
   attachment_asset_uri: [{ path: string }, string];
+  /**
+   * Native multi-select file picker for file panes. Every picked path is
+   * canonicalized, approved for viewing and answered as a canonical path;
+   * cancel answers an empty list, never an error.
+   */
+  pick_view_files: [{ title?: string | null }, string[]];
+  /**
+   * Approve one persisted file-pane path for viewing (store restore): the
+   * path must exist (`not_found` otherwise); the answer is its canonical
+   * form.
+   */
+  approve_view_file: [{ path: string }, string];
+  /**
+   * Read one approved file for a file pane. The path is re-checked against
+   * the view allowlist at read time (an unapproved path fails with
+   * `invalid_value`); the answer is the capped text head or the binary
+   * placeholder.
+   */
+  read_text_file: [{ path: string; maxBytes?: number | null }, ViewFileRead];
   shutdown_backend: [undefined, void];
   reconnect: [undefined, void];
   get_connection_state: [undefined, ConnectionEvent];
