@@ -3439,6 +3439,12 @@ describe('ChatScreen split view: cross-pane streaming integration', () => {
     ).length;
   }
 
+  function loadsFor(threadId: string): number {
+    return mock().invocations.filter(
+      (i) => i.cmd === 'thread_load' && (i.args as { threadId: string }).threadId === threadId,
+    ).length;
+  }
+
   function requestsFor(threadId: string): number {
     return mock().invocations.filter(
       (i) => i.cmd === 'send_request' && (i.args as { threadId: string }).threadId === threadId,
@@ -3550,6 +3556,7 @@ describe('ChatScreen split view: cross-pane streaming integration', () => {
 
     await sendIn(paneEls()[1], 'ask B');
     const savesBefore = savesFor('thread-b');
+    const loadsBefore = loadsFor('thread-b');
 
     // A `backend://message` (the frame that used to park-and-persist in
     // every listener) plus a delta, both for pane B's thread.
@@ -3566,8 +3573,25 @@ describe('ChatScreen split view: cross-pane streaming integration', () => {
     expect(transcript(paneA)).not.toContain('background B answer');
     expect(transcript(paneA)).not.toContain('delta B');
 
+    // Pane 1 does not park thread B's frames as a background turn for
+    // thread A: its orphan counter (delta frames the ownership guard must
+    // block from being stashed) stays at zero.
+    expect(splitView.panes[0].chat.orphanDeltaCount).toBe(0);
+
     // Exactly one copy saved to the threads store: the owner's own save.
+    // The non-owner's duplicate persist is fully asynchronous
+    // (`persistBackgroundTurn` runs a `thread_load` + `thread_save` pair in
+    // a detached promise), and a plain `vi.waitFor` stops at its first
+    // passing check, which can beat the duplicate by a microtask. So: wait
+    // for the legitimate owner save, then let a settle elapse before
+    // asserting the count is still exactly one. A late duplicate save (or
+    // its telltale fresh `thread_load` of thread-b) keeps failing here.
+    await vi.waitFor(() => {
+      expect(savesFor('thread-b')).toBeGreaterThanOrEqual(savesBefore + 1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 120));
     expect(savesFor('thread-b') - savesBefore).toBe(1);
+    expect(loadsFor('thread-b')).toBe(loadsBefore);
 
     unmount(instance);
   });
@@ -3608,8 +3632,12 @@ describe('ChatScreen split view: cross-pane streaming integration', () => {
     flushSync();
     expect(transcript(paneA)).not.toContain('ghost');
 
-    // The disposed pane persisted nothing after its teardown.
-    expect(savesFor('thread-b')).toBe(savesBAfterClose);
+    // The disposed pane persisted nothing after its teardown. Its save
+    // would be dispatched asynchronously, so observe the count through a
+    // wait: a late save from the disposed pane keeps failing here.
+    await vi.waitFor(() => {
+      expect(savesFor('thread-b')).toBe(savesBAfterClose);
+    });
 
     mock().emit('backend://result', {
       requestId: 'r-thread-a',
@@ -3630,15 +3658,14 @@ describe('ChatScreen split view: cross-pane streaming integration', () => {
 
     // Re-open thread A through the split entry point: the existing pane is
     // activated, no second pane appears and the thread is not reloaded.
+    // The load snapshot is taken BEFORE the call: a duplicate `thread_load`
+    // fired by `openInSplit` itself would otherwise be invisible.
+    const loadsBefore = loadsFor('thread-a');
     const result = await splitView.openInSplit('thread-a');
     expect(result.ok).toBe(true);
     flushSync();
     expect(paneEls().length).toBe(2);
     expect(splitView.activePaneId).toBe(splitView.paneOfThread('thread-a')?.id);
-
-    const loadsBefore = mock().invocations.filter(
-      (i) => i.cmd === 'thread_load' && (i.args as { threadId?: string }).threadId === 'thread-a',
-    ).length;
 
     // Sending in the (now active) thread A pane goes out exactly once.
     // Invocations accumulate across the file, so assert the delta.
@@ -3648,11 +3675,7 @@ describe('ChatScreen split view: cross-pane streaming integration', () => {
     await sendIn(activePane, 'ask A again');
 
     expect(requestsFor('thread-a') - requestsBefore).toBe(1);
-    expect(
-      mock().invocations.filter(
-        (i) => i.cmd === 'thread_load' && (i.args as { threadId?: string }).threadId === 'thread-a',
-      ).length,
-    ).toBe(loadsBefore);
+    expect(loadsFor('thread-a')).toBe(loadsBefore);
 
     unmount(instance);
   });
