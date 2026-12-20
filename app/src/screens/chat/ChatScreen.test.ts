@@ -3844,7 +3844,7 @@ describe('ChatScreen split view: cross-pane streaming integration', () => {
   });
 });
 
-describe('ChatScreen split view: file pane placeholder', () => {
+describe('ChatScreen split view: file panes', () => {
   afterEach(() => {
     collections.close();
     resetPaneOwnership();
@@ -3856,6 +3856,25 @@ describe('ChatScreen split view: file pane placeholder', () => {
 
   function chatPaneEls(): HTMLElement[] {
     return [...document.body.querySelectorAll('[data-testid="chat-pane"]')] as HTMLElement[];
+  }
+
+  function dividers(): HTMLElement[] {
+    return [...document.body.querySelectorAll('[data-testid="pane-divider"]')] as HTMLElement[];
+  }
+
+  function basis(el: HTMLElement): number {
+    const match = el.style.flex.match(/^0 0 (\d+)px$/);
+    if (match === null) throw new Error(`not a fixed-basis pane: "${el.style.flex}"`);
+    return Number(match[1]);
+  }
+
+  function dragDivider(handle: HTMLElement, startX: number, endX: number): void {
+    handle.dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: startX, bubbles: true }));
+    flushSync();
+    document.dispatchEvent(new MouseEvent('pointermove', { clientX: endX, bubbles: true }));
+    flushSync();
+    document.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    flushSync();
   }
 
   /** Mount the shell with one chat pane and one file pane. */
@@ -3871,10 +3890,17 @@ describe('ChatScreen split view: file pane placeholder', () => {
           lastModel: null,
         };
       })
-      .respond('get_cwd', undefined);
+      .respond('get_cwd', undefined)
+      .respond('read_text_file', {
+        kind: 'text',
+        content: 'hello from the file',
+        truncated: false,
+        size: 20,
+        mtime: null,
+      });
     const instance = mount(ChatScreen, { target: target() });
     flushSync();
-    const result = splitView.openFile('/tmp/notes.md');
+    const result = splitView.openFile('/tmp/work/notes.md');
     expect(result.ok).toBe(true);
     flushSync();
     splitView.setAvailableWidth(1200);
@@ -3882,26 +3908,57 @@ describe('ChatScreen split view: file pane placeholder', () => {
     return instance;
   }
 
-  it('renders a file pane placeholder with the file name as its title', async () => {
+  it('renders one ChatPane and one FilePane for a mixed layout', async () => {
     const instance = await mountWithFilePane();
+    expect(chatPaneEls()).toHaveLength(1);
     const files = filePaneEls();
     expect(files).toHaveLength(1);
+    // The file pane is the real component: basename title, parent-dir chip,
+    // and no composer (a file pane cannot send anything).
     const title = files[0].querySelector('[data-testid="file-pane-title"]');
     expect(title?.textContent).toBe('notes.md');
-    expect(files[0].querySelector('[data-testid="file-pane-placeholder"]')?.textContent).toBe(
-      'File preview is not available yet.',
+    expect(files[0].querySelector('[data-testid="file-pane-chip"]')?.textContent).toContain(
+      '/tmp/work',
     );
-    // The chat pane is still there next to it.
-    expect(chatPaneEls()).toHaveLength(1);
+    expect(files[0].querySelector('[data-testid="composer-input"]')).toBeNull();
+    // There is exactly one divider between the two panes.
+    expect(dividers()).toHaveLength(1);
     unmount(instance);
   });
 
-  it('gives the file pane a fixed basis that fills the strip', async () => {
+  it('reads the file through read_text_file and renders the content', async () => {
     const instance = await mountWithFilePane();
-    const files = filePaneEls();
-    const match = files[0].style.flex.match(/^0 0 (\d+)px$/);
-    expect(match).not.toBeNull();
-    expect(Number(match?.[1])).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="file-content"]')?.textContent).toBe(
+        'hello from the file',
+      );
+    });
+    const read = mock().invocations.filter((i) => i.cmd === 'read_text_file').pop();
+    expect(read?.args).toEqual({ path: '/tmp/work/notes.md' });
+    unmount(instance);
+  });
+
+  it('gives the file pane a fixed basis that fills the strip together with the chat pane', async () => {
+    const instance = await mountWithFilePane();
+    const file = filePaneEls()[0];
+    const chat = chatPaneEls()[0];
+    expect(basis(file)).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
+    expect(basis(chat)).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
+    expect(basis(file) + basis(chat)).toBe(1200 - 6);
+    unmount(instance);
+  });
+
+  it('still transfers width across the divider between a chat and a file pane', async () => {
+    const instance = await mountWithFilePane();
+    const chat = chatPaneEls()[0];
+    const file = filePaneEls()[0];
+    const beforeChat = basis(chat);
+    const beforeFile = basis(file);
+
+    dragDivider(dividers()[0], 500, 440);
+    expect(basis(chat)).toBe(beforeChat - 60);
+    expect(basis(file)).toBe(beforeFile + 60);
+
     unmount(instance);
   });
 
@@ -3943,14 +4000,32 @@ describe('ChatScreen split view: file pane placeholder', () => {
     unmount(instance);
   });
 
-  it('shows the sidebar restore button in the leftmost pane when the sidebar is collapsed', async () => {
+  it('shows the sidebar restore button in the leftmost file pane when the sidebar is collapsed', async () => {
     const instance = await mountWithFilePane();
+    // Make the file pane the leftmost one: close the chat pane (the file pane
+    // stays as the single survivor).
+    splitView.closePane(splitView.panes[0].id);
+    flushSync();
+    expect(filePaneEls()).toHaveLength(1);
+    expect(chatPaneEls()).toHaveLength(0);
+
     splitView.setSidebarCollapsed(true);
     flushSync();
     expect(document.body.querySelector('aside.sidebar')).toBeNull();
-    // The restore button lives in the leftmost pane, whatever its kind.
+    // The restore button lives in the leftmost pane, whatever its kind, and
+    // sits before the title in the same group.
     const restore = document.body.querySelector('[data-testid="sidebar-restore"]');
     expect(restore).not.toBeNull();
+    const title = document.body.querySelector('[data-testid="file-pane-title"]') as HTMLElement;
+    expect(restore!.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // The restore click asks the store to expand the sidebar again (with a
+    // single file pane the sidebar itself needs a chat pane to render, which
+    // is the shell's existing fallback rule).
+    expect(splitView.sidebarCollapsed).toBe(true);
+    (restore as HTMLButtonElement).click();
+    flushSync();
+    expect(splitView.sidebarCollapsed).toBe(false);
     unmount(instance);
   });
 });

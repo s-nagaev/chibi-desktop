@@ -11,6 +11,7 @@
   import { collections } from '../stores/collections.svelte';
   import ThreadSidebar from './chat/ThreadSidebar.svelte';
   import ChatPane from './chat/ChatPane.svelte';
+  import FilePane from './chat/FilePane.svelte';
   import CollectionView from './chat/CollectionView.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import AttachmentLightbox from './chat/AttachmentLightbox.svelte';
@@ -204,16 +205,6 @@
   // --- Shell-owned delete confirmation (the per-pane trigger) ---------------
 
   /**
-   * The file name of a path: its last segment. The real viewer (task 3)
-   * shows the full path in a chip; the placeholder title only needs the
-   * name.
-   */
-  function fileName(path: string): string {
-    const parts = path.split(/[\\/]/).filter((part) => part !== '');
-    return parts[parts.length - 1] ?? path;
-  }
-
-  /**
    * The message awaiting the strict delete confirmation, together with the
    * pane chat that raised it. Delete is a UI-only hide (see
    * `ChatState.visibleMessages`): the confirmation wording says so, because
@@ -282,60 +273,15 @@
             onHideRequest={(message) => (hideCandidate = { chat: pane.chat, message })}
           />
         {:else}
-          <!-- Placeholder for the file pane: the real viewer component
-               (task 3) replaces this block. It only has to look like a pane
-               (title, close button, activation, width) so the layout and the
-               gates stay honest until then. -->
-          <section
-            class="pane file-pane"
-            class:active={pane.id === splitView.activePaneId}
-            role="group"
-            aria-label="File pane"
-            data-testid="file-pane"
-            data-pane-active={pane.id === splitView.activePaneId}
-            style="flex: 0 0 {splitView.getPaneWidth(pane.id)}px;"
-            onpointerdown={() => splitView.setActivePane(pane.id)}
-            onfocusin={() => splitView.setActivePane(pane.id)}
-          >
-            <div class="main">
-              <header class="topbar">
-                <div class="topbar-group">
-                  {#if splitView.sidebarCollapsed && i === 0}
-                    <button
-                      type="button"
-                      class="pane-restore"
-                      title="Show sidebar"
-                      aria-label="Show sidebar"
-                      onclick={() => splitView.setSidebarCollapsed(false)}
-                      data-testid="sidebar-restore"
-                    >
-                      <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M9.5 2.5v7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M3.5 2.5 7 6 3.5 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                    </button>
-                  {/if}
-                  <h1 data-testid="file-pane-title">{fileName(pane.path)}</h1>
-                </div>
-                <div class="topbar-group topbar-right">
-                  {#if splitView.panes.length > 1}
-                    <button
-                      type="button"
-                      class="pane-close"
-                      title="Close pane"
-                      aria-label="Close pane"
-                      onclick={() => splitView.closePane(pane.id)}
-                      data-testid="pane-close"
-                    >
-                      <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-                    </button>
-                  {/if}
-                </div>
-              </header>
-              <div class="conversation">
-                <p class="file-placeholder" data-testid="file-pane-placeholder">
-                  File preview is not available yet.
-                </p>
-              </div>
-            </div>
-          </section>
+          <FilePane
+            pane={pane}
+            active={pane.id === splitView.activePaneId}
+            canClose={splitView.panes.length > 1}
+            width={splitView.getPaneWidth(pane.id)}
+            restoreSidebar={splitView.sidebarCollapsed && i === 0}
+            onRestoreSidebar={() => splitView.setSidebarCollapsed(false)}
+            onActivate={() => splitView.setActivePane(pane.id)}
+          />
         {/if}
       {/each}
     </div>
@@ -442,94 +388,4 @@
     user-select: none;
   }
 
-  /* File pane placeholder (task 3 replaces it with the real viewer): the
-     same pane geometry as the chat pane, with a muted body line. */
-  .file-pane {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-  }
-
-  .file-pane .main {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-  }
-
-  .file-pane .topbar {
-    display: flex;
-    align-items: center;
-    height: var(--topbar-h);
-    flex: none;
-    padding: 0 var(--sp-5);
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-app);
-  }
-
-  .file-pane .topbar-group {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .file-pane .topbar-right {
-    margin-left: auto;
-    justify-content: flex-end;
-    flex: none;
-  }
-
-  .file-pane .topbar h1 {
-    min-width: 0;
-    font-size: var(--fs-md);
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    color: var(--text-secondary);
-  }
-
-  .file-pane.active .topbar {
-    box-shadow: inset 0 -1px 0 var(--accent-ring);
-  }
-
-  .file-pane.active .topbar h1 {
-    color: var(--text-primary);
-  }
-
-  .file-pane .pane-close,
-  .file-pane .pane-restore {
-    display: grid;
-    place-items: center;
-    width: 22px;
-    height: 22px;
-    flex: none;
-    border-radius: var(--r-sm);
-    color: var(--text-faint);
-    line-height: 0;
-  }
-
-  .file-pane .pane-close:hover,
-  .file-pane .pane-restore:hover {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-  }
-
-  .file-pane .conversation {
-    flex: 1;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    min-height: 0;
-    padding: var(--sp-5);
-  }
-
-  .file-placeholder {
-    margin: 0;
-    color: var(--text-muted);
-    font-size: var(--fs-md);
-  }
 </style>
