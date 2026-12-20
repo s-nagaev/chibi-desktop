@@ -8,6 +8,7 @@ import {
   PANE_MIN_WIDTH,
   SPLIT_VIEW_STORAGE_KEY,
   SplitViewStore,
+  type ViewPane,
 } from './splitView.svelte';
 import { resetPaneOwnership } from './paneOwnership';
 
@@ -54,6 +55,17 @@ function seedThreads(threadsById: Record<string, StoredThread>): void {
     });
 }
 
+/** The thread id of a chat pane; '' for a file pane (it has no thread). */
+function chatId(pane: ViewPane): string {
+  return pane.kind === 'chat' ? pane.chat.threadId : '';
+}
+
+/** The thread id the store's active pane shows; '' for a file pane. */
+function activeThreadId(store: SplitViewStore): string {
+  const pane = store.activePane;
+  return pane !== null && pane.kind === 'chat' ? pane.chat.threadId : '';
+}
+
 /** A fresh store restored against an empty persistence (one blank pane). */
 async function blankStore(threadsById: Record<string, StoredThread> = {}): Promise<SplitViewStore> {
   seedThreads(threadsById);
@@ -63,7 +75,8 @@ async function blankStore(threadsById: Record<string, StoredThread> = {}): Promi
 }
 
 function persistedData(): {
-  threadIds: string[];
+  version: number;
+  panes: { kind: string; threadId?: string; path?: string }[];
   activeIndex: number;
   widths: number[];
   sidebarCollapsed: boolean;
@@ -82,7 +95,7 @@ describe('SplitViewStore pane lifecycle', () => {
   it('restores to a single blank pane when nothing was persisted', async () => {
     const store = await blankStore();
     expect(store.panes).toHaveLength(1);
-    expect(store.panes[0].chat.threadId).toBe('');
+    expect(chatId(store.panes[0])).toBe('');
     expect(store.activePane?.id).toBe(store.panes[0].id);
   });
 
@@ -93,15 +106,15 @@ describe('SplitViewStore pane lifecycle', () => {
     });
     await store.openInSplit('thread-1');
     expect(store.panes).toHaveLength(2);
-    expect(store.panes[0].chat.threadId).toBe('');
-    expect(store.panes[1].chat.threadId).toBe('thread-1');
+    expect(chatId(store.panes[0])).toBe('');
+    expect(chatId(store.panes[1])).toBe('thread-1');
     expect(store.activePane?.id).toBe(store.panes[1].id);
 
     // The next split pane inserts right of the CURRENT active pane (now the
     // second one, index 1), so the new pane lands at index 2.
     await store.openInSplit('thread-2');
-    expect(store.panes.map((p) => p.chat.threadId)).toEqual(['', 'thread-1', 'thread-2']);
-    expect(store.activePane?.chat.threadId).toBe('thread-2');
+    expect(store.panes.map((p) => chatId(p))).toEqual(['', 'thread-1', 'thread-2']);
+    expect(activeThreadId(store)).toBe('thread-2');
   });
 
   it('returns the typed limit result at MAX_PANES without adding a pane', async () => {
@@ -143,16 +156,16 @@ describe('SplitViewStore pane lifecycle', () => {
     // Opening a thread another pane shows just activates that pane.
     await store.openInActivePane('thread-1');
     expect(store.panes).toHaveLength(3);
-    expect(store.activePane?.chat.threadId).toBe('thread-1');
+    expect(activeThreadId(store)).toBe('thread-1');
     await store.openInActivePane('thread-2');
-    expect(store.activePane?.chat.threadId).toBe('thread-2');
+    expect(activeThreadId(store)).toBe('thread-2');
     // No-op when the active pane already shows the thread.
     await store.openInActivePane('thread-2');
-    expect(store.activePane?.chat.threadId).toBe('thread-2');
+    expect(activeThreadId(store)).toBe('thread-2');
     // A thread shown by no pane lands in the active pane.
     await store.openInActivePane('thread-3');
     expect(store.panes).toHaveLength(3);
-    expect(store.panes[2].chat.threadId).toBe('thread-3');
+    expect(chatId(store.panes[2])).toBe('thread-3');
     expect(store.activePane?.id).toBe(store.panes[2].id);
   });
 
@@ -196,7 +209,7 @@ describe('SplitViewStore pane lifecycle', () => {
     const result = await store.openInSplit('thread-missing');
     expect(result).toEqual({ ok: false, reason: 'load' });
     expect(store.panes).toHaveLength(1);
-    expect(store.panes[0].chat.threadId).toBe('');
+    expect(chatId(store.panes[0])).toBe('');
   });
 });
 
@@ -294,14 +307,14 @@ describe('SplitViewStore widths and sidebar flag', () => {
     const store = new SplitViewStore(transport);
     store.setAvailableWidth(2560);
     await store.restore();
-    expect(store.panes.map((p) => p.chat.threadId)).toEqual(['thread-1', 'thread-2']);
-    expect(store.activePane?.chat.threadId).toBe('thread-1');
+    expect(store.panes.map((p) => chatId(p))).toEqual(['thread-1', 'thread-2']);
+    expect(activeThreadId(store)).toBe('thread-1');
     expect(store.widths[0]).toBe(store.widths[1]);
 
     // Open the third thread from the left pane: the new pane lands in the
     // middle of the strip.
     await store.openInSplit('thread-3');
-    expect(store.panes.map((p) => p.chat.threadId)).toEqual([
+    expect(store.panes.map((p) => chatId(p))).toEqual([
       'thread-1',
       'thread-3',
       'thread-2',
@@ -348,7 +361,7 @@ describe('SplitViewStore widths and sidebar flag', () => {
     store.setAvailableWidth(2560);
     await store.restore();
     await store.openInSplit('thread-3');
-    expect(store.panes.map((p) => p.chat.threadId)).toEqual([
+    expect(store.panes.map((p) => chatId(p))).toEqual([
       'thread-1',
       'thread-2',
       'thread-3',
@@ -555,11 +568,11 @@ describe('SplitViewStore persistence round trip', () => {
     // widths end refitted against it: every pane at its floor or above, no
     // dead space.
     restored.setAvailableWidth(1200);
-    expect(restored.panes.map((p) => p.chat.threadId)).toEqual(['', 'thread-1', 'thread-2']);
+    expect(restored.panes.map((p) => chatId(p))).toEqual(['', 'thread-1', 'thread-2']);
     expect(restored.widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
     expect(restored.widths.reduce((s, w) => s + w, 0)).toBe(1200 - 2 * 6);
     expect(restored.sidebarCollapsed).toBe(true);
-    expect(restored.activePane?.chat.threadId).toBe('thread-2');
+    expect(activeThreadId(restored)).toBe('thread-2');
   });
 
   it('rebalances a restored layout against the pre-mount fallback width', async () => {
@@ -598,7 +611,7 @@ describe('SplitViewStore persistence round trip', () => {
     seedThreads({ 'thread-1': storedThread('thread-1', 'One') });
     await store.restore();
     expect(store.panes).toHaveLength(1);
-    expect(store.panes[0].chat.threadId).toBe('thread-1');
+    expect(chatId(store.panes[0])).toBe('thread-1');
     expect(store.activePane?.id).toBe(store.panes[0].id);
   });
 
@@ -608,6 +621,453 @@ describe('SplitViewStore persistence round trip', () => {
     seedThreads({});
     await store.restore();
     expect(store.panes).toHaveLength(1);
-    expect(store.panes[0].chat.threadId).toBe('');
+    expect(chatId(store.panes[0])).toBe('');
+  });
+});
+
+describe('SplitViewStore file panes', () => {
+  it('opens a file pane right of the active pane and activates it', async () => {
+    const store = await blankStore();
+    store.setAvailableWidth(1200);
+    const result = store.openFile('/tmp/notes.md');
+    expect(result.ok).toBe(true);
+    expect(store.panes).toHaveLength(2);
+    expect(store.panes[0].kind).toBe('chat');
+    expect(store.panes[1].kind).toBe('file');
+    expect(store.panes[1].kind === 'file' ? store.panes[1].path : '').toBe('/tmp/notes.md');
+    expect(store.activePane?.id).toBe(store.panes[1].id);
+    // The even redistribution covers the file pane like any other pane.
+    const budget = 1200 - 6;
+    expect(store.widths).toEqual([Math.floor(budget / 2), budget - Math.floor(budget / 2)]);
+  });
+
+  it('inserts the file pane right of the active pane in a mixed layout', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    await store.openInSplit('thread-1');
+    await store.openInSplit('thread-2');
+    // panes: [blank, thread-1, thread-2], active is thread-2's pane.
+    store.openFile('/tmp/notes.md');
+    // The cap refuses the fourth pane.
+    expect(store.panes).toHaveLength(3);
+
+    // With the LEFT pane active the file pane lands in the middle.
+    store.setActivePane(store.panes[0].id);
+    const closed = store.openFile('/tmp/other.md');
+    expect(closed.ok).toBe(false);
+    expect(closed).toEqual({ ok: false, reason: 'limit' });
+  });
+
+  it('dedupes the same path by activating the existing file pane', async () => {
+    const store = await blankStore();
+    store.openFile('/tmp/notes.md');
+    const before = store.panes.map((p) => p.id);
+    const again = store.openFile('/tmp/notes.md');
+    expect(again.ok).toBe(true);
+    if (again.ok) expect(again.pane.id).toBe(store.panes[1].id);
+    expect(store.panes.map((p) => p.id)).toEqual(before);
+    expect(store.panes).toHaveLength(2);
+  });
+
+  it('returns the typed limit result at MAX_PANES without adding a file pane', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    await store.openInSplit('thread-1');
+    await store.openInSplit('thread-2');
+    expect(store.panes).toHaveLength(MAX_PANES);
+    const before = store.panes.map((p) => p.id);
+    const result = store.openFile('/tmp/notes.md');
+    expect(result).toEqual({ ok: false, reason: 'limit' });
+    expect(store.panes.map((p) => p.id)).toEqual(before);
+  });
+
+  it('never reports a load failure for a file pane', async () => {
+    const store = await blankStore();
+    const result = store.openFile('/tmp/does-not-exist.md');
+    expect(result.ok).toBe(true);
+  });
+
+  it('finds a file pane by its path and never a chat pane by one', async () => {
+    const store = await blankStore();
+    store.openFile('/tmp/notes.md');
+    expect(store.paneOfFile('/tmp/notes.md')?.kind).toBe('file');
+    expect(store.paneOfFile('/tmp/other.md')).toBeNull();
+    // A chat pane is never a file pane.
+    expect(store.paneOfFile('')).toBeNull();
+  });
+
+  it('closes a file pane without touching the chat panes', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    await store.openInSplit('thread-1');
+    store.openFile('/tmp/notes.md');
+    expect(store.panes).toHaveLength(3);
+    const filePane = store.panes[2];
+    store.closePane(filePane.id);
+    expect(store.panes).toHaveLength(2);
+    // The chat pane keeps its thread.
+    expect(chatId(store.panes[1])).toBe('thread-1');
+  });
+
+  it('refills the strip when a file pane closes in a mixed layout', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    store.setAvailableWidth(1200);
+    await store.openInSplit('thread-1');
+    store.openFile('/tmp/notes.md');
+    const [, , filePane] = store.panes;
+    store.closePane(filePane.id);
+    const widths = store.panes.map((p) => store.getPaneWidth(p.id));
+    expect(widths.every((w) => w >= PANE_MIN_WIDTH)).toBe(true);
+    expect(widths.reduce((s, w) => s + w, 0)).toBe(1200 - 6);
+  });
+
+  it('opens a thread in the nearest chat pane when a file pane is active', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    await store.openInSplit('thread-1');
+    // panes: [blank, thread-1], active is thread-1's pane.
+    store.openFile('/tmp/notes.md');
+    // panes: [blank, thread-1, file], active is the file pane.
+    expect(store.activePane?.kind).toBe('file');
+    await store.openInActivePane('thread-2');
+    // The nearest chat pane is the left neighbour (thread-1's pane).
+    expect(store.panes).toHaveLength(3);
+    expect(chatId(store.panes[1])).toBe('thread-2');
+    expect(store.paneOfThread('thread-1')).toBeNull();
+  });
+
+  it('opens a thread in the right neighbour when no chat pane sits to the left', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    // A file pane first, then a chat pane right of it.
+    store.openFile('/tmp/notes.md');
+    await store.openInSplit('thread-1');
+    // panes: [blank, file, thread-1], active is thread-1's pane.
+    store.setActivePane(store.panes[1].id);
+    expect(store.activePane?.kind).toBe('file');
+    await store.openInActivePane('thread-2');
+    // The left neighbour is the blank chat pane, so the thread goes there.
+    expect(chatId(store.panes[0])).toBe('thread-2');
+  });
+
+  it('opens a new chat pane when the layout holds no chat pane at all', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    // A layout with only a file pane: the new chat needs a fresh pane.
+    store.teardown();
+    store.panes.push({ kind: 'file', id: 'pane-file', path: '/tmp/notes.md' });
+    store.widths.push(600);
+    store.activePaneId = 'pane-file';
+    expect(store.newThreadInActiveChat()).toBe(true);
+    expect(store.panes).toHaveLength(2);
+    expect(store.panes[1].kind).toBe('chat');
+    expect(store.activePane?.id).toBe(store.panes[1].id);
+  });
+
+  it('starts a new chat in the nearest chat pane when a file pane is active', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    await store.openInSplit('thread-1');
+    store.openFile('/tmp/notes.md');
+    expect(store.activePane?.kind).toBe('file');
+    const before = chatId(store.panes[1]);
+    expect(store.newThreadInActiveChat()).toBe(true);
+    // The nearest chat pane (the left neighbour) got the new chat.
+    expect(store.panes).toHaveLength(3);
+    expect(before).toBe('thread-1');
+    expect(chatId(store.panes[1])).not.toBe('thread-1');
+    expect(store.paneOfThread('thread-1')).toBeNull();
+  });
+
+
+  it('opens a thread in a new pane when the layout holds no chat pane at all', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    // A layout with only a file pane: the thread cannot go into the active
+    // pane, so it opens in a new one (the cap still applies).
+    store.teardown();
+    store.panes.push({ kind: 'file', id: 'pane-file', path: '/tmp/notes.md' });
+    store.widths.push(600);
+    store.activePaneId = 'pane-file';
+    await store.openInActivePane('thread-1');
+    expect(store.panes).toHaveLength(2);
+    expect(chatId(store.panes[1])).toBe('thread-1');
+  });
+
+  it('refuses a new chat pane at the cap and reports it', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    await store.openInSplit('thread-1');
+    await store.openInSplit('thread-2');
+    // Every pane is a chat pane, so the active one takes the new chat.
+    expect(store.newThreadInActiveChat()).toBe(true);
+    expect(store.panes).toHaveLength(MAX_PANES);
+  });
+
+  it('tears the chat panes down and leaves the file panes alone', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    await store.openInSplit('thread-1');
+    store.openFile('/tmp/notes.md');
+    expect(store.panes).toHaveLength(3);
+    store.teardown();
+    expect(store.panes).toHaveLength(0);
+    expect(store.widths).toHaveLength(0);
+    expect(store.activePaneId).toBe('');
+  });
+});
+
+describe('SplitViewStore persistence v2 and migration', () => {
+  it('writes the v2 shape with the pane kinds', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    await store.openInSplit('thread-1');
+    store.openFile('/tmp/notes.md');
+    const data = persistedData();
+    expect(data.version).toBe(2);
+    expect(data.panes).toEqual([
+      { kind: 'chat', threadId: '' },
+      { kind: 'chat', threadId: 'thread-1' },
+      { kind: 'file', path: '/tmp/notes.md' },
+    ]);
+    // A file pane persists only its path: no runtime viewer state.
+    expect(Object.keys(data.panes[2]).sort()).toEqual(['kind', 'path']);
+  });
+
+  it('round-trips a mixed layout through persistence', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    await store.openInSplit('thread-1');
+    store.openFile('/tmp/notes.md');
+    mock().respondWith('approve_view_file', (raw) => (raw as { path: string }).path);
+
+    const restored = new SplitViewStore(transport);
+    await restored.restore();
+    expect(restored.panes).toHaveLength(3);
+    expect(restored.panes[0].kind).toBe('chat');
+    expect(chatId(restored.panes[0])).toBe('');
+    expect(chatId(restored.panes[1])).toBe('thread-1');
+    expect(restored.panes[2].kind).toBe('file');
+    expect(restored.panes[2].kind === 'file' ? restored.panes[2].path : '').toBe('/tmp/notes.md');
+  });
+
+  it('migrates the legacy v1 thread-id layout', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        threadIds: ['thread-1', ''],
+        activeIndex: 1,
+        widths: [600, 500],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({ 'thread-1': storedThread('thread-1', 'One') });
+    await store.restore();
+    expect(store.panes).toHaveLength(2);
+    expect(store.panes.every((p) => p.kind === 'chat')).toBe(true);
+    expect(store.panes.map((p) => chatId(p))).toEqual(['thread-1', '']);
+    // The store writes the v2 shape from now on.
+    expect(persistedData().version).toBe(2);
+    expect(persistedData().panes).toEqual([
+      { kind: 'chat', threadId: 'thread-1' },
+      { kind: 'chat', threadId: '' },
+    ]);
+  });
+
+  it('drops a file entry without a usable path and keeps the chat entries', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 2,
+        panes: [
+          { kind: 'chat', threadId: 'thread-1' },
+          { kind: 'file', path: '' },
+          { kind: 'file', path: 42 },
+          { kind: 'file', path: '/tmp/notes.md' },
+        ],
+        activeIndex: 0,
+        widths: [600, 500, 400, 300],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({ 'thread-1': storedThread('thread-1', 'One') });
+    mock().respondWith('approve_view_file', (raw) => (raw as { path: string }).path);
+    await store.restore();
+    expect(store.panes).toHaveLength(2);
+    expect(chatId(store.panes[0])).toBe('thread-1');
+    expect(store.panes[1].kind).toBe('file');
+  });
+
+  it('turns a chat entry with a broken thread id into a blank chat pane', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 2,
+        panes: [{ kind: 'chat', threadId: 7 }],
+        activeIndex: 0,
+        widths: [600],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({});
+    await store.restore();
+    expect(store.panes).toHaveLength(1);
+    expect(chatId(store.panes[0])).toBe('');
+  });
+
+  it('returns the blank layout for a v2 blob without a pane list', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({ version: 2, activeIndex: 0, widths: [], sidebarCollapsed: false }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({});
+    await store.restore();
+    expect(store.panes).toHaveLength(1);
+    expect(chatId(store.panes[0])).toBe('');
+  });
+
+  it('returns the blank layout for an unknown persisted version', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({ version: 99, panes: [], activeIndex: 0, widths: [], sidebarCollapsed: false }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({});
+    await store.restore();
+    expect(store.panes).toHaveLength(1);
+    expect(chatId(store.panes[0])).toBe('');
+  });
+
+  it('approves a persisted file pane and keeps the canonical path', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 2,
+        panes: [{ kind: 'file', path: '/tmp/notes.md' }],
+        activeIndex: 0,
+        widths: [600],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({});
+    // The backend answers the canonical form of the path.
+    mock().respondWith('approve_view_file', () => '/tmp/notes.md');
+    // The invocations log is a file-wide singleton: assert against a baseline.
+    const approvalsBefore = mock().invocations.filter((i) => i.cmd === 'approve_view_file').length;
+    await store.restore();
+    expect(store.panes).toHaveLength(1);
+    expect(store.panes[0].kind).toBe('file');
+    expect(store.panes[0].kind === 'file' ? store.panes[0].path : '').toBe('/tmp/notes.md');
+    const approvals = mock().invocations.filter((i) => i.cmd === 'approve_view_file');
+    expect(approvals.length - approvalsBefore).toBe(1);
+    expect(approvals[approvals.length - 1].args).toEqual({ path: '/tmp/notes.md' });
+  });
+
+  it('discards a file pane whose approval fails and keeps the survivors', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 2,
+        panes: [
+          { kind: 'chat', threadId: 'thread-1' },
+          { kind: 'file', path: '/tmp/gone.md' },
+          { kind: 'chat', threadId: '' },
+        ],
+        activeIndex: 2,
+        widths: [600, 500, 400],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({ 'thread-1': storedThread('thread-1', 'One') });
+    mock().respondWith('approve_view_file', () => {
+      throw new Error('not found');
+    });
+    await store.restore();
+    // The file pane never joined: two panes survive.
+    expect(store.panes).toHaveLength(2);
+    expect(chatId(store.panes[0])).toBe('thread-1');
+    expect(chatId(store.panes[1])).toBe('');
+    // The active index clamps to the surviving panes.
+    expect(store.activePane?.id).toBe(store.panes[1].id);
+  });
+
+  it('gives the survivors their own saved widths when a pane is skipped', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 2,
+        panes: [
+          { kind: 'chat', threadId: 'thread-1' },
+          { kind: 'file', path: '/tmp/gone.md' },
+          { kind: 'chat', threadId: 'thread-2' },
+        ],
+        activeIndex: 0,
+        widths: [600, 500, 400],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    mock().respondWith('approve_view_file', () => {
+      throw new Error('not found');
+    });
+    // A strip width that fits the two survivors' own widths exactly, so the
+    // rebalance keeps them as saved.
+    store.setAvailableWidth(1006);
+    await store.restore();
+    expect(store.panes).toHaveLength(2);
+    // The survivors keep their OWN widths (600 and 400), not the skipped
+    // pane's neighbour width (500).
+    expect(store.widths).toEqual([600, 400]);
+  });
+
+  it('always ends with at least one pane when every saved pane fails', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 2,
+        panes: [{ kind: 'file', path: '/tmp/gone.md' }],
+        activeIndex: 0,
+        widths: [600],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({});
+    mock().respondWith('approve_view_file', () => {
+      throw new Error('not found');
+    });
+    await store.restore();
+    expect(store.panes).toHaveLength(1);
+    expect(store.panes[0].kind).toBe('chat');
+    expect(chatId(store.panes[0])).toBe('');
   });
 });

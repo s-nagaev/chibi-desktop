@@ -3713,7 +3713,8 @@ describe('ChatScreen split view: cross-pane streaming integration', () => {
     // Pane 1 does not park thread B's frames as a background turn for
     // thread A: its orphan counter (delta frames the ownership guard must
     // block from being stashed) stays at zero.
-    expect(splitView.panes[0].chat.orphanDeltaCount).toBe(0);
+    const firstPane = splitView.panes[0];
+    expect(firstPane?.kind === 'chat' ? firstPane.chat.orphanDeltaCount : -1).toBe(0);
 
     // Exactly one copy saved to the threads store: the owner's own save.
     // The non-owner's duplicate persist is fully asynchronous
@@ -3839,6 +3840,117 @@ describe('ChatScreen split view: cross-pane streaming integration', () => {
     flushSync();
     expect(mock().invocations.filter((i) => i.cmd === 'send_request').length).toBe(requestsBefore);
 
+    unmount(instance);
+  });
+});
+
+describe('ChatScreen split view: file pane placeholder', () => {
+  afterEach(() => {
+    collections.close();
+    resetPaneOwnership();
+  });
+
+  function filePaneEls(): HTMLElement[] {
+    return [...document.body.querySelectorAll('[data-testid="file-pane"]')] as HTMLElement[];
+  }
+
+  function chatPaneEls(): HTMLElement[] {
+    return [...document.body.querySelectorAll('[data-testid="chat-pane"]')] as HTMLElement[];
+  }
+
+  /** Mount the shell with one chat pane and one file pane. */
+  async function mountWithFilePane() {
+    seed();
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        return {
+          id,
+          title: `Pane ${id}`,
+          messages: [{ id: 'm1', role: 'user', content: 'question' }],
+          lastModel: null,
+        };
+      })
+      .respond('get_cwd', undefined);
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const result = splitView.openFile('/tmp/notes.md');
+    expect(result.ok).toBe(true);
+    flushSync();
+    splitView.setAvailableWidth(1200);
+    flushSync();
+    return instance;
+  }
+
+  it('renders a file pane placeholder with the file name as its title', async () => {
+    const instance = await mountWithFilePane();
+    const files = filePaneEls();
+    expect(files).toHaveLength(1);
+    const title = files[0].querySelector('[data-testid="file-pane-title"]');
+    expect(title?.textContent).toBe('notes.md');
+    expect(files[0].querySelector('[data-testid="file-pane-placeholder"]')?.textContent).toBe(
+      'File preview is not available yet.',
+    );
+    // The chat pane is still there next to it.
+    expect(chatPaneEls()).toHaveLength(1);
+    unmount(instance);
+  });
+
+  it('gives the file pane a fixed basis that fills the strip', async () => {
+    const instance = await mountWithFilePane();
+    const files = filePaneEls();
+    const match = files[0].style.flex.match(/^0 0 (\d+)px$/);
+    expect(match).not.toBeNull();
+    expect(Number(match?.[1])).toBeGreaterThanOrEqual(PANE_MIN_WIDTH);
+    unmount(instance);
+  });
+
+  it('closes the file pane from its close button', async () => {
+    const instance = await mountWithFilePane();
+    expect(filePaneEls()).toHaveLength(1);
+    const close = filePaneEls()[0].querySelector('[data-testid="pane-close"]') as HTMLButtonElement;
+    expect(close).not.toBeNull();
+    close.click();
+    flushSync();
+    expect(filePaneEls()).toHaveLength(0);
+    expect(chatPaneEls()).toHaveLength(1);
+    unmount(instance);
+  });
+
+  it('activates the file pane on a pointerdown', async () => {
+    const instance = await mountWithFilePane();
+    const files = filePaneEls();
+    // The open activated the file pane; activate the chat pane first so the
+    // pointerdown on the file pane is a real switch.
+    splitView.setActivePane(splitView.panes[0].id);
+    flushSync();
+    expect(files[0].getAttribute('data-pane-active')).toBe('false');
+    files[0].dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    flushSync();
+    expect(files[0].getAttribute('data-pane-active')).toBe('true');
+    expect(splitView.activePane?.kind).toBe('file');
+    unmount(instance);
+  });
+
+  it('keeps the sidebar visible while a file pane is active', async () => {
+    const instance = await mountWithFilePane();
+    // The file pane is the active one (the open activated it).
+    expect(splitView.activePane?.kind).toBe('file');
+    // The sidebar and the whole pane strip stay rendered: a file pane holds
+    // no chat, but the layout must not collapse.
+    expect(document.body.querySelector('[data-testid="split-panes"]')).not.toBeNull();
+    expect(document.body.querySelector('aside.sidebar')).not.toBeNull();
+    unmount(instance);
+  });
+
+  it('shows the sidebar restore button in the leftmost pane when the sidebar is collapsed', async () => {
+    const instance = await mountWithFilePane();
+    splitView.setSidebarCollapsed(true);
+    flushSync();
+    expect(document.body.querySelector('aside.sidebar')).toBeNull();
+    // The restore button lives in the leftmost pane, whatever its kind.
+    const restore = document.body.querySelector('[data-testid="sidebar-restore"]');
+    expect(restore).not.toBeNull();
     unmount(instance);
   });
 });

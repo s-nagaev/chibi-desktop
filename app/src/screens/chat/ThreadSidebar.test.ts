@@ -11,7 +11,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
-import { SPLIT_VIEW_STORAGE_KEY, splitView } from './splitView.svelte';
+import { SPLIT_VIEW_STORAGE_KEY, splitView, type ViewPane } from './splitView.svelte';
 import { transport } from '../../transport';
 import { playback } from '../../stores/playback.svelte';
 import { threads } from '../../stores/threads.svelte';
@@ -663,6 +663,24 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
     return pane?.querySelector('[data-testid="thread-title"]')?.textContent ?? null;
   }
 
+  /** The thread id the store's active pane shows; '' for a file pane. */
+  function activeThreadId(): string {
+    const pane = splitView.activePane;
+    return pane !== null && pane.kind === 'chat' ? pane.chat.threadId : '';
+  }
+
+  /** The message count of the store's active pane; 0 for a file pane. */
+  function activePaneMessages(): number {
+    const pane = splitView.activePane;
+    return pane !== null && pane.kind === 'chat' ? pane.chat.messages.length : 0;
+  }
+
+  /** The thread id of a pane; '' for a file pane (it has no thread). */
+  function paneThreadId(pane: ViewPane | null | undefined): string {
+    if (pane === null || pane === undefined) return '';
+    return pane.kind === 'chat' ? pane.chat.threadId : '';
+  }
+
   function contextMenu(rowEl: Element): void {
     rowEl.dispatchEvent(
       new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 12, clientY: 30 }),
@@ -716,7 +734,7 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
     flushSync();
     await vi.waitFor(() => {
       expect(panes()).toHaveLength(2);
-      expect(splitView.activePane?.chat.threadId).toBe('t-a');
+      expect(activeThreadId()).toBe('t-a');
     });
     // The menu closed on the click and no dialog blocks the open.
     expect(document.body.querySelector('[data-testid="thread-context-menu"]')).toBeNull();
@@ -783,12 +801,12 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
     await vi.waitFor(() => {
       expect(mock().invocations.filter((i) => i.cmd === 'get_cwd').length).toBeGreaterThan(opens);
     });
-    expect(splitView.activePane?.chat.threadId).toBe('t-a');
+    expect(activeThreadId()).toBe('t-a');
     expect(rowContainer('t-a').classList.contains('active')).toBe(true);
 
     // Opening t-b in a split pane makes its pane the active one.
     await splitOpen('t-b');
-    expect(splitView.activePane?.chat.threadId).toBe('t-b');
+    expect(activeThreadId()).toBe('t-b');
     expect(rowContainer('t-b').classList.contains('active')).toBe(true);
     expect(rowContainer('t-a').classList.contains('active')).toBe(false);
     // t-a is open in a NON-active pane: marked, t-b is not.
@@ -800,7 +818,7 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
     const paneCount = panes().length;
     const loads = mock().invocations.filter((i) => i.cmd === 'thread_load').length;
     row('t-a').click();
-    await vi.waitFor(() => expect(splitView.activePane?.chat.threadId).toBe('t-a'));
+    await vi.waitFor(() => expect(activeThreadId()).toBe('t-a'));
     expect(panes().length).toBe(paneCount);
     expect(mock().invocations.filter((i) => i.cmd === 'thread_load').length).toBe(loads);
     expect(rowContainer('t-a').classList.contains('active')).toBe(true);
@@ -817,17 +835,41 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
     const instance = await mountChat();
     await republish([meta('t-a', 1)]);
     await splitOpen('t-a');
-    expect(splitView.activePane?.chat.threadId).toBe('t-a');
+    expect(activeThreadId()).toBe('t-a');
 
     menuAction('new-chat').click();
     flushSync();
     // The active pane reset to a blank chat; the other pane keeps its thread.
     expect(splitView.panes).toHaveLength(2);
-    expect(splitView.activePane?.chat.threadId).not.toBe('t-a');
-    expect(splitView.activePane?.chat.messages).toHaveLength(0);
+    expect(activeThreadId()).not.toBe('t-a');
+    expect(activePaneMessages()).toBe(0);
     expect(activePaneTitle()).toBe('New chat');
     const other = splitView.panes.find((p) => p.id !== splitView.activePaneId);
-    expect(other?.chat.threadId).toBe('');
+    expect(paneThreadId(other)).toBe('');
+
+    unmount(instance);
+  });
+
+  it('starts the new chat in the nearest chat pane when a file pane is active', async () => {
+    seed();
+    scriptLoads();
+
+    const instance = await mountChat();
+    await republish([meta('t-a', 1)]);
+    await splitOpen('t-a');
+    // A file pane opens next to the chat and becomes the active pane.
+    const opened = splitView.openFile('/tmp/notes.md');
+    expect(opened.ok).toBe(true);
+    flushSync();
+    expect(splitView.activePane?.kind).toBe('file');
+
+    menuAction('new-chat').click();
+    flushSync();
+    // The new chat landed in the nearest chat pane (the left neighbour), not
+    // in the file pane.
+    expect(splitView.panes).toHaveLength(3);
+    expect(splitView.paneOfThread('t-a')).toBeNull();
+    expect(splitView.chatPanes().some((pane) => pane.chat.threadId !== 't-a')).toBe(true);
 
     unmount(instance);
   });
@@ -906,8 +948,8 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
       threadId: forkArgs.newThreadId,
       content: '✅ Thread cloned: t-a (ID: 42). 1 messages copied.',
     });
-    await vi.waitFor(() => expect(paneA?.chat.threadId).toBe(forkArgs.newThreadId));
-    expect(splitView.activePane?.chat.threadId).toBe('t-b');
+    await vi.waitFor(() => expect(paneThreadId(paneA)).toBe(forkArgs.newThreadId));
+    expect(activeThreadId()).toBe('t-b');
 
     unmount(instance);
   });
@@ -952,7 +994,7 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
     await republish([meta('t-solo', 1)]);
     // The row click opens it in the single (active) pane.
     row('t-solo').click();
-    await vi.waitFor(() => expect(splitView.activePane?.chat.threadId).toBe('t-solo'));
+    await vi.waitFor(() => expect(activeThreadId()).toBe('t-solo'));
 
     contextMenu(row('t-solo'));
     menuAction('thread-delete-action').click();
@@ -964,7 +1006,7 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
       );
       // closePane is a no-op for the last remaining pane: the pane replaces
       // the deleted conversation with a fresh chat instead.
-      expect(splitView.activePane?.chat.threadId).not.toBe('t-solo');
+      expect(activeThreadId()).not.toBe('t-solo');
       expect(activePaneTitle()).toBe('New chat');
     });
     expect(panes()).toHaveLength(1);

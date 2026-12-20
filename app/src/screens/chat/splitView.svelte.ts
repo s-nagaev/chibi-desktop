@@ -1,17 +1,23 @@
 /**
- * Split view state for the chat area: up to `MAX_PANES` panes, each owning a
- * `ChatState` instance (its own thread, transcript and composer). The store
- * owns pane lifecycle (open, dedupe, close, activate), per-pane widths and
- * the sidebar collapse flag, and persists the whole layout in localStorage
- * (`chibi-split-view`) with the same try/catch degrade-to-session-only
- * pattern as `sidebarWidth.ts`.
+ * Split view state for the chat area: up to `MAX_PANES` panes, each one a
+ * chat pane (owning a `ChatState` instance with its own thread, transcript
+ * and composer) or a file pane (a canonical path, read lazily by the pane
+ * component). The store owns pane lifecycle (open, dedupe, close, activate),
+ * per-pane widths and the sidebar collapse flag, and persists the whole
+ * layout in localStorage (`chibi-split-view`) with the same try/catch
+ * degrade-to-session-only pattern as `sidebarWidth.ts`.
  *
- * Ownership: every pane claims its thread in the shared registry
+ * Ownership: every chat pane claims its thread in the shared registry
  * (`paneOwnership.ts`, claimed by `ChatState` itself on every thread change),
  * so a pane ignores frames of threads owned by another pane. The panes'
  * transport subscriptions attach at pane creation (`createPane`), and the
  * shell (ChatScreen) only ever reads `panes` / `activePane`: the store is
  * the single writer of the pane list.
+ *
+ * A pane is a discriminated union (`ViewPane`): the `kind` field decides
+ * what a pane holds. Chat panes carry a live `ChatState`; file panes carry
+ * a canonical path and nothing else (the viewer state lives in the pane
+ * component and is never persisted).
  */
 import { transport } from '../../transport';
 import type { ChibiTransport } from '../../transport/types';
@@ -37,19 +43,55 @@ export const SPLIT_VIEW_STORAGE_KEY = 'chibi-split-view';
 const DRAG_PERSIST_DEBOUNCE_MS = 400;
 
 /** One chat area pane: a stable id plus its own chat state machine. */
-export interface ChatPane {
+export interface ChatPaneView {
+  kind: 'chat';
   id: string;
   chat: ChatState;
 }
 
-/** `openInSplit` outcome: the new (or deduped) pane, or why nothing opened. */
+/**
+ * One file area pane: a stable id plus the canonical path of the file it
+ * shows. The path is the only persisted runtime state of a file pane; the
+ * viewer state (loading, error, scroll) lives in the pane component.
+ */
+export interface FilePaneView {
+  kind: 'file';
+  id: string;
+  path: string;
+}
+
+/** A pane of the split view: a chat pane or a file pane. */
+export type ViewPane = ChatPaneView | FilePaneView;
+
+/** `openInSplit` / `openFile` outcome: the new (or deduped) pane, or why nothing opened. */
 export type OpenSplitResult =
-  | { ok: true; pane: ChatPane }
+  | { ok: true; pane: ViewPane }
   | { ok: false; reason: 'limit' | 'load' };
 
-/** The persisted layout mirror. `threadIds` may contain `''` for a blank pane. */
-interface PersistedSplitView {
-  threadIds: string[];
+/**
+ * One persisted pane: a chat pane (by thread id, `''` for a blank pane) or
+ * a file pane (by canonical path). Nothing else about a pane is persisted.
+ */
+type PersistedPane =
+  | { kind: 'chat'; threadId: string }
+  | { kind: 'file'; path: string };
+
+/** The persisted layout mirror, version 2. */
+interface PersistedSplitViewV2 {
+  version: 2;
+  panes: PersistedPane[];
+  activeIndex: number;
+  widths: number[];
+  sidebarCollapsed: boolean;
+}
+
+/**
+ * The normalized loader output: the same shape for every persisted version
+ * (the legacy v1 layout is migrated into it), so `restore()` never has to
+ * know which version it read.
+ */
+interface NormalizedSplitView {
+  panes: PersistedPane[];
   activeIndex: number;
   widths: number[];
   sidebarCollapsed: boolean;
@@ -60,32 +102,75 @@ function clampPaneWidth(width: number): number {
   return Math.max(PANE_MIN_WIDTH, Math.floor(width));
 }
 
+/**
+ * Keep the persisted pane entries of the two known shapes: a chat entry
+ * with a non-string thread id becomes a blank chat pane, a file entry
+ * without a usable path is dropped.
+ */
+function normalizePersistedPanes(entries: unknown[]): PersistedPane[] {
+  const panes: PersistedPane[] = [];
+  for (const entry of entries) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const record = entry as Record<string, unknown>;
+    if (record.kind === 'chat') {
+      panes.push({
+        kind: 'chat',
+        threadId: typeof record.threadId === 'string' ? record.threadId : '',
+      });
+      continue;
+    }
+    if (record.kind === 'file') {
+      if (typeof record.path !== 'string' || record.path === '') continue;
+      panes.push({ kind: 'file', path: record.path });
+    }
+  }
+  return panes;
+}
+
 /** Read the persisted layout; null when absent, corrupt or of the wrong shape. */
-function loadPersistedSplitView(): PersistedSplitView | null {
+function loadPersistedSplitView(): NormalizedSplitView | null {
   try {
     const raw = localStorage.getItem(SPLIT_VIEW_STORAGE_KEY);
     if (raw === null) return null;
     const parsed: unknown = JSON.parse(raw);
-    if (parsed === null || typeof parsed !== 'object') return null;
-    const record = parsed as Partial<PersistedSplitView>;
-    return {
-      threadIds: Array.isArray(record.threadIds)
-        ? record.threadIds.filter((t): t is string => typeof t === 'string')
-        : [],
-      activeIndex: typeof record.activeIndex === 'number' ? record.activeIndex : 0,
-      widths: Array.isArray(record.widths)
-        ? record.widths.filter((w): w is number => typeof w === 'number')
-        : [],
-      sidebarCollapsed: record.sidebarCollapsed === true,
-    };
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const activeIndex = typeof record.activeIndex === 'number' ? record.activeIndex : 0;
+    const widths = Array.isArray(record.widths)
+      ? record.widths.filter((w): w is number => typeof w === 'number')
+      : [];
+    const sidebarCollapsed = record.sidebarCollapsed === true;
+    if (record.version === 2) {
+      // Version 2: the pane list carries the pane kinds.
+      if (!Array.isArray(record.panes)) return null;
+      return {
+        panes: normalizePersistedPanes(record.panes),
+        activeIndex,
+        widths,
+        sidebarCollapsed,
+      };
+    }
+    if (record.version === undefined || record.version === null) {
+      // Legacy version 1: a flat list of thread ids, every entry a chat pane.
+      if (!Array.isArray(record.threadIds)) return null;
+      const threadIds = record.threadIds.filter((t): t is string => typeof t === 'string');
+      return {
+        panes: threadIds.map((threadId) => ({ kind: 'chat', threadId })),
+        activeIndex,
+        widths,
+        sidebarCollapsed,
+      };
+    }
+    // An unknown version is a wrong shape: the layout is not restored.
+    return null;
   } catch {
     return null;
   }
 }
 
 export class SplitViewStore {
-  /** The chat panes, in display order; never empty after `restore()`. */
-  panes = $state<ChatPane[]>([]);
+  /** The panes, in display order; never empty after `restore()`. */
+  panes = $state<ViewPane[]>([]);
   /** Id of the active pane (composer focus target, insert anchor). */
   activePaneId = $state('');
   /** The left sidebar is hidden (persisted; default false). */
@@ -117,13 +202,38 @@ export class SplitViewStore {
   constructor(private readonly client: ChibiTransport = transport) {}
 
   /** The active pane (falls back to the first one); null only pre-restore. */
-  get activePane(): ChatPane | null {
+  get activePane(): ViewPane | null {
     return this.panes.find((p) => p.id === this.activePaneId) ?? this.panes[0] ?? null;
   }
 
-  /** The pane currently showing `threadId`, if any (the dedupe seam). */
-  paneOfThread(threadId: string): ChatPane | null {
-    return this.panes.find((p) => p.chat.threadId === threadId) ?? null;
+  /** The active pane when it is a chat pane; null for a file pane. */
+  activeChatPane(): ChatPaneView | null {
+    const active = this.activePane;
+    return active !== null && active.kind === 'chat' ? active : null;
+  }
+
+  /** Every chat pane, in display order (the file panes are left out). */
+  chatPanes(): ChatPaneView[] {
+    return this.panes.filter((p): p is ChatPaneView => p.kind === 'chat');
+  }
+
+  /**
+   * The pane currently showing `threadId`, if any (the dedupe seam). Only
+   * chat panes carry a thread: a file pane never matches.
+   */
+  paneOfThread(threadId: string): ChatPaneView | null {
+    const pane = this.panes.find(
+      (p): p is ChatPaneView => p.kind === 'chat' && p.chat.threadId === threadId,
+    );
+    return pane ?? null;
+  }
+
+  /** The pane currently showing `path`, if any (the file dedupe seam). */
+  paneOfFile(path: string): FilePaneView | null {
+    const pane = this.panes.find(
+      (p): p is FilePaneView => p.kind === 'file' && p.path === path,
+    );
+    return pane ?? null;
   }
 
   /**
@@ -131,6 +241,11 @@ export class SplitViewStore {
    * activated (a thread lives in at most one pane); otherwise the active
    * pane's chat switches to the thread. A no-op when the active pane already
    * shows it.
+   *
+   * With a file pane active the thread cannot go there, so it goes to the
+   * nearest chat pane (the left neighbour first, then the right ones). With
+   * no chat pane at all the thread opens in a new pane instead (the cap
+   * applies, and a refused open changes nothing).
    */
   async openInActivePane(threadId: string): Promise<void> {
     const existing = this.paneOfThread(threadId);
@@ -140,8 +255,45 @@ export class SplitViewStore {
     }
     const active = this.activePane;
     if (active === null) return;
-    await active.chat.openThread(threadId);
+    if (active.kind === 'chat') {
+      await active.chat.openThread(threadId);
+      this.persist();
+      return;
+    }
+    const nearest = this.nearestChatPane();
+    if (nearest !== null) {
+      await nearest.chat.openThread(threadId);
+      this.persist();
+      return;
+    }
+    // No chat pane at all: the thread opens in a new pane. A refused open
+    // (the pane cap) changes nothing, exactly like the sidebar click path.
+    await this.openInSplit(threadId);
+  }
+
+  /**
+   * Start a new chat: in the active chat pane, else in the nearest chat
+   * pane (the left neighbour first), else in a fresh chat pane (the pane
+   * cap applies). Returns false when the cap refuses the fresh pane, true
+   * when a chat pane took the new chat.
+   */
+  newThreadInActiveChat(): boolean {
+    const active = this.activePane;
+    if (active !== null && active.kind === 'chat') {
+      active.chat.newThread();
+      return true;
+    }
+    const nearest = this.nearestChatPane();
+    if (nearest !== null) {
+      nearest.chat.newThread();
+      return true;
+    }
+    if (this.panes.length >= MAX_PANES) return false;
+    const pane = this.createPane();
+    this.insertPane(pane);
+    this.activePaneId = pane.id;
     this.persist();
+    return true;
   }
 
   /**
@@ -162,12 +314,7 @@ export class SplitViewStore {
     const insertAt = this.panes.findIndex((p) => p.id === this.activePaneId);
     const insertIndex = insertAt === -1 ? this.panes.length : insertAt + 1;
     const pane = this.createPane();
-    this.panes.splice(insertIndex, 0, pane);
-    // Keep `widths` index-aligned during the insert (a push would attach the
-    // placeholder to the last pane and shift every later width); the even
-    // redistribution right after overwrites every width anyway.
-    this.widths.splice(insertIndex, 0, PANE_MIN_WIDTH);
-    this.evenRedistribute();
+    this.insertPaneAt(insertIndex, pane);
     try {
       await pane.chat.openThread(threadId);
     } catch {
@@ -181,19 +328,48 @@ export class SplitViewStore {
   }
 
   /**
+   * Open a file in a NEW pane inserted immediately to the right of the
+   * active one, then activate it. The path must already be approved (the
+   * entry points ask the backend first): the store stays a pure state
+   * machine and never touches the backend itself.
+   *
+   * Dedupe first: a pane already showing the path is activated and
+   * returned. At the cap the store returns `{ ok: false, reason: 'limit' }`
+   * and adds nothing. The file itself is read lazily by the pane, so this
+   * never fails with a load error.
+   */
+  openFile(path: string): OpenSplitResult {
+    const existing = this.paneOfFile(path);
+    if (existing) {
+      this.setActivePane(existing.id);
+      return { ok: true, pane: existing };
+    }
+    if (this.panes.length >= MAX_PANES) return { ok: false, reason: 'limit' };
+    const insertAt = this.panes.findIndex((p) => p.id === this.activePaneId);
+    const insertIndex = insertAt === -1 ? this.panes.length : insertAt + 1;
+    const pane: FilePaneView = { kind: 'file', id: `pane-${++this.seq}`, path };
+    this.insertPaneAt(insertIndex, pane);
+    this.activePaneId = pane.id;
+    this.persist();
+    return { ok: true, pane };
+  }
+
+  /**
    * Close a pane: detach and dispose its chat (releasing the thread claim),
    * drop it and its width, and keep at least one pane (closing the last one
    * is a no-op). When the closed pane was active, the neighbour activates,
-   * preferring the pane to the left.
+   * preferring the pane to the left. A file pane has no chat to dispose.
    */
   closePane(paneId: string): void {
     if (this.panes.length <= 1) return;
     const idx = this.panes.findIndex((p) => p.id === paneId);
     if (idx === -1) return;
     const pane = this.panes[idx];
-    this.detachers.get(pane.id)?.();
-    this.detachers.delete(pane.id);
-    pane.chat.dispose();
+    if (pane.kind === 'chat') {
+      this.detachers.get(pane.id)?.();
+      this.detachers.delete(pane.id);
+      pane.chat.dispose();
+    }
     this.panes.splice(idx, 1);
     this.widths.splice(idx, 1);
     // The survivors refill the freed strip (a single survivor takes it all).
@@ -323,11 +499,13 @@ export class SplitViewStore {
    * keeps listening while no screen shows it; `restore()` also runs it
    * first, so a freshly mounted shell always rebuilds the layout from
    * persistence instead of inheriting a previous shell's in-memory panes.
+   * A file pane holds no chat, so it has nothing to tear down.
    */
   teardown(): void {
     this.clearDragPersistTimer();
     this.resizing = false;
     for (const pane of this.panes) {
+      if (pane.kind !== 'chat') continue;
       this.detachers.get(pane.id)?.();
       this.detachers.delete(pane.id);
       pane.chat.dispose();
@@ -339,44 +517,24 @@ export class SplitViewStore {
 
   /**
    * Startup restore: rebuild the persisted layout (panes for the saved
-   * threadIds, skipping threads that fail to load, blank panes for saved `''`
-   * ids), then the saved widths, active pane and sidebar flag. Always ends
-   * with at least one pane: with nothing (or nothing restorable) persisted,
-   * a single blank pane is created for the shell's startup flow. Safe to
-   * call when nothing was persisted. Idempotent: any panes left over from a
-   * previous shell are torn down first.
+   * threads, skipping threads that fail to load, blank panes for saved `''`
+   * ids, file panes for the saved paths, skipping files that cannot be
+   * approved for viewing), then the saved widths, active pane and sidebar
+   * flag. Always ends with at least one pane: with nothing (or nothing
+   * restorable) persisted, a single blank pane is created for the shell's
+   * startup flow. Safe to call when nothing was persisted. Idempotent: any
+   * panes left over from a previous shell are torn down first.
    */
   async restore(): Promise<void> {
     this.teardown();
     const saved = loadPersistedSplitView();
     this.sidebarCollapsed = saved?.sidebarCollapsed ?? false;
     if (saved !== null) {
-      for (let i = 0; i < saved.threadIds.length; i++) {
-        const threadId = saved.threadIds[i];
-        if (threadId === '') {
-          // A blank pane persists as-is (no thread to load).
-          this.panes.push(this.createPane());
-          continue;
-        }
-        const pane = this.createPane();
-        try {
-          await pane.chat.openThread(threadId);
-          this.panes.push(pane);
-        } catch {
-          // A broken or vanished snapshot is skipped; the pane is discarded
-          // (it never joined `panes`, so only its listeners need releasing).
-          pane.chat.dispose();
-        }
-      }
-      this.ensureWidths();
-      for (let i = 0; i < this.widths.length; i++) {
-        const savedWidth = saved.widths[i];
-        if (typeof savedWidth === 'number') this.widths[i] = clampPaneWidth(savedWidth);
-      }
+      await this.restoreSavedPanes(saved);
     }
     if (this.panes.length === 0) {
       this.panes.push(this.createPane());
-      this.ensureWidths();
+      this.widths = [this.defaultPaneWidth()];
     }
     // Refit the saved widths against the currently known strip width (the
     // pre-mount fallback here; the shell reports the real container width
@@ -389,8 +547,60 @@ export class SplitViewStore {
     this.persist();
   }
 
+  /**
+   * Rebuild the saved panes. A chat pane loads its thread (a thread that
+   * fails to load is skipped), a file pane is approved for viewing again
+   * (the persisted layout is user-editable, so the backend allowlist must
+   * re-admit the path; a file that cannot be approved is skipped).
+   *
+   * A skipped pane never joins `panes`, so the survivors keep their OWN
+   * saved widths: the width of a skipped pane is skipped with it.
+   */
+  private async restoreSavedPanes(saved: NormalizedSplitView): Promise<void> {
+    const survivorWidths: number[] = [];
+    for (let i = 0; i < saved.panes.length; i++) {
+      const entry = saved.panes[i];
+      const savedWidth = saved.widths[i];
+      const width = typeof savedWidth === 'number' ? clampPaneWidth(savedWidth) : 0;
+      if (entry.kind === 'chat') {
+        if (entry.threadId === '') {
+          // A blank pane persists as-is (no thread to load).
+          this.panes.push(this.createPane());
+          survivorWidths.push(width);
+          continue;
+        }
+        const pane = this.createPane();
+        try {
+          await pane.chat.openThread(entry.threadId);
+          this.panes.push(pane);
+          survivorWidths.push(width);
+        } catch {
+          // A broken or vanished snapshot is skipped; the pane is discarded
+          // (it never joined `panes`, so only its listeners need releasing).
+          pane.chat.dispose();
+        }
+        continue;
+      }
+      const canonical = await this.approvePath(entry.path);
+      if (canonical === null) continue;
+      this.panes.push({ kind: 'file', id: `pane-${++this.seq}`, path: canonical });
+      survivorWidths.push(width);
+    }
+    this.widths = survivorWidths.map((w) => (w > 0 ? w : this.defaultPaneWidth()));
+  }
+
+  /** Approve a persisted path for viewing; null when it cannot be approved. */
+  private async approvePath(path: string): Promise<string | null> {
+    try {
+      const approved = await this.client.invoke('approve_view_file', { path });
+      return typeof approved === 'string' && approved !== '' ? approved : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Create a pane, attach its chat to the transport and track the detach. */
-  private createPane(): ChatPane {
+  private createPane(): ChatPaneView {
     const id = `pane-${++this.seq}`;
     const chat = new ChatState(this.client, id);
     // The chat's own thread switches (New chat, Fork, implicit first send)
@@ -398,7 +608,47 @@ export class SplitViewStore {
     // the switch.
     chat.onThreadChange = () => this.persist();
     this.detachers.set(id, chat.attach());
-    return { id, chat };
+    return { kind: 'chat', id, chat };
+  }
+
+  /**
+   * Insert a pane right of the active one: the pane list and the width
+   * list stay index-aligned during the insert (a push would attach the
+   * placeholder to the last pane and shift every later width); the even
+   * redistribution right after overwrites every width anyway.
+   */
+  private insertPaneAt(insertIndex: number, pane: ViewPane): void {
+    this.panes.splice(insertIndex, 0, pane);
+    this.widths.splice(insertIndex, 0, PANE_MIN_WIDTH);
+    this.evenRedistribute();
+  }
+
+  /** Insert a pane right of the active one and activate it. */
+  private insertPane(pane: ViewPane): void {
+    const insertAt = this.panes.findIndex((p) => p.id === this.activePaneId);
+    const insertIndex = insertAt === -1 ? this.panes.length : insertAt + 1;
+    this.insertPaneAt(insertIndex, pane);
+    this.activePaneId = pane.id;
+  }
+
+  /**
+   * The chat pane nearest to the active one: the left neighbours first
+   * (the closest one wins), then the right neighbours. Null when the layout
+   * holds no chat pane at all.
+   */
+  private nearestChatPane(): ChatPaneView | null {
+    const active = this.activePane;
+    const activeIdx = active === null ? -1 : this.panes.indexOf(active);
+    if (activeIdx === -1) return this.chatPanes()[0] ?? null;
+    for (let i = activeIdx - 1; i >= 0; i--) {
+      const pane = this.panes[i];
+      if (pane.kind === 'chat') return pane;
+    }
+    for (let i = activeIdx + 1; i < this.panes.length; i++) {
+      const pane = this.panes[i];
+      if (pane.kind === 'chat') return pane;
+    }
+    return null;
   }
 
   /**
@@ -507,8 +757,13 @@ export class SplitViewStore {
   /** Persist the layout; private mode (or a blocked store) degrades silently. */
   private persist(): void {
     try {
-      const data: PersistedSplitView = {
-        threadIds: this.panes.map((p) => p.chat.threadId),
+      const data: PersistedSplitViewV2 = {
+        version: 2,
+        panes: this.panes.map((p) =>
+          p.kind === 'chat'
+            ? { kind: 'chat' as const, threadId: p.chat.threadId }
+            : { kind: 'file' as const, path: p.path },
+        ),
         activeIndex: Math.max(
           this.panes.findIndex((p) => p.id === this.activePaneId),
           0,

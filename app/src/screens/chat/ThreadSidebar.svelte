@@ -126,7 +126,7 @@
 
   /** The thread the ACTIVE pane shows, or null while the shell is restoring. */
   function activeThreadId(): string | null {
-    return splitView.activePane?.chat.threadId ?? null;
+    return splitView.activeChatPane()?.chat.threadId ?? null;
   }
 
   /** True when the thread is open in a pane other than the active one. */
@@ -555,7 +555,7 @@
       // Every pane chat carrying the old group override must follow the
       // rename: a stale override would resurrect the dropped name on that
       // pane's next regular snapshot save.
-      for (const pane of splitView.panes) pane.chat.applyGroupRename(name, next);
+      for (const pane of splitView.chatPanes()) pane.chat.applyGroupRename(name, next);
       // Collections share the folder namespace: re-file them so a renamed
       // group never strands a collection under a name the group list dropped.
       await collections.renameGroup(name, next);
@@ -587,7 +587,7 @@
       await groups.remove(name);
       // The group override must leave every pane chat showing a thread of
       // the deleted group, so no pane's next snapshot save resurrects it.
-      for (const pane of splitView.panes) pane.chat.clearGroup(name);
+      for (const pane of splitView.chatPanes()) pane.chat.clearGroup(name);
       // Collections share the folder namespace: ungroup them so a deleted
       // group never resurrects as a phantom folder header.
       await collections.clearGroup(name);
@@ -755,11 +755,16 @@
 
 <aside class="sidebar" aria-label="Threads" style="width: {sidebarWidth}px;">
   <div class="sidebar-header">
-    <!-- The new chat starts in the ACTIVE pane (plan task 3). -->
+    <!-- The new chat starts in the ACTIVE chat pane, or in the nearest one
+         when a file pane is active (plan task 3). -->
     <button
       type="button"
       class="new-chat"
-      onclick={() => splitView.activePane?.chat.newThread()}
+      onclick={() => {
+        if (!splitView.newThreadInActiveChat()) {
+          showSplitToast('Split view holds at most 3 chats. Close a pane first.');
+        }
+      }}
       data-testid="new-chat"
     >
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
