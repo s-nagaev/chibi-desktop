@@ -23,6 +23,7 @@
     SIDEBAR_WIDTH_DEFAULT,
   } from './sidebarWidth';
   import type { ChatState } from './state.svelte';
+  import { splitView } from './splitView.svelte';
   import StatusBar from './StatusBar.svelte';
   import ThreadSearchModal from './ThreadSearchModal.svelte';
 
@@ -116,7 +117,60 @@
   async function open(id: string): Promise<void> {
     // Opening a chat leaves the read-only collection view.
     collections.close();
-    await chat.openThread(id);
+    // The store routes the open through the active pane and dedupes: a
+    // thread already shown in a pane is activated, never duplicated.
+    await splitView.openInActivePane(id);
+  }
+
+  // --- Split view rewiring (plan task 3) ------------------------------------
+
+  /** The thread the ACTIVE pane shows, or null while the shell is restoring. */
+  function activeThreadId(): string | null {
+    return splitView.activePane?.chat.threadId ?? null;
+  }
+
+  /** True when the thread is open in a pane other than the active one. */
+  function isInBackgroundPane(threadId: string): boolean {
+    const pane = splitView.paneOfThread(threadId);
+    return pane !== null && pane.id !== splitView.activePaneId;
+  }
+
+  /**
+   * Working status of a row: the pane chat is authoritative when the thread
+   * is open in any pane (its own live turn state); otherwise the active
+   * pane's chat keeps the pre-split background-stash behavior.
+   */
+  function rowStatus(threadId: string): 'streaming' | 'working' | null {
+    const pane = splitView.paneOfThread(threadId);
+    if (pane !== null) return pane.chat.workingStatus(threadId);
+    return chat.workingStatus(threadId);
+  }
+
+  /** Non-modal split view feedback (no dialog): one toast, auto-dismissed. */
+  let splitToast = $state<string | null>(null);
+  let splitToastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function showSplitToast(message: string): void {
+    splitToast = message;
+    if (splitToastTimer !== undefined) clearTimeout(splitToastTimer);
+    splitToastTimer = setTimeout(() => (splitToast = null), 4000);
+  }
+
+  /**
+   * Context menu entry: open the thread in a NEW pane right of the active
+   * one. The store dedupes and enforces the pane cap; a failure is reported
+   * through the toast instead of a dialog.
+   */
+  async function openInSplitView(thread: ThreadMeta): Promise<void> {
+    closeMenu();
+    const result = await splitView.openInSplit(thread.id);
+    if (!result.ok) {
+      showSplitToast(
+        result.reason === 'limit'
+          ? 'Split view holds at most 3 chats. Close a pane first.'
+          : 'Could not open this chat in split view.',
+      );
+    }
   }
 
   /** Open one collection in the read-only view (never through the chat pipeline). */
@@ -145,6 +199,10 @@
     const id = pendingDelete?.id;
     pendingDelete = null;
     if (id === undefined) return;
+    // A pane showing the thread closes first (a no-op for the last remaining
+    // pane: the newThread() below replaces the deleted conversation there).
+    const pane = splitView.paneOfThread(id);
+    if (pane !== null) splitView.closePane(pane.id);
     try {
       await threads.delete(id);
     } catch {
@@ -189,7 +247,12 @@
   /** Fork this thread's context into a new thread (roadmap item 5). */
   function fork(thread: ThreadMeta): void {
     closeMenu();
-    void chat.fork(thread.id);
+    // The fork opens inside the pane that shows the source thread (plan
+    // risk R2); a thread open in no pane forks through the active pane's
+    // chat, the same live path the pre-split screen used.
+    const pane = splitView.paneOfThread(thread.id);
+    const target = pane !== null ? pane.chat : chat;
+    void target.fork(thread.id);
   }
 
   function cancelRename(): void {
@@ -213,6 +276,15 @@
     const thread = threads.list.find((t) => t.id === id);
     const title = editValue.trim();
     if (!thread || title === '' || title === effectiveTitle(thread)) return;
+    // A thread open in any pane renames through THAT pane's live ChatState
+    // (plan risk R2): the threads-store snapshot copy must never be mutated
+    // behind an open pane. Only a thread open in no pane keeps the
+    // background load-mutate-save path.
+    const pane = splitView.paneOfThread(id);
+    if (pane !== null) {
+      await pane.chat.rename(title);
+      return;
+    }
     if (id === chat.threadId) {
       await chat.rename(title);
       return;
@@ -265,6 +337,13 @@
     enteringNewGroup = false;
     newGroupValue = '';
     if (thread === null) return;
+    // A thread open in any pane moves through THAT pane's live ChatState
+    // (plan risk R2); background threads keep the threads-store round trip.
+    const pane = splitView.paneOfThread(thread.id);
+    if (pane !== null) {
+      await pane.chat.moveToGroup(name);
+      return;
+    }
     if (thread.id === chat.threadId) {
       await chat.moveToGroup(name);
       return;
@@ -473,9 +552,10 @@
     if (next === '' || next.toLowerCase() === name.toLowerCase()) return;
     try {
       await groups.rename(name, next);
-      // The open thread's own group override must follow the rename, or its
-      // next regular snapshot save would restore the old name.
-      chat.applyGroupRename(name, next);
+      // Every pane chat carrying the old group override must follow the
+      // rename: a stale override would resurrect the dropped name on that
+      // pane's next regular snapshot save.
+      for (const pane of splitView.panes) pane.chat.applyGroupRename(name, next);
       // Collections share the folder namespace: re-file them so a renamed
       // group never strands a collection under a name the group list dropped.
       await collections.renameGroup(name, next);
@@ -505,7 +585,9 @@
     if (name === null) return;
     try {
       await groups.remove(name);
-      chat.clearGroup(name);
+      // The group override must leave every pane chat showing a thread of
+      // the deleted group, so no pane's next snapshot save resurrects it.
+      for (const pane of splitView.panes) pane.chat.clearGroup(name);
       // Collections share the folder namespace: ungroup them so a deleted
       // group never resurrects as a phantom folder header.
       await collections.clearGroup(name);
@@ -673,7 +755,13 @@
 
 <aside class="sidebar" aria-label="Threads" style="width: {sidebarWidth}px;">
   <div class="sidebar-header">
-    <button type="button" class="new-chat" onclick={() => chat.newThread()} data-testid="new-chat">
+    <!-- The new chat starts in the ACTIVE pane (plan task 3). -->
+    <button
+      type="button"
+      class="new-chat"
+      onclick={() => splitView.activePane?.chat.newThread()}
+      data-testid="new-chat"
+    >
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
       New chat
     </button>
@@ -691,11 +779,12 @@
 
   <nav class="thread-scroll" data-testid="thread-scroll" oncontextmenu={openBackgroundMenu}>
     {#snippet threadRow(thread: ThreadMeta)}
-      {@const status = chat.workingStatus(thread.id)}
+      {@const status = rowStatus(thread.id)}
       {@const unread = isUnread(thread)}
       <div
         class="thread"
-        class:active={thread.id === chat.threadId}
+        class:active={thread.id === activeThreadId()}
+        class:in-pane={isInBackgroundPane(thread.id)}
         class:working={status !== null}
         class:unread={unread}
         class:has-count={thread.messageCount > 0}
@@ -918,6 +1007,19 @@
     style="left: {menuX}px; top: {menuY}px;"
   >
     {#if moveFor === null}
+      <!-- Split view entry (plan task 3, approved mockup): first item,
+           accented, with the NEW badge and a separator below it. -->
+      <button
+        type="button"
+        class="ctx-item is-new"
+        role="menuitem"
+        onclick={() => menuFor !== null && void openInSplitView(menuFor)}
+        data-testid="thread-split-action"
+      >
+        Open in split view
+        <span class="badge-new">NEW</span>
+      </button>
+      <div class="ctx-sep" role="separator"></div>
       <button
         type="button"
         class="ctx-item"
@@ -1228,6 +1330,12 @@
     </p>
     <p>This action cannot be undone.</p>
   </ConfirmDialog>
+{/if}
+
+{#if splitToast !== null}
+  <!-- Non-modal split view feedback (plan task 3): auto-dismisses, never a
+       ConfirmDialog. -->
+  <div class="split-toast" role="status" data-testid="split-toast">{splitToast}</div>
 {/if}
 
 {#if searchOpen}
@@ -1596,6 +1704,63 @@
   .ctx-item:hover {
     background: var(--bg-panel);
     color: var(--text-primary);
+  }
+
+  /* "Open in split view" (plan task 3, approved mockup): accented entry with
+     the NEW badge, set off from the older items by a separator. */
+  .ctx-item.is-new {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    white-space: nowrap;
+    color: var(--accent-text);
+    background: var(--accent-dim);
+  }
+
+  .ctx-item.is-new:hover {
+    background: var(--accent-ring);
+    color: var(--accent-text);
+  }
+
+  .ctx-item .badge-new {
+    margin-left: auto;
+    padding: 1px 5px;
+    border: 1px solid var(--accent-ring);
+    border-radius: var(--r-full);
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: var(--accent-text);
+  }
+
+  .ctx-sep {
+    height: 1px;
+    margin: 4px 2px;
+    background: var(--border);
+  }
+
+  /* A thread open in a NON-active pane (plan task 3): a subtle left accent
+     bar via an inset box shadow, so the row's layout never shifts. The
+     active pane's row keeps the .active fill instead. */
+  .thread.in-pane {
+    box-shadow: inset 2px 0 0 var(--accent-dim);
+  }
+
+  /* Non-modal toast for split view limits and load failures. */
+  .split-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 80;
+    padding: 8px 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
   }
 
   .thread-empty {
