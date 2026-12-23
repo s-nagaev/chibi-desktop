@@ -1,10 +1,11 @@
 /**
  * Split view state for the chat area: up to `MAX_PANES` panes, each one a
  * chat pane (owning a `ChatState` instance with its own thread, transcript
- * and composer) or a file pane (a canonical path, read lazily by the pane
- * component). The store owns pane lifecycle (open, dedupe, close, activate),
- * per-pane widths and the sidebar collapse flag, and persists the whole
- * layout in localStorage (`chibi-split-view`) with the same try/catch
+ * and composer), a file pane (a canonical path, read lazily by the pane
+ * component) or a collection pane (a collection id, its snapshot loaded
+ * lazily the same way). The store owns pane lifecycle (open, dedupe, close,
+ * activate), per-pane widths and the sidebar collapse flag, and persists the
+ * whole layout in localStorage (`chibi-split-view`) with the same try/catch
  * degrade-to-session-only pattern as `sidebarWidth.ts`.
  *
  * Ownership: every chat pane claims its thread in the shared registry
@@ -231,20 +232,20 @@ export class SplitViewStore {
     return this.panes.find((p) => p.id === this.activePaneId) ?? this.panes[0] ?? null;
   }
 
-  /** The active pane when it is a chat pane; null for a file pane. */
+  /** The active pane when it is a chat pane; null for a file or collection pane. */
   activeChatPane(): ChatPaneView | null {
     const active = this.activePane;
     return active !== null && active.kind === 'chat' ? active : null;
   }
 
-  /** Every chat pane, in display order (the file panes are left out). */
+  /** Every chat pane, in display order (the file and collection panes are left out). */
   chatPanes(): ChatPaneView[] {
     return this.panes.filter((p): p is ChatPaneView => p.kind === 'chat');
   }
 
   /**
    * The pane currently showing `threadId`, if any (the dedupe seam). Only
-   * chat panes carry a thread: a file pane never matches.
+   * chat panes carry a thread: a file or collection pane never matches.
    */
   paneOfThread(threadId: string): ChatPaneView | null {
     const pane = this.panes.find(
@@ -420,13 +421,16 @@ export class SplitViewStore {
    * drop it and its width, and keep at least one pane (closing the last one
    * is a no-op). When the closed pane was active, the neighbour activates,
    * preferring the pane to the left. A file or collection pane has no chat
-   * to dispose.
+   * to dispose. The last chat pane stays while other panes (file,
+   * collection) are open: it is the sidebar's only chat, and a layout
+   * without any chat pane leaves no way back to a conversation.
    */
   closePane(paneId: string): void {
     if (this.panes.length <= 1) return;
     const idx = this.panes.findIndex((p) => p.id === paneId);
     if (idx === -1) return;
     const pane = this.panes[idx];
+    if (pane.kind === 'chat' && this.chatPanes().length === 1) return;
     if (pane.kind === 'chat') {
       this.detachers.get(pane.id)?.();
       this.detachers.delete(pane.id);

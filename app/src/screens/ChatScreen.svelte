@@ -289,10 +289,12 @@
           </div>
         {/if}
         {#if pane.kind === 'chat'}
+          <!-- The last chat pane cannot close while file or collection
+               panes are open (closePane refuses it): hide the button. -->
           <ChatPane
             chat={pane.chat}
             active={pane.id === splitView.activePaneId}
-            canClose={splitView.panes.length > 1}
+            canClose={splitView.chatPanes().length > 1}
             width={splitView.getPaneWidth(pane.id)}
             restoreSidebar={splitView.sidebarCollapsed && i === 0}
             onRestoreSidebar={() => splitView.setSidebarCollapsed(false)}

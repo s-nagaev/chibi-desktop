@@ -204,6 +204,27 @@ describe('SplitViewStore pane lifecycle', () => {
     expect(store.panes).toHaveLength(1);
   });
 
+  it('refuses to close the last chat pane while other panes are open', async () => {
+    const store = await blankStore({ 'thread-1': storedThread('thread-1', 'One') });
+    await store.openInSplit('thread-1');
+    // panes: [blank chat, thread-1 chat]; openFile appends the file pane.
+    store.openFile('/tmp/notes.md');
+    const [blank, thread, file] = store.panes;
+    // A chat pane with another chat pane left closes normally.
+    store.closePane(thread.id);
+    expect(store.panes.map((p) => p.id)).toEqual([blank.id, file.id]);
+    // The last chat pane stays: closing it would leave a layout with no chat
+    // at all (no sidebar chat, no way back to a conversation).
+    store.closePane(blank.id);
+    expect(store.panes.map((p) => p.id)).toEqual([blank.id, file.id]);
+    // The file pane closes normally, and the guard lifts with it.
+    store.closePane(file.id);
+    expect(store.panes.map((p) => p.id)).toEqual([blank.id]);
+    store.closePane(blank.id);
+    expect(store.panes).toHaveLength(1);
+    expect(store.panes[0].id).toBe(blank.id);
+  });
+
   it('tears a failed thread load back down and reports the load failure', async () => {
     const store = await blankStore({ 'thread-1': storedThread('thread-1', 'One') });
     const result = await store.openInSplit('thread-missing');

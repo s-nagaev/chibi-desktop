@@ -4003,13 +4003,38 @@ describe('ChatScreen split view: file panes', () => {
   });
 
   it('shows the sidebar restore button in the leftmost file pane when the sidebar is collapsed', async () => {
-    const instance = await mountWithFilePane();
-    // Make the file pane the leftmost one: close the chat pane (the file pane
-    // stays as the single survivor).
-    splitView.closePane(splitView.panes[0].id);
+    seed();
+    mock()
+      .respondWith('approve_view_file', (args) => (args as { path: string }).path)
+      .respond('read_text_file', {
+        kind: 'text',
+        content: 'hello from the file',
+        truncated: false,
+        size: 20,
+        mtime: null,
+      });
+    // A persisted layout with the file pane leftmost: the pane strip is
+    // restored exactly as saved. (The last chat pane can no longer be closed
+    // away, so this shape comes from persistence, not from a close.)
+    const container = target();
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 3,
+        panes: [
+          { kind: 'file', path: '/tmp/work/notes.md' },
+          { kind: 'chat', threadId: '' },
+        ],
+        activeIndex: 0,
+        widths: [600, 594],
+        sidebarCollapsed: false,
+      }),
+    );
+    const instance = mount(ChatScreen, { target: container });
     flushSync();
-    expect(filePaneEls()).toHaveLength(1);
-    expect(chatPaneEls()).toHaveLength(0);
+    await vi.waitFor(() => expect(filePaneEls()).toHaveLength(1));
+    expect(splitView.panes[0].kind).toBe('file');
+    expect(chatPaneEls()).toHaveLength(1);
 
     splitView.setSidebarCollapsed(true);
     flushSync();
@@ -4021,9 +4046,7 @@ describe('ChatScreen split view: file panes', () => {
     const title = document.body.querySelector('[data-testid="file-pane-title"]') as HTMLElement;
     expect(restore!.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // The restore click asks the store to expand the sidebar again (with a
-    // single file pane the sidebar itself needs a chat pane to render, which
-    // is the shell's existing fallback rule).
+    // The restore click asks the store to expand the sidebar again.
     expect(splitView.sidebarCollapsed).toBe(true);
     (restore as HTMLButtonElement).click();
     flushSync();
