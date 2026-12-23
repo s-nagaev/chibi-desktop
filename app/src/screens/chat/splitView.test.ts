@@ -204,6 +204,34 @@ describe('SplitViewStore pane lifecycle', () => {
     expect(store.panes).toHaveLength(1);
   });
 
+  it('refuses to close the last chat pane while a file pane is open', async () => {
+    const store = await blankStore({ 'thread-1': storedThread('thread-1', 'One') });
+    store.openFile('/tmp/notes.md');
+    expect(store.panes.map((p) => p.kind)).toEqual(['chat', 'file']);
+    const chat = store.chatPanes()[0];
+    store.closePane(chat.id);
+    expect(store.panes.map((p) => p.kind)).toEqual(['chat', 'file']);
+    expect(store.chatPanes()[0]?.id).toBe(chat.id);
+    // The file pane still closes normally.
+    store.closePane(store.paneOfFile('/tmp/notes.md')!.id);
+    expect(store.panes).toHaveLength(1);
+  });
+
+  it('refuses to close the last chat pane while a collection pane is open', async () => {
+    const store = await blankStore({ 'thread-1': storedThread('thread-1', 'One') });
+    store.openCollection('col-1');
+    expect(store.panes.map((p) => p.kind)).toEqual(['chat', 'collection']);
+    const chat = store.chatPanes()[0];
+    store.closePane(chat.id);
+    expect(store.panes.map((p) => p.kind)).toEqual(['chat', 'collection']);
+    expect(store.chatPanes()[0]?.id).toBe(chat.id);
+    // A second chat pane makes the first one closeable again.
+    await store.openInSplit('thread-1');
+    expect(store.panes).toHaveLength(3);
+    store.closePane(chat.id);
+    expect(store.panes).toHaveLength(2);
+  });
+
   it('tears a failed thread load back down and reports the load failure', async () => {
     const store = await blankStore({ 'thread-1': storedThread('thread-1', 'One') });
     const result = await store.openInSplit('thread-missing');
@@ -979,9 +1007,13 @@ describe('SplitViewStore persistence v3 and migration', () => {
     // The invocations log is a file-wide singleton: assert against a baseline.
     const approvalsBefore = mock().invocations.filter((i) => i.cmd === 'approve_view_file').length;
     await store.restore();
-    expect(store.panes).toHaveLength(1);
+    // The file pane is restored, and the chat-less layout gains one blank
+    // chat pane (the shell anchors the sidebar to it).
+    expect(store.panes).toHaveLength(2);
     expect(store.panes[0].kind).toBe('file');
     expect(store.panes[0].kind === 'file' ? store.panes[0].path : '').toBe('/tmp/notes.md');
+    expect(store.panes[1].kind).toBe('chat');
+    expect(chatId(store.panes[1])).toBe('');
     const approvals = mock().invocations.filter((i) => i.cmd === 'approve_view_file');
     expect(approvals.length - approvalsBefore).toBe(1);
     expect(approvals[approvals.length - 1].args).toEqual({ path: '/tmp/notes.md' });
@@ -1293,5 +1325,52 @@ describe('SplitViewStore persistence v3: collection panes', () => {
     expect(store.panes[1].kind === 'collection' ? store.panes[1].collectionId : '').toBe(
       'col-gone',
     );
+  });
+
+  it('appends a blank chat pane to a restored layout that has none', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 3,
+        panes: [{ kind: 'file', path: '/tmp/notes.md' }],
+        activeIndex: 0,
+        widths: [900],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    mock().respondWith('approve_view_file', (raw) => (raw as { path: string }).path);
+    await store.restore();
+    // The shell anchors the sidebar to a chat pane: a chat-less layout would
+    // hide the sidebar with no way back, so the restore ends with one.
+    expect(store.panes.map((p) => p.kind)).toEqual(['file', 'chat']);
+    expect(store.chatPanes()).toHaveLength(1);
+    expect(store.chatPanes()[0].chat.threadId).toBe('');
+    // The layout persists with the appended chat pane.
+    expect(persistedData().panes).toEqual([
+      { kind: 'file', path: '/tmp/notes.md' },
+      { kind: 'chat', threadId: '' },
+    ]);
+  });
+
+  it('appends a blank chat pane when every saved chat pane fails to load', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 3,
+        panes: [
+          { kind: 'chat', threadId: 'thread-gone' },
+          { kind: 'file', path: '/tmp/notes.md' },
+        ],
+        activeIndex: 0,
+        widths: [600, 600],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    mock().respondWith('approve_view_file', (raw) => (raw as { path: string }).path);
+    await store.restore();
+    expect(store.panes.map((p) => p.kind)).toEqual(['file', 'chat']);
+    expect(store.chatPanes()).toHaveLength(1);
   });
 });

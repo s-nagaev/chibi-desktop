@@ -292,7 +292,7 @@
           <ChatPane
             chat={pane.chat}
             active={pane.id === splitView.activePaneId}
-            canClose={splitView.panes.length > 1}
+            canClose={splitView.chatPanes().length > 1}
             width={splitView.getPaneWidth(pane.id)}
             restoreSidebar={splitView.sidebarCollapsed && i === 0}
             onRestoreSidebar={() => splitView.setSidebarCollapsed(false)}

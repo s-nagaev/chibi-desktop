@@ -233,20 +233,20 @@ export class SplitViewStore {
     return this.panes.find((p) => p.id === this.activePaneId) ?? this.panes[0] ?? null;
   }
 
-  /** The active pane when it is a chat pane; null for a file pane. */
+  /** The active pane when it is a chat pane; null for a file or collection pane. */
   activeChatPane(): ChatPaneView | null {
     const active = this.activePane;
     return active !== null && active.kind === 'chat' ? active : null;
   }
 
-  /** Every chat pane, in display order (the file panes are left out). */
+  /** Every chat pane, in display order (file and collection panes are left out). */
   chatPanes(): ChatPaneView[] {
     return this.panes.filter((p): p is ChatPaneView => p.kind === 'chat');
   }
 
   /**
    * The pane currently showing `threadId`, if any (the dedupe seam). Only
-   * chat panes carry a thread: a file pane never matches.
+   * chat panes carry a thread: a file or collection pane never matches.
    */
   paneOfThread(threadId: string): ChatPaneView | null {
     const pane = this.panes.find(
@@ -277,9 +277,9 @@ export class SplitViewStore {
    * pane's chat switches to the thread. A no-op when the active pane already
    * shows it.
    *
-   * With a file pane active the thread cannot go there, so it goes to the
-   * nearest chat pane (the left neighbour first, then the right ones). With
-   * no chat pane at all the thread opens in a new pane instead (the cap
+   * With a file or collection pane active the thread cannot go there, so it
+   * goes to the nearest chat pane (the left neighbour first, then the right
+   * ones). With no chat pane at all the thread opens in a new pane instead (the cap
    * applies, and a refused open changes nothing).
    */
   async openInActivePane(threadId: string): Promise<void> {
@@ -419,15 +419,18 @@ export class SplitViewStore {
   /**
    * Close a pane: detach and dispose its chat (releasing the thread claim),
    * drop it and its width, and keep at least one pane (closing the last one
-   * is a no-op). When the closed pane was active, the neighbour activates,
-   * preferring the pane to the left. A file or collection pane has no chat
-   * to dispose.
+   * is a no-op). The last chat pane also stays while other panes exist: the
+   * shell anchors the sidebar to a chat pane, so a layout without one hides
+   * the sidebar with no way back. When the closed pane was active, the
+   * neighbour activates, preferring the pane to the left. A file or
+   * collection pane has no chat to dispose.
    */
   closePane(paneId: string): void {
     if (this.panes.length <= 1) return;
     const idx = this.panes.findIndex((p) => p.id === paneId);
     if (idx === -1) return;
     const pane = this.panes[idx];
+    if (pane.kind === 'chat' && this.chatPanes().length <= 1) return;
     if (pane.kind === 'chat') {
       this.detachers.get(pane.id)?.();
       this.detachers.delete(pane.id);
@@ -595,6 +598,13 @@ export class SplitViewStore {
     this.sidebarCollapsed = saved?.sidebarCollapsed ?? false;
     if (saved !== null) {
       await this.restoreSavedPanes(saved);
+    }
+    // A saved layout whose chat panes all failed to load (vanished
+    // snapshots) still ends with one chat pane: the shell anchors the
+    // sidebar to it, and a chat-less layout would persist the dead end.
+    if (this.chatPanes().length === 0) {
+      this.panes.push(this.createPane());
+      this.widths.push(this.defaultPaneWidth());
     }
     if (this.panes.length === 0) {
       this.panes.push(this.createPane());
