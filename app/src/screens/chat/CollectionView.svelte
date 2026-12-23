@@ -12,9 +12,12 @@
    *
    * The pane is identified by the `collectionId` of its `CollectionPaneView`
    * (never by a global "open collection"): two collections can sit in two
-   * panes side by side. The snapshot is loaded lazily on mount and on
-   * collection change through `collection_load` (the viewer state lives here
-   * and is never persisted); a collection that no longer exists surfaces as
+   * panes side by side. The snapshot is loaded lazily on mount, on collection
+   * change, and on every store mutation of this collection (a rename or a
+   * forward from another thread bumps the store's revision counter, the load
+   * effect re-runs and reloads) through `collection_load` (the viewer state
+   * lives here and is never persisted). A collection deleted from the
+   * sidebar closes its pane; a collection that fails to load surfaces as
    * the pane's own error state, the same degrade a file pane shows for a
    * failed read.
    */
@@ -81,12 +84,15 @@
     }
   }
 
-  // Load on mount and on every collection change; the cleanup bumps the
-  // sequence so a continuation that arrives after the effect re-runs (or
-  // after unmount) never writes the state of a collection this pane no
-  // longer shows.
+  // Load on mount, on collection change, and on every store mutation of
+  // this collection (the revision counter in the store); the cleanup bumps
+  // the sequence so a continuation that arrives after the effect re-runs
+  // (or after unmount) never writes the state of a collection this pane no
+  // longer shows. A deleted collection closes its pane in the store's
+  // remove(), so no error state for it is ever shown.
   $effect(() => {
     const collectionId = pane.collectionId;
+    void collections.revisions[collectionId];
     void load(collectionId);
     return () => {
       requestSeq++;

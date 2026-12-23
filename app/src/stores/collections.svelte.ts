@@ -9,6 +9,7 @@
  * sidebar's age grouping already assumes and the Rust store persists verbatim.
  */
 import { transport } from '../transport';
+import { splitView } from '../screens/chat/splitView.svelte';
 import type {
   CollectionEntry,
   CollectionMeta,
@@ -30,6 +31,20 @@ class CollectionsStore {
   /** The open read-only collection, or null when the chat view is active. */
   selected = $state<StoredCollection | null>(null);
   loading = $state(false);
+  /**
+   * Per-collection mutation counter, bumped by every mutation that changes
+   * what an open pane shows (a rename, a forward from another thread). The
+   * collection pane's load effect reads it, so a mutation from outside the
+   * pane (the sidebar, a forward dialog) refreshes the open pane.
+   */
+  revisions = $state<Record<string, number>>({});
+
+  private bumpRevision(collectionId: string): void {
+    this.revisions = {
+      ...this.revisions,
+      [collectionId]: (this.revisions[collectionId] ?? 0) + 1,
+    };
+  }
 
   async refresh(): Promise<void> {
     this.loading = true;
@@ -87,12 +102,19 @@ class CollectionsStore {
     if (this.selected?.id === collectionId) {
       this.selected = { ...this.selected, title: trimmed };
     }
+    this.bumpRevision(collectionId);
   }
 
-  /** Delete a collection (strict confirmation is the caller's job). */
+  /**
+   * Delete a collection (strict confirmation is the caller's job). A pane
+   * showing the deleted collection is closed with it: an open pane for a
+   * collection that no longer exists has nothing to show.
+   */
   async remove(collectionId: string): Promise<void> {
     await transport.invoke('collection_delete', { collectionId });
     if (this.selected?.id === collectionId) this.selected = null;
+    const pane = splitView.paneOfCollection(collectionId);
+    if (pane !== null) splitView.closePane(pane.id);
     await this.refresh();
   }
 
@@ -117,12 +139,17 @@ class CollectionsStore {
     };
     await this.save(next);
     if (this.selected?.id === collectionId) this.selected = next;
+    // The pane showing this collection reloads: a forward from another
+    // thread must land in the open pane without a manual reopen.
+    this.bumpRevision(collectionId);
   }
 
   /**
    * Remove one forwarded entry from a collection by id (delete confirmation is
    * the caller's job). The other entries and their serialization markers are
-   * untouched. A no-op when the entry is already gone.
+   * untouched. A no-op when the entry is already gone. No revision bump: the
+   * only remover is the pane showing the collection (panes dedupe by
+   * collection id), and it mirrors the shorter snapshot locally.
    */
   async removeEntry(collectionId: string, entryId: string): Promise<void> {
     const stored = await this.load(collectionId);
