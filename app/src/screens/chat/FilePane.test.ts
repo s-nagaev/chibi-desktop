@@ -9,6 +9,15 @@ import type { ViewFileRead } from '../../transport/types';
 import type { FilePaneView } from './splitView.svelte';
 import { splitView } from './splitView.svelte';
 import globalStyles from '../../../styles.css?raw';
+// pdfjs-dist breaks at module scope in jsdom (DOMMatrix / Path2D / canvas are
+// missing), and FilePane now transitively imports it through PdfViewer: mock
+// it wholesale for these pane-level tests. The real viewer behavior is
+// exercised in the PdfViewer tests, not here.
+vi.mock('pdfjs-dist', () => ({
+  getDocument: vi.fn(),
+  GlobalWorkerOptions: { workerSrc: '' },
+}));
+
 
 const mock = () => transport as MockTransport;
 

@@ -12,11 +12,11 @@
    * `read_text_file` command (the allowlist-gated backend read; the frontend
    * never touches the filesystem itself).
    *
-   * Image and video files are the exception: they are never read through
+   * Image, video and PDF files are the exception: they are never read through
    * `read_text_file`. The pane hands the `viewfile://` protocol URL to
-   * `ImageViewer` / `VideoViewer`, which load the bytes directly from the
-   * backend's custom URI scheme (`viewfile_protocol.rs`, Range-capable and
-   * gated by the same allowlist).
+   * `ImageViewer` / `VideoViewer` / `PdfViewer`, which load the bytes directly
+   * from the backend's custom URI scheme (`viewfile_protocol.rs`, Range-capable
+   * and gated by the same allowlist).
    */
   import { transport } from '../../transport';
   import { asCmdError } from '../../transport/types';
@@ -24,6 +24,7 @@
   import CodeViewer from './CodeViewer.svelte';
   import ImageViewer from './ImageViewer.svelte';
   import MarkdownViewer from './MarkdownViewer.svelte';
+  import PdfViewer from './PdfViewer.svelte';
   import TextViewer from './TextViewer.svelte';
   import VideoViewer from './VideoViewer.svelte';
   import { fileNameOf, parentDirectoryOf, viewerForPath, viewfileUrl } from './fileViewers';
@@ -102,18 +103,19 @@
   }
 
   /**
-   * Whether the path is served by the `viewfile://` protocol (image or video)
-   * instead of the text read command.
+   * Whether the path is served by the `viewfile://` protocol (image, video or
+   * PDF) instead of the text read command.
    */
   function isProtocolViewer(path: string): boolean {
     const kind = viewerForPath(path);
-    return kind === 'image' || kind === 'video';
+    return kind === 'image' || kind === 'video' || kind === 'pdf';
   }
 
   async function load(path: string): Promise<void> {
     const seq = ++requestSeq;
-    // Image and video bytes come from the `viewfile://` protocol directly:
-    // never ask `read_text_file` for them (it would refuse the binary body).
+    // Image, video and PDF bytes come from the `viewfile://` protocol
+    // directly: never ask `read_text_file` for them (it would refuse the
+    // binary body).
     if (isProtocolViewer(path)) {
       loadState = { status: 'media' };
       return;
@@ -156,7 +158,7 @@
   const size = $derived(loadState.status === 'text' ? loadState.size : 0);
   const errorReason = $derived(loadState.status === 'error' ? loadState.reason : '');
   const viewer = $derived(viewerForPath(pane.path));
-  /** The `viewfile://` URL the image/video viewers load from. */
+  /** The `viewfile://` URL the image/video/PDF viewers load from. */
   const mediaUrl = $derived(viewfileUrl(pane.path));
   /** Whether the wrap toggle applies to the current viewer (code and text only). */
   const hasWrap = $derived(viewer === 'code' || viewer === 'text');
@@ -273,6 +275,8 @@
             <ImageViewer url={mediaUrl} name={title} />
           {:else if viewer === 'video'}
             <VideoViewer url={mediaUrl} name={title} />
+          {:else if viewer === 'pdf'}
+            <PdfViewer url={mediaUrl} name={title} />
           {/if}
         </div>
       {:else}
@@ -469,7 +473,7 @@
     min-height: 0;
   }
 
-  /* Image and video viewers fill the pane body: the stage owns its own
+  /* Image, video and PDF viewers fill the pane body: the stage owns its own
      scroller and fits the media to the available height. */
   .file-view.media {
     display: flex;
