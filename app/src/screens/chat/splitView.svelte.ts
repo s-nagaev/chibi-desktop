@@ -1,10 +1,11 @@
 /**
  * Split view state for the chat area: up to `MAX_PANES` panes, each one a
  * chat pane (owning a `ChatState` instance with its own thread, transcript
- * and composer) or a file pane (a canonical path, read lazily by the pane
- * component). The store owns pane lifecycle (open, dedupe, close, activate),
- * per-pane widths and the sidebar collapse flag, and persists the whole
- * layout in localStorage (`chibi-split-view`) with the same try/catch
+ * and composer), a file pane (a canonical path, read lazily by the pane
+ * component) or a collection pane (a collection id, loaded lazily by the
+ * pane component). The store owns pane lifecycle (open, dedupe, close,
+ * activate), per-pane widths and the sidebar collapse flag, and persists the
+ * whole layout in localStorage (`chibi-split-view`) with the same try/catch
  * degrade-to-session-only pattern as `sidebarWidth.ts`.
  *
  * Ownership: every chat pane claims its thread in the shared registry
@@ -17,7 +18,9 @@
  * A pane is a discriminated union (`ViewPane`): the `kind` field decides
  * what a pane holds. Chat panes carry a live `ChatState`; file panes carry
  * a canonical path and nothing else (the viewer state lives in the pane
- * component and is never persisted).
+ * component and is never persisted); collection panes carry a collection id
+ * and nothing else (the loaded snapshot lives in the pane component and is
+ * never persisted).
  */
 import { transport } from '../../transport';
 import type { ChibiTransport } from '../../transport/types';
@@ -60,25 +63,39 @@ export interface FilePaneView {
   path: string;
 }
 
-/** A pane of the split view: a chat pane or a file pane. */
-export type ViewPane = ChatPaneView | FilePaneView;
+/**
+ * One collection pane: a stable id plus the id of the collection it shows.
+ * The collection id is the only persisted runtime state of a collection
+ * pane; the loaded snapshot (and its loading/error state) lives in the pane
+ * component.
+ */
+export interface CollectionPaneView {
+  kind: 'collection';
+  id: string;
+  collectionId: string;
+}
 
-/** `openInSplit` / `openFile` outcome: the new (or deduped) pane, or why nothing opened. */
+/** A pane of the split view: a chat pane, a file pane or a collection pane. */
+export type ViewPane = ChatPaneView | FilePaneView | CollectionPaneView;
+
+/** `openInSplit` / `openFile` / `openCollection` outcome: the new (or deduped) pane, or why nothing opened. */
 export type OpenSplitResult =
   | { ok: true; pane: ViewPane }
   | { ok: false; reason: 'limit' | 'load' };
 
 /**
- * One persisted pane: a chat pane (by thread id, `''` for a blank pane) or
- * a file pane (by canonical path). Nothing else about a pane is persisted.
+ * One persisted pane: a chat pane (by thread id, `''` for a blank pane), a
+ * file pane (by canonical path) or a collection pane (by collection id).
+ * Nothing else about a pane is persisted.
  */
 type PersistedPane =
   | { kind: 'chat'; threadId: string }
-  | { kind: 'file'; path: string };
+  | { kind: 'file'; path: string }
+  | { kind: 'collection'; collectionId: string };
 
-/** The persisted layout mirror, version 2. */
-interface PersistedSplitViewV2 {
-  version: 2;
+/** The persisted layout mirror, version 3. */
+interface PersistedSplitViewV3 {
+  version: 3;
   panes: PersistedPane[];
   activeIndex: number;
   widths: number[];
@@ -103,9 +120,13 @@ function clampPaneWidth(width: number): number {
 }
 
 /**
- * Keep the persisted pane entries of the two known shapes: a chat entry
- * with a non-string thread id becomes a blank chat pane, a file entry
- * without a usable path is dropped.
+ * Keep the persisted pane entries of the known shapes: a chat entry with a
+ * non-string thread id becomes a blank chat pane, a file entry without a
+ * usable path is dropped, a collection entry without a usable id is dropped.
+ *
+ * This is also the v2 -> v3 migration seam: a v2 pane list carries only chat
+ * and file entries, so normalizing it yields the same entries and the next
+ * `persist()` writes the v3 shape.
  */
 function normalizePersistedPanes(entries: unknown[]): PersistedPane[] {
   const panes: PersistedPane[] = [];
@@ -122,6 +143,10 @@ function normalizePersistedPanes(entries: unknown[]): PersistedPane[] {
     if (record.kind === 'file') {
       if (typeof record.path !== 'string' || record.path === '') continue;
       panes.push({ kind: 'file', path: record.path });
+    }
+    if (record.kind === 'collection') {
+      if (typeof record.collectionId !== 'string' || record.collectionId === '') continue;
+      panes.push({ kind: 'collection', collectionId: record.collectionId });
     }
   }
   return panes;
@@ -140,8 +165,10 @@ function loadPersistedSplitView(): NormalizedSplitView | null {
       ? record.widths.filter((w): w is number => typeof w === 'number')
       : [];
     const sidebarCollapsed = record.sidebarCollapsed === true;
-    if (record.version === 2) {
-      // Version 2: the pane list carries the pane kinds.
+    if (record.version === 3 || record.version === 2) {
+      // Version 3: chat/file/collection pane kinds. Version 2: the same pane
+      // list without collections (the migration is the normalizer, which
+      // keeps every v2 entry and gains the collection branch).
       if (!Array.isArray(record.panes)) return null;
       return {
         panes: normalizePersistedPanes(record.panes),
@@ -232,6 +259,14 @@ export class SplitViewStore {
   paneOfFile(path: string): FilePaneView | null {
     const pane = this.panes.find(
       (p): p is FilePaneView => p.kind === 'file' && p.path === path,
+    );
+    return pane ?? null;
+  }
+
+  /** The pane currently showing `collectionId`, if any (the collection dedupe seam). */
+  paneOfCollection(collectionId: string): CollectionPaneView | null {
+    const pane = this.panes.find(
+      (p): p is CollectionPaneView => p.kind === 'collection' && p.collectionId === collectionId,
     );
     return pane ?? null;
   }
@@ -355,10 +390,38 @@ export class SplitViewStore {
   }
 
   /**
+   * Open a collection in a NEW pane inserted immediately to the right of the
+   * active one, then activate it. Mirrors `openFile`: dedupe by collection
+   * id first (an existing pane is activated and returned), then the pane cap.
+   * The collection itself is loaded lazily by the pane, so this never fails
+   * with a load error.
+   */
+  openCollection(collectionId: string): OpenSplitResult {
+    const existing = this.paneOfCollection(collectionId);
+    if (existing) {
+      this.setActivePane(existing.id);
+      return { ok: true, pane: existing };
+    }
+    if (this.panes.length >= MAX_PANES) return { ok: false, reason: 'limit' };
+    const insertAt = this.panes.findIndex((p) => p.id === this.activePaneId);
+    const insertIndex = insertAt === -1 ? this.panes.length : insertAt + 1;
+    const pane: CollectionPaneView = {
+      kind: 'collection',
+      id: `pane-${++this.seq}`,
+      collectionId,
+    };
+    this.insertPaneAt(insertIndex, pane);
+    this.activePaneId = pane.id;
+    this.persist();
+    return { ok: true, pane };
+  }
+
+  /**
    * Close a pane: detach and dispose its chat (releasing the thread claim),
    * drop it and its width, and keep at least one pane (closing the last one
    * is a no-op). When the closed pane was active, the neighbour activates,
-   * preferring the pane to the left. A file pane has no chat to dispose.
+   * preferring the pane to the left. A file or collection pane has no chat
+   * to dispose.
    */
   closePane(paneId: string): void {
     if (this.panes.length <= 1) return;
@@ -499,7 +562,7 @@ export class SplitViewStore {
    * keeps listening while no screen shows it; `restore()` also runs it
    * first, so a freshly mounted shell always rebuilds the layout from
    * persistence instead of inheriting a previous shell's in-memory panes.
-   * A file pane holds no chat, so it has nothing to tear down.
+   * A file or collection pane holds no chat, so it has nothing to tear down.
    */
   teardown(): void {
     this.clearDragPersistTimer();
@@ -519,10 +582,11 @@ export class SplitViewStore {
    * Startup restore: rebuild the persisted layout (panes for the saved
    * threads, skipping threads that fail to load, blank panes for saved `''`
    * ids, file panes for the saved paths, skipping files that cannot be
-   * approved for viewing), then the saved widths, active pane and sidebar
-   * flag. Always ends with at least one pane: with nothing (or nothing
-   * restorable) persisted, a single blank pane is created for the shell's
-   * startup flow. Safe to call when nothing was persisted. Idempotent: any
+   * approved for viewing, collection panes for the saved collection ids),
+   * then the saved widths, active pane and sidebar flag. Always ends with at
+   * least one pane: with nothing (or nothing restorable) persisted, a single
+   * blank pane is created for the shell's startup flow. Safe to call when
+   * nothing was persisted. Idempotent: any
    * panes left over from a previous shell are torn down first.
    */
   async restore(): Promise<void> {
@@ -551,7 +615,9 @@ export class SplitViewStore {
    * Rebuild the saved panes. A chat pane loads its thread (a thread that
    * fails to load is skipped), a file pane is approved for viewing again
    * (the persisted layout is user-editable, so the backend allowlist must
-   * re-admit the path; a file that cannot be approved is skipped).
+   * re-admit the path; a file that cannot be approved is skipped), and a
+   * collection pane is rebuilt from its id alone (the pane loads the
+   * snapshot lazily, and a vanished collection shows the pane's error state).
    *
    * A skipped pane never joins `panes`, so the survivors keep their OWN
    * saved widths: the width of a skipped pane is skipped with it.
@@ -579,6 +645,18 @@ export class SplitViewStore {
           // (it never joined `panes`, so only its listeners need releasing).
           pane.chat.dispose();
         }
+        continue;
+      }
+      if (entry.kind === 'collection') {
+        // A collection pane carries only its id: the pane component loads the
+        // snapshot lazily (a collection that no longer exists shows the
+        // pane's own error state, mirroring a FilePane whose read fails).
+        this.panes.push({
+          kind: 'collection',
+          id: `pane-${++this.seq}`,
+          collectionId: entry.collectionId,
+        });
+        survivorWidths.push(width);
         continue;
       }
       const canonical = await this.approvePath(entry.path);
@@ -754,16 +832,19 @@ export class SplitViewStore {
     this.widths = widths;
   }
 
+  /** The persisted mirror of one pane: only its kind and its identifying field. */
+  private persistPane(pane: ViewPane): PersistedPane {
+    if (pane.kind === 'chat') return { kind: 'chat', threadId: pane.chat.threadId };
+    if (pane.kind === 'file') return { kind: 'file', path: pane.path };
+    return { kind: 'collection', collectionId: pane.collectionId };
+  }
+
   /** Persist the layout; private mode (or a blocked store) degrades silently. */
   private persist(): void {
     try {
-      const data: PersistedSplitViewV2 = {
-        version: 2,
-        panes: this.panes.map((p) =>
-          p.kind === 'chat'
-            ? { kind: 'chat' as const, threadId: p.chat.threadId }
-            : { kind: 'file' as const, path: p.path },
-        ),
+      const data: PersistedSplitViewV3 = {
+        version: 3,
+        panes: this.panes.map((p) => this.persistPane(p)),
         activeIndex: Math.max(
           this.panes.findIndex((p) => p.id === this.activePaneId),
           0,

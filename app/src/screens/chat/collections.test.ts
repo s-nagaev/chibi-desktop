@@ -9,7 +9,8 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
-import { SPLIT_VIEW_STORAGE_KEY } from './splitView.svelte';
+import { SPLIT_VIEW_STORAGE_KEY, splitView } from './splitView.svelte';
+import { resetPaneOwnership } from './paneOwnership';
 import { transport } from '../../transport';
 import { collections } from '../../stores/collections.svelte';
 import type { MockTransport } from '../../transport/mock';
@@ -102,6 +103,7 @@ async function mountChat(): Promise<ReturnType<typeof mount>> {
 
 afterEach(() => {
   collections.close();
+  resetPaneOwnership();
   vi.restoreAllMocks();
 });
 
@@ -209,15 +211,23 @@ describe('collections in the sidebar and the read-only view', () => {
     unmount(instance);
   });
 
-  it('opens the read-only view with provenance and no composer', async () => {
+  it('opens a collection pane inside the split view with provenance and no composer', async () => {
     seedCollections();
     const instance = await mountChat();
 
     (document.body.querySelector('[data-testid="collection-item"]') as HTMLButtonElement).click();
     flushSync();
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+      expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
     });
+
+    // The collection opens as a pane beside the chat pane: the chat pane
+    // (and its composer) stays visible, and the collection pane has none.
+    const pane = document.body.querySelector('[data-testid="collection-pane"]') as HTMLElement;
+    expect(pane).not.toBeNull();
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+    expect(pane.querySelector('[data-testid="composer-input"]')).toBeNull();
+    expect(pane.querySelector('[data-testid="collection-title"]')?.textContent).toBe('Reads');
 
     expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
     expect(
@@ -241,15 +251,15 @@ describe('collections in the sidebar and the read-only view', () => {
     expect(deleteAction.textContent?.trim()).toBe('');
     expect(deleteAction.querySelector('svg')).not.toBeNull();
 
-    expect(document.body.querySelector('[data-testid="composer-input"]')).toBeNull();
     expect(document.body.querySelector('[data-testid="collection-entry"]')?.textContent).toContain(
       'Forwarded answer',
     );
 
-    // Closing the view returns to the chat pane (composer back).
-    (document.body.querySelector('[data-testid="collection-close"]') as HTMLButtonElement).click();
+    // Closing the collection pane leaves the chat pane (and its composer)
+    // in place.
+    (pane.querySelector('[data-testid="pane-close"]') as HTMLButtonElement).click();
     flushSync();
-    expect(document.body.querySelector('[data-testid="collection-view"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="collection-pane"]')).toBeNull();
     expect(document.body.querySelector('[data-testid="composer-input"]')).not.toBeNull();
 
     unmount(instance);
@@ -296,7 +306,7 @@ describe('collections in the sidebar and the read-only view', () => {
     (document.body.querySelector('[data-testid="collection-item"]') as HTMLButtonElement).click();
     flushSync();
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+      expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
     });
 
     expect(
@@ -328,7 +338,7 @@ describe('collections in the sidebar and the read-only view', () => {
     (document.body.querySelector('[data-testid="collection-item"]') as HTMLButtonElement).click();
     flushSync();
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+      expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
     });
 
     const thoughts = document.body.querySelector('[data-testid="msg-thoughts"]');
@@ -431,7 +441,7 @@ describe('delete a collection entry from the read-only view', () => {
     (document.body.querySelector('[data-testid="collection-item"]') as HTMLButtonElement).click();
     flushSync();
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+      expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
     });
     expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
 
@@ -483,7 +493,7 @@ describe('forward a collection entry into an agent thread', () => {
     (document.body.querySelector('[data-testid="collection-item"]') as HTMLButtonElement).click();
     flushSync();
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+      expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
     });
 
     (document.body.querySelector('[data-testid="collection-forward-action"]') as HTMLButtonElement).click();
@@ -506,6 +516,205 @@ describe('forward a collection entry into an agent thread', () => {
     expect(inserted.content).toContain('Look at this');
     expect(inserted.content).toContain('Forwarded answer');
     expect(inserted.content).toContain('Chat A');
+
+    unmount(instance);
+  });
+});
+
+describe('collection panes in the split view', () => {
+  const SECOND_META: CollectionMeta = {
+    id: 'col-2',
+    title: 'Notes',
+    createdAt: 11,
+    updatedAt: 21,
+    entryCount: 1,
+  };
+
+  function secondStored(): StoredCollection {
+    return {
+      ...STORED,
+      id: 'col-2',
+      title: 'Notes',
+      messages: [
+        {
+          ...STORED.messages[0],
+          id: 'e2',
+          message: { ...STORED.messages[0].message, id: 'm2', content: 'Second answer' },
+        },
+      ],
+    };
+  }
+
+  function collectionPanes(): HTMLElement[] {
+    return [...document.body.querySelectorAll('[data-testid="collection-pane"]')] as HTMLElement[];
+  }
+
+  function collectionTitles(): string[] {
+    return collectionPanes().map(
+      (pane) => pane.querySelector('[data-testid="collection-title"]')?.textContent ?? '',
+    );
+  }
+
+  /** The sidebar row of a collection by its title. */
+  function rowFor(title: string): HTMLButtonElement {
+    const rows = [...document.body.querySelectorAll('[data-testid="collection-item"]')] as HTMLButtonElement[];
+    const row = rows.find((r) => r.querySelector('.t-title')?.textContent === title);
+    if (!row) throw new Error(`no collection row titled "${title}"`);
+    return row;
+  }
+
+  it('shows two different collections as two panes next to the chat pane', async () => {
+    seedCollections();
+    mock()
+      .respond('collection_list', [META, SECOND_META])
+      .respondWith('collection_load', (raw) => {
+        const id = (raw as { collectionId: string }).collectionId;
+        return id === 'col-2' ? secondStored() : STORED;
+      });
+    const instance = await mountChat();
+
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(collectionPanes()).toHaveLength(1);
+      expect(collectionPanes()[0].querySelector('[data-testid="collection-entry"]')).not.toBeNull();
+    });
+    rowFor('Notes').click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(collectionPanes()).toHaveLength(2);
+      expect(collectionPanes()[1].querySelector('[data-testid="collection-entry"]')).not.toBeNull();
+    });
+
+    // The second collection was inserted right of the active (first)
+    // collection pane.
+    expect(collectionTitles()).toEqual(['Reads', 'Notes']);
+    // The chat pane stays visible next to both collection panes.
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+
+    unmount(instance);
+  });
+
+  it('dedupes a collection already open in a pane by activating it', async () => {
+    seedCollections();
+    const instance = await mountChat();
+
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(collectionPanes()).toHaveLength(1);
+    });
+    expect(splitView.panes).toHaveLength(2);
+
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(collectionPanes()).toHaveLength(1);
+    });
+    expect(splitView.panes).toHaveLength(2);
+    expect(splitView.activePane?.kind).toBe('collection');
+
+    unmount(instance);
+  });
+
+  it('reports the pane cap in the toast and adds no collection pane beyond it', async () => {
+    seedCollections();
+    mock()
+      .respond('collection_list', [META, SECOND_META, { ...META, id: 'col-3', title: 'Third' }])
+      .respondWith('collection_load', (raw) => {
+        const id = (raw as { collectionId: string }).collectionId;
+        return id === 'col-2' ? secondStored() : { ...STORED, id };
+      });
+    const instance = await mountChat();
+
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => expect(collectionPanes()).toHaveLength(1));
+    rowFor('Notes').click();
+    flushSync();
+    await vi.waitFor(() => expect(collectionPanes()).toHaveLength(2));
+    expect(splitView.panes).toHaveLength(3);
+
+    rowFor('Third').click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="split-toast"]')?.textContent).toBe(
+        'Split view holds at most 3 panes. Close a pane first.',
+      );
+    });
+    expect(collectionPanes()).toHaveLength(2);
+    expect(splitView.panes).toHaveLength(3);
+
+    unmount(instance);
+  });
+
+  it('closes one collection pane without affecting the other panes', async () => {
+    seedCollections();
+    mock()
+      .respond('collection_list', [META, SECOND_META])
+      .respondWith('collection_load', (raw) => {
+        const id = (raw as { collectionId: string }).collectionId;
+        return id === 'col-2' ? secondStored() : STORED;
+      });
+    const instance = await mountChat();
+
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => expect(collectionPanes()).toHaveLength(1));
+    rowFor('Notes').click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(collectionPanes()).toHaveLength(2);
+      expect(collectionPanes()[1].querySelector('[data-testid="collection-entry"]')).not.toBeNull();
+    });
+
+    const close = collectionPanes()[0].querySelector('[data-testid="pane-close"]') as HTMLButtonElement;
+    expect(close).not.toBeNull();
+    close.click();
+    flushSync();
+
+    expect(collectionPanes()).toHaveLength(1);
+    expect(collectionTitles()).toEqual(['Notes']);
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+
+    unmount(instance);
+  });
+
+  it('shows a clear error state when a restored collection no longer exists', async () => {
+    seedCollections();
+    // A v3 layout whose collection is gone: collection_load rejects with the
+    // backend's NOT_FOUND command error.
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 3,
+        panes: [{ kind: 'chat', threadId: '' }, { kind: 'collection', collectionId: 'col-gone' }],
+        activeIndex: 1,
+        widths: [600, 600],
+        sidebarCollapsed: false,
+      }),
+    );
+    mock().respondWith('collection_load', () => {
+      throw { code: 'not_found', message: 'collection not found: col-gone' };
+    });
+    const container = document.createElement('div');
+    document.body.innerHTML = '';
+    document.body.appendChild(container);
+    const instance = mount(ChatScreen, { target: container });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="collection-error"]')).not.toBeNull();
+    });
+
+    expect(document.body.querySelector('[data-testid="collection-error-reason"]')?.textContent).toBe(
+      'collection not found: col-gone',
+    );
+    expect(
+      document.body.querySelector('[data-testid="collection-error-hint"]')?.textContent,
+    ).toContain('deleted');
+    // The chat pane survived and the pane has a Retry.
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+    expect(document.body.querySelector('[data-testid="collection-retry"]')).not.toBeNull();
 
     unmount(instance);
   });

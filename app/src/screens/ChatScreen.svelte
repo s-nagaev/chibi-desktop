@@ -1,14 +1,13 @@
 <script lang="ts">
   /**
    * Chat screen shell (design-doc §4, split view task 2): the sidebar, the
-   * pane strip and the global overlays. Every per-chat view (topbar,
-   * transcript, composer) lives in `ChatPane`, one instance per
-   * `splitView.panes` entry. The shell owns the one-shot startup flow
-   * (`restore()`, `openMostRecentThread`, the lightbox deep link), the pane
-   * activation and width dragging, the collection view switch and the
-   * shell-level dialogs (delete confirmation, lightbox).
+   * pane strip and the global overlays. Every per-pane view (ChatPane,
+   * FilePane, CollectionView) is one instance per `splitView.panes` entry.
+   * The shell owns the one-shot startup flow (`restore()`,
+   * `openMostRecentThread`, the lightbox deep link), pane activation and
+   * width dragging, and the shell-level dialogs (delete confirmation,
+   * lightbox).
    */
-  import { collections } from '../stores/collections.svelte';
   import ThreadSidebar from './chat/ThreadSidebar.svelte';
   import ChatPane from './chat/ChatPane.svelte';
   import FilePane from './chat/FilePane.svelte';
@@ -46,9 +45,9 @@
   $effect(() => () => splitView.teardown());
 
   /**
-   * The chat pane the shell-level UI (sidebar, collection view, confirm
-   * dialog) works against. A file pane holds no chat, so the active pane
-   * can be one: the sidebar then falls back to the leftmost chat pane.
+   * The chat pane the shell-level UI (sidebar, confirm dialog) works against.
+   * A file or collection pane holds no chat, so the active pane can be one:
+   * the sidebar then falls back to the leftmost chat pane.
    */
   const activeChat = $derived(splitView.activeChatPane()?.chat ?? null);
   /** The chat the shell-level UI works against, whatever pane is active. */
@@ -259,19 +258,13 @@
 </script>
 
 <div class="chat" data-testid="chat-screen">
-  {#if shellChat && (!splitView.sidebarCollapsed || collections.selected !== null)}
-    <!-- Collapsed sidebar over an open collection: the panes (and the restore
-         button inside the left pane) are replaced by the CollectionView, so
-         hiding the sidebar here would leave no way back. The collection rule
-         (R5) stays: the panes stay hidden while the collection is open. -->
+  {#if shellChat && !splitView.sidebarCollapsed}
     <ThreadSidebar chat={shellChat} />
   {/if}
 
   {#if splitView.panes.length === 0}
     <!-- Restoring (nothing to render yet); the store always ends with at
          least one pane. -->
-  {:else if collections.selected !== null && shellChat}
-    <CollectionView chat={shellChat} />
   {:else}
     <div class="panes" bind:this={panesEl} data-testid="split-panes">
       {#each splitView.panes as pane, i (pane.id)}
@@ -307,9 +300,20 @@
             onClose={() => splitView.closePane(pane.id)}
             onHideRequest={(message) => (hideCandidate = { chat: pane.chat, message })}
           />
-        {:else}
+        {:else if pane.kind === 'file'}
           <FilePane
             pane={pane}
+            active={pane.id === splitView.activePaneId}
+            canClose={splitView.panes.length > 1}
+            width={splitView.getPaneWidth(pane.id)}
+            restoreSidebar={splitView.sidebarCollapsed && i === 0}
+            onRestoreSidebar={() => splitView.setSidebarCollapsed(false)}
+            onActivate={() => splitView.setActivePane(pane.id)}
+          />
+        {:else}
+          <CollectionView
+            pane={pane}
+            chat={shellChat}
             active={pane.id === splitView.activePaneId}
             canClose={splitView.panes.length > 1}
             width={splitView.getPaneWidth(pane.id)}
