@@ -16,12 +16,15 @@
    * through the `collection_load` command, with a sequence guard so a late
    * answer never overwrites a newer one.
    */
+  import { onDestroy } from 'svelte';
   import { collections } from '../../stores/collections.svelte';
   import { asCmdError } from '../../transport/types';
   import ConfirmDialog from '../../components/ConfirmDialog.svelte';
   import ActionIcon from '../../components/ActionIcon.svelte';
-  import { attachmentViewFromStored } from './media';
+  import { attachmentViewFromStored, type AttachmentView } from './media';
   import MessageBubble from './MessageBubble.svelte';
+  import AttachmentSaveToast from './AttachmentSaveToast.svelte';
+  import { saveAttachmentFile } from './attachmentSave';
   import ForwardDialog from './ForwardDialog.svelte';
   import { isFileForwardEntry, provenanceLabel, type ForwardPayload } from './forward';
   import type { ChatState, ChatMessage } from './state.svelte';
@@ -96,6 +99,7 @@
     void collections.revisionOf(collectionId);
     forwardEntry = null;
     deleteEntry = null;
+    closeMenu();
     void load(collectionId);
     return () => {
       requestSeq++;
@@ -194,10 +198,136 @@
       sourceThreadTitle: entry.sourceThreadTitle,
     };
   }
+
+  // --- Entry context menu and the attachment save flow ---------------------
+  // A minimal menu: forwarded files are the only entries with a local action
+  // beyond the provenance row's icons, so the menu offers "Save..." and
+  // nothing else, and only opens on a right-click that lands on one stored
+  // file attachment (right-clicks on text or non-file media keep the native
+  // menu, exactly like a right-click outside a chat bubble).
+
+  type MenuState = { x: number; y: number; attachment: AttachmentView };
+
+  let menu = $state<MenuState | null>(null);
+  let menuEl: HTMLDivElement | null = $state(null);
+  let menuLeft = $state(0);
+  let menuTop = $state(0);
+  let scrollEl: HTMLDivElement | null = $state(null);
+
+  function handleContextMenu(event: MouseEvent): void {
+    const target = event.target as Element | null;
+    const bubble = target?.closest('[data-msg-id]');
+    if (bubble === null || bubble === undefined) return;
+    const entry = entries.find((e) => e.id === bubble.getAttribute('data-msg-id'));
+    if (entry === undefined) return;
+    const tag = target?.closest('[data-att-payload]');
+    const attachment =
+      tag !== null && tag !== undefined
+        ? (toChatMessage(entry).attachments?.find(
+            (v) =>
+              v.payload === tag.getAttribute('data-att-payload') &&
+              v.filename === tag.getAttribute('data-att-filename'),
+          ) ?? null)
+        : null;
+    if (attachment === null || attachment.source !== 'file') return;
+    event.preventDefault();
+    menu = { x: event.clientX, y: event.clientY, attachment };
+  }
+
+  function closeMenu(): void {
+    menu = null;
+  }
+
+  // Delegated on the scroll container (a JS listener, the same pattern the
+  // chat pane uses for its transcript): any right-click inside an entry opens
+  // the menu at the cursor; right-clicks elsewhere keep the native menu.
+  $effect(() => {
+    const el = scrollEl;
+    if (!el) return;
+    el.addEventListener('contextmenu', handleContextMenu);
+    return () => el.removeEventListener('contextmenu', handleContextMenu);
+  });
+
+  // Viewport-safe placement, one measurement per open/position change: the
+  // same clamp-and-flip pass the chat context menu runs.
+  $effect(() => {
+    const el = menuEl;
+    const position = menu;
+    if (!el || position === null) return;
+    const rect = el.getBoundingClientRect();
+    const margin = 8;
+    menuLeft = Math.max(margin, Math.min(position.x, window.innerWidth - rect.width - margin));
+    menuTop =
+      position.y + rect.height > window.innerHeight - margin
+        ? Math.max(margin, position.y - rect.height)
+        : position.y;
+  });
+
+  // Scrolling the collection away closes the menu with it.
+  $effect(() => {
+    if (menu === null) return;
+    const el = scrollEl;
+    if (!el) return;
+    const onScroll = (): void => closeMenu();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  });
+
+  /** Guard against double-clicking Save while the dialog or copy is in flight. */
+  let saving = $state(false);
+
+  /** Brief non-modal feedback for the attachment save flow; auto-dismissed. */
+  let saveToast = $state<string | null>(null);
+  let saveToastKind = $state<'ok' | 'error'>('ok');
+  let saveToastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function showSaveToast(message: string, kind: 'ok' | 'error'): void {
+    saveToast = message;
+    saveToastKind = kind;
+    if (saveToastTimer !== undefined) clearTimeout(saveToastTimer);
+    saveToastTimer = setTimeout(() => {
+      saveToast = null;
+      saveToastTimer = undefined;
+    }, 4000);
+  }
+
+  onDestroy(() => {
+    if (saveToastTimer !== undefined) clearTimeout(saveToastTimer);
+  });
+
+  /** Save the attachment the menu was opened on, then confirm or explain. */
+  async function saveFromMenu(): Promise<void> {
+    const attachment = menu?.attachment;
+    if (attachment === undefined || saving) return;
+    closeMenu();
+    saving = true;
+    try {
+      const outcome = await saveAttachmentFile(attachment);
+      if (outcome.status === 'saved') {
+        showSaveToast(`Saved to ${outcome.destination}`, 'ok');
+      } else if (outcome.status === 'failed') {
+        showSaveToast(`Could not save the attachment: ${outcome.reason}`, 'error');
+      }
+    } finally {
+      saving = false;
+    }
+  }
 </script>
 
 <!-- Clicking or focusing anywhere in the pane activates it (same pattern as
      ChatPane and FilePane). -->
+<svelte:window
+  onpointerdown={(event) => {
+    const target = event.target as Element | null;
+    if (menu !== null && target?.closest('[data-collection-menu]') === null) {
+      closeMenu();
+    }
+  }}
+  onkeydown={(event) => {
+    if (event.key === 'Escape' && menu !== null) closeMenu();
+  }}
+/>
+
 <section
   class="pane collection-pane"
   class:active
@@ -245,7 +375,11 @@
       </div>
     </header>
 
-    <div class="collection-scroll" data-testid="collection-view">
+    <div
+      class="collection-scroll"
+      data-testid="collection-view"
+      bind:this={scrollEl}
+    >
       {#if loadState.status === 'loading'}
         <div class="collection-center" data-testid="collection-loading">
           <p class="collection-state-detail">Loading…</p>
@@ -336,6 +470,31 @@
     {chat}
     onclose={() => (forwardEntry = null)}
   />
+{/if}
+
+{#if menu !== null}
+  <div
+    class="ctx-menu"
+    role="menu"
+    data-collection-menu=""
+    data-testid="collection-message-context-menu"
+    bind:this={menuEl}
+    style="left: {menuLeft}px; top: {menuTop}px;"
+  >
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      data-testid="collection-save-file-action"
+      onclick={() => void saveFromMenu()}
+    >
+      Save...
+    </button>
+  </div>
+{/if}
+
+{#if saveToast !== null}
+  <AttachmentSaveToast text={saveToast} kind={saveToastKind} testid="collection-save-toast" />
 {/if}
 
 <style>
@@ -561,5 +720,33 @@
     font-size: var(--fs-sm);
     text-align: center;
     margin-top: var(--sp-7);
+  }
+
+  /* The entry context menu: the same box and items as the chat context
+     menu (a scoped copy: MessageContextMenu's styles do not cascade). */
+  .ctx-menu {
+    position: fixed;
+    z-index: 60;
+    min-width: 140px;
+    padding: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  }
+
+  .ctx-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    color: var(--text-secondary);
+    font-size: var(--fs-sm);
+  }
+
+  .ctx-item:hover {
+    background: var(--bg-panel);
+    color: var(--text-primary);
   }
 </style>

@@ -12,12 +12,12 @@
   import { onDestroy } from 'svelte';
   import { connection } from '../../stores/connection.svelte';
   import { playback, type PlaybackQueueEntry } from '../../stores/playback.svelte';
-  import { transport } from '../../transport';
-  import { asCmdError } from '../../transport/types';
   import PlaybackWidget from '../../components/PlaybackWidget.svelte';
   import MessageBubble from './MessageBubble.svelte';
   import MessageActions from './MessageActions.svelte';
   import MessageContextMenu from './MessageContextMenu.svelte';
+  import AttachmentSaveToast from './AttachmentSaveToast.svelte';
+  import { saveAttachmentFile } from './attachmentSave';
   import ForwardDialog from './ForwardDialog.svelte';
   import SubagentPanel from './SubagentPanel.svelte';
   import Composer from './Composer.svelte';
@@ -383,20 +383,12 @@
     closeMessageMenu();
     saving = true;
     try {
-      const destination = await transport.invoke('pick_save_path', {
-        title: 'Save attachment',
-        defaultName: attachment.filename,
-      });
-      if (destination === null || destination === undefined || destination === '') return;
-      await transport.invoke('download_attachment', {
-        sourcePath: attachment.payload,
-        destinationPath: destination,
-      });
-      showSaveToast(`Saved to ${destination}`, 'ok');
-    } catch (err) {
-      const cmdError = asCmdError(err);
-      const reason = cmdError?.message ?? (err instanceof Error ? err.message : String(err));
-      showSaveToast(`Could not save the attachment: ${reason}`, 'error');
+      const outcome = await saveAttachmentFile(attachment);
+      if (outcome.status === 'saved') {
+        showSaveToast(`Saved to ${outcome.destination}`, 'ok');
+      } else if (outcome.status === 'failed') {
+        showSaveToast(`Could not save the attachment: ${outcome.reason}`, 'error');
+      }
     } finally {
       saving = false;
     }
@@ -605,14 +597,7 @@
 {/if}
 
 {#if saveToast !== null}
-  <div
-    class="save-toast"
-    class:toast-error={saveToastKind === 'error'}
-    role="status"
-    data-testid="chat-save-toast"
-  >
-    {saveToast}
-  </div>
+  <AttachmentSaveToast text={saveToast} kind={saveToastKind} testid="chat-save-toast" />
 {/if}
 
 <style>
@@ -888,27 +873,7 @@
     outline: none;
   }
 
-  /* Non-modal attachment-save feedback toast, same box as the file pane's
-     save toast. */
-  .save-toast {
-    position: fixed;
-    left: 50%;
-    bottom: 24px;
-    transform: translateX(-50%);
-    z-index: 80;
-    max-width: 70vw;
-    padding: 8px 14px;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--r-md);
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    font-size: var(--fs-sm);
-    overflow-wrap: anywhere;
-    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
-  }
-
-  .save-toast.toast-error {
-    border-color: var(--danger-border);
-    color: var(--danger);
-  }
+  /* Non-modal attachment-save feedback toast lives in the shared
+     `AttachmentSaveToast` box (ChatPane and CollectionView show the same
+     one). */
 </style>
