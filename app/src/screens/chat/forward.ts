@@ -53,15 +53,14 @@ export function provenanceLabel(provenance: string): string {
  * Snapshot one attachment (not the whole message) into a forward payload:
  * the content names the file, and the attachments list carries exactly the
  * forwarded file so the collection entry keeps the media playable. The
- * message's text, tool calls and other attachments stay behind.
+ * message's text, tool calls, model and thoughts stay behind: a file forward
+ * carries the file only, none of the source message's reasoning.
  */
 export function payloadFromAttachment(
   message: {
     id: string;
     role: 'user' | 'assistant';
     createdAt: number;
-    model?: string;
-    thoughts?: string;
   },
   attachment: StoredAttachment,
   sourceThreadId: string,
@@ -72,8 +71,6 @@ export function payloadFromAttachment(
     role: message.role,
     content: attachment.filename,
     createdAt: message.createdAt,
-    model: message.model,
-    thoughts: message.thoughts,
     attachments: [attachment],
     fileForward: true,
     sourceThreadId,

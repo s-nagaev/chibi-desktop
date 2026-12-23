@@ -68,8 +68,10 @@ describe('payloadFromAttachment (single-file forward payload)', () => {
     expect(payload.role).toBe('assistant');
     expect(payload.sourceThreadId).toBe('thread-src');
     expect(payload.sourceThreadTitle).toBe('Source chat');
-    expect(payload.model).toBe('glm-5.3');
-    expect(payload.thoughts).toBe('thinking out loud');
+    // The file moves alone: the source message's model and thoughts stay
+    // behind (a file entry must not render the model's reasoning).
+    expect(payload.model).toBeUndefined();
+    expect(payload.thoughts).toBeUndefined();
   });
 
   it('carries no tool calls: only the file moves', () => {
@@ -95,6 +97,28 @@ describe('file-forward collection entries', () => {
     expect(entry.forwardKind).toBe('file');
     expect(entry.message.attachments).toEqual([storedAttachment]);
     expect(entry.message.content).toBe('voice-memo.mp3');
+  });
+
+  it('stores no thoughts on a file entry, even from a thinking assistant message', () => {
+    const payload = payloadFromAttachment(SOURCE, storedAttachment, 't', 'Title');
+    const entry = entryFromPayload(payload);
+    expect(SOURCE.thoughts).toBe('thinking out loud');
+    expect(entry.message.thoughts).toBeNull();
+    expect(isFileForwardEntry(entry)).toBe(true);
+  });
+
+  it('message forwards with thoughts still carry them', () => {
+    const entry = entryFromPayload({
+      messageId: 'm',
+      role: 'assistant',
+      content: 'an answer',
+      createdAt: 1,
+      thoughts: 'reasoning about the answer',
+      sourceThreadId: 't',
+      sourceThreadTitle: 'Title',
+    });
+    expect(isFileForwardEntry(entry)).toBe(false);
+    expect(entry.message.thoughts).toBe('reasoning about the answer');
   });
 
   it('message forwards carry no file marker', () => {

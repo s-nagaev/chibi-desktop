@@ -36,6 +36,10 @@
   /** Adapter: a collection entry rendered as a settled chat message. */
   function toChatMessage(entry: CollectionEntry): ChatMessage {
     const m = entry.message;
+    // A file forward carries the file only: older entries written before the
+    // payload stopped copying the source message's thoughts must not render
+    // them either.
+    const fileForward = isFileForwardEntry(entry);
     return {
       id: entry.id,
       role: m.role === 'user' ? 'user' : 'assistant',
@@ -44,7 +48,7 @@
       model: m.model ?? undefined,
       streaming: false,
       lost: false,
-      thoughts: m.thoughts ?? undefined,
+      thoughts: fileForward ? undefined : (m.thoughts ?? undefined),
       toolCalls: m.toolCalls?.length
         ? m.toolCalls.map((call) => ({
             id: call.id,
@@ -67,7 +71,8 @@
       content: m.content,
       createdAt: m.createdAt ?? entry.forwardedAt,
       model: m.model ?? undefined,
-      thoughts: m.thoughts ?? undefined,
+      // Same rule as rendering: a file forward never re-carries thoughts.
+      thoughts: isFileForwardEntry(entry) ? undefined : (m.thoughts ?? undefined),
       toolCalls: m.toolCalls ?? undefined,
       attachments: m.attachments ?? undefined,
       sourceThreadId: entry.sourceThreadId,

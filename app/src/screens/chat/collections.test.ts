@@ -255,6 +255,57 @@ describe('collections in the sidebar and the read-only view', () => {
     unmount(instance);
   });
 
+  it('does not render thoughts on a file-forward entry, even for legacy data', async () => {
+    seedCollections();
+    // A legacy entry: written before file forwards stopped copying the source
+    // message's thoughts, so the stored message still carries them.
+    mock().respond('collection_load', {
+      ...STORED,
+      messages: [
+        {
+          id: 'e-file',
+          forwardedAt: 30,
+          sourceThreadId: 'thread-a',
+          sourceThreadTitle: 'Chat A',
+          provenance: 'agent',
+          message: {
+            id: 'm-file',
+            role: 'assistant',
+            content: 'recording.mp3',
+            createdAt: 25,
+            model: 'glm-5.3',
+            thoughts: 'thinking out loud',
+            attachments: [
+              {
+                kind: 'audio',
+                mimeType: 'audio/mpeg',
+                filename: 'recording.mp3',
+                size: 123_456,
+                source: 'file',
+                payload: '/storage/threads/t1/uploads/recording.mp3',
+                caption: null,
+              },
+            ],
+          },
+        },
+      ],
+    } satisfies StoredCollection);
+    const instance = await mountChat();
+
+    (document.body.querySelector('[data-testid="collection-item"]') as HTMLButtonElement).click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+    });
+
+    const entry = document.body.querySelector('[data-testid="collection-entry"]');
+    expect(entry?.textContent).toContain('recording.mp3');
+    // The file carries no reasoning: no thoughts block is rendered under it.
+    expect(document.body.querySelector('[data-testid="msg-thoughts"]')).toBeNull();
+
+    unmount(instance);
+  });
+
   it('creates a new collection from the sidebar background menu', async () => {
     seedCollections();
     const instance = await mountChat();
