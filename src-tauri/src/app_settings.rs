@@ -1,8 +1,8 @@
 //! App-level settings store (design-doc section 6.1): the desktop app's own
-//! preferences, kept in a small JSON file under the app data dir — never the
+//! preferences, kept in a small JSON file under the app data dir, never the
 //! backend dotenv file, never `localStorage` (that was the mockup's stand-in).
 //!
-//! Owned keys per the design: theme (one of six ids), font size (12–18 px),
+//! Owned keys per the design: theme (one of sixteen ids), font size (12–18 px),
 //! font family, backend binary override path (the `CHIBI_BACKEND_BIN`
 //! analog, losing to the env var), window preferences, read-aloud
 //! (`tts_enabled` / `tts_rate` / `tts_voice`) and local dictation
@@ -17,15 +17,25 @@ use std::path::{Path, PathBuf};
 
 use crate::voice_transcribe;
 
-/// The six shipped theme ids (mockup `themes.css`; the frontend pickers are
+/// The sixteen shipped theme ids (mockup `themes.css`; the frontend pickers are
 /// generated from the same set).
-pub const THEMES: [&str; 6] = [
+pub const THEMES: [&str; 16] = [
     "claude",
     "light",
     "tokyo-night",
     "github-dark",
     "dracula",
     "monokai",
+    "catppuccin-mocha",
+    "catppuccin-latte",
+    "rose-pine",
+    "rose-pine-dawn",
+    "kanagawa",
+    "nord",
+    "gruvbox",
+    "everforest",
+    "vesper",
+    "solarized-light",
 ];
 
 const DEFAULT_THEME: &str = "claude";
@@ -392,8 +402,29 @@ mod tests {
     }
 
     #[test]
-    fn theme_ids_are_the_six_mockup_themes() {
-        assert_eq!(THEMES.len(), 6);
+    fn theme_ids_are_the_sixteen_shipped_themes() {
+        assert_eq!(THEMES.len(), 16);
         assert!(THEMES.contains(&DEFAULT_THEME));
+        let mut unique = THEMES.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), THEMES.len(), "theme ids are unique");
+    }
+
+    /// A theme id from the community set normalizes and persists unchanged.
+    #[test]
+    fn community_theme_id_normalizes_and_persists() {
+        let dir = temp_dir("community-theme");
+        let stored = save(
+            &dir,
+            &AppSettings {
+                theme: "catppuccin-mocha".to_owned(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stored.theme, "catppuccin-mocha");
+        assert_eq!(load(&dir).theme, "catppuccin-mocha");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

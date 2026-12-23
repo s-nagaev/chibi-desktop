@@ -28,6 +28,16 @@
     'github-dark': { bg: '#0d1117', accent: '#58a6ff' },
     dracula: { bg: '#282a36', accent: '#bd93f9' },
     monokai: { bg: '#272822', accent: '#fd971f' },
+    'catppuccin-mocha': { bg: '#1e1e2e', accent: '#cba6f7' },
+    'catppuccin-latte': { bg: '#eff1f5', accent: '#8839ef' },
+    'rose-pine': { bg: '#191724', accent: '#c4a7e7' },
+    'rose-pine-dawn': { bg: '#faf4ed', accent: '#907aa9' },
+    kanagawa: { bg: '#1f1f28', accent: '#7e9cd8' },
+    nord: { bg: '#2e3440', accent: '#88c0d0' },
+    gruvbox: { bg: '#282828', accent: '#fe8019' },
+    everforest: { bg: '#2d353b', accent: '#83c092' },
+    vesper: { bg: '#101010', accent: '#ffc799' },
+    'solarized-light': { bg: '#fdf6e3', accent: '#268bd2' },
   };
 
   let open = $state<Popover>('');

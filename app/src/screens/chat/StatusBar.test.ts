@@ -55,7 +55,7 @@ afterEach(() => {
 });
 
 describe('StatusBar controls', () => {
-  it('theme picker lists all six themes, marks the current one and persists the pick', async () => {
+  it('theme picker lists all sixteen themes, marks the current one and persists the pick', async () => {
     seedSettings();
     await appSettings.init();
     const instance = mount(StatusBar, { target: target() });
@@ -67,10 +67,27 @@ describe('StatusBar controls', () => {
     const popover = document.body.querySelector('[data-testid="theme-popover"]');
     expect(popover).not.toBeNull();
     const options = popover?.querySelectorAll('[role="menuitemradio"]');
-    expect(options?.length).toBe(6);
+    expect(options?.length).toBe(16);
     expect(
       Array.from(options ?? []).map((o) => o.querySelector('span.label')?.textContent?.trim()),
-    ).toEqual(['Claude', 'Light', 'Tokyo Night', 'Github Dark', 'Dracula', 'Monokai']);
+    ).toEqual([
+      'Claude',
+      'Light',
+      'Tokyo Night',
+      'Github Dark',
+      'Dracula',
+      'Monokai',
+      'Catppuccin Mocha',
+      'Catppuccin Latte',
+      'Rose Pine',
+      'Rose Pine Dawn',
+      'Kanagawa',
+      'Nord',
+      'Gruvbox',
+      'Everforest',
+      'Vesper',
+      'Solarized Light',
+    ]);
 
     // Each option carries a swatch rendered in that theme's own colors
     // (jsdom serializes inline styles to rgb()).
@@ -78,6 +95,14 @@ describe('StatusBar controls', () => {
     expect(swatch?.getAttribute('style')).toContain('rgb(27, 25, 23)');
     const swatchDot = swatch?.querySelector('.swatch-dot') as HTMLElement;
     expect(swatchDot?.getAttribute('style')).toContain('rgb(217, 119, 87)');
+
+    // A community theme swatch matches its own palette.
+    const communitySwatch = document.body.querySelector(
+      '[data-testid="theme-option-catppuccin-mocha"] .swatch',
+    ) as HTMLElement;
+    expect(communitySwatch?.getAttribute('style')).toContain('rgb(30, 30, 46)');
+    const communityDot = communitySwatch?.querySelector('.swatch-dot') as HTMLElement;
+    expect(communityDot?.getAttribute('style')).toContain('rgb(203, 166, 247)');
 
     // Current theme highlighted (aria-checked + selected class).
     const current = document.body.querySelector('[data-testid="theme-option-claude"]');

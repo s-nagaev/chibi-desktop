@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import appShell from './App.svelte?raw';
 import chatScreen from './screens/ChatScreen.svelte?raw';
+import chatPane from './screens/chat/ChatPane.svelte?raw';
+import messageBubble from './screens/chat/MessageBubble.svelte?raw';
 import onboardingScreen from './screens/OnboardingScreen.svelte?raw';
 import settingsScreen from './screens/SettingsScreen.svelte?raw';
 import subagentPanel from './screens/chat/SubagentPanel.svelte?raw';
@@ -45,7 +47,8 @@ describe('layout containment (the page never scrolls)', () => {
   });
 
   it('keeps the conversation and the thread list as contained scrollers', () => {
-    const conversation = rule(chatScreen, '.conversation');
+    // Split view task 2: the conversation is a per-pane lane in ChatPane.
+    const conversation = rule(chatPane, '.conversation');
     expect(conversation).toMatch(/overflow-y:\s*auto/);
     expect(conversation).toMatch(/overscroll-behavior:\s*contain/);
 
@@ -56,8 +59,12 @@ describe('layout containment (the page never scrolls)', () => {
 
   it('holds the header and the composer still around the one scroller', () => {
     expect(rule(chatScreen, '.chat')).toMatch(/overflow:\s*hidden/);
-    expect(rule(chatScreen, '.main')).toMatch(/min-height:\s*0/);
-    expect(rule(chatScreen, '.composer-wrap')).toMatch(/flex:\s*none/);
+    // Every pane is a containment lane of its own (split view): the pane
+    // strip clips as a whole and each pane column clips its own content.
+    expect(rule(chatScreen, '.panes')).toMatch(/overflow:\s*hidden/);
+    expect(rule(chatPane, '.pane')).toMatch(/min-height:\s*0/);
+    expect(rule(chatPane, '.main')).toMatch(/min-height:\s*0/);
+    expect(rule(chatPane, '.composer-wrap')).toMatch(/flex:\s*none/);
     // The lane host clips too, so a tall lane cannot push the shell apart.
     expect(appShell).toMatch(/main\s*\{[^}]*overflow:\s*hidden/);
   });
@@ -73,5 +80,16 @@ describe('layout containment (the page never scrolls)', () => {
     const subagentBody = rule(subagentPanel, '.subagents-body');
     expect(subagentBody).toMatch(/max-height:/);
     expect(subagentBody).toMatch(/overflow-y:\s*auto/);
+  });
+
+  it('skips layout and paint for offscreen messages and contains each bubble block', () => {
+    // The divider-drag fix: offscreen messages cost no rewrap on a pane
+    // width change, and one rewrapped bubble never dirties its siblings.
+    const msg = rule(messageBubble, '.msg');
+    expect(msg).toMatch(/content-visibility:\s*auto/);
+    expect(msg).toMatch(/contain-intrinsic-size:\s*auto\s+120px/);
+
+    const block = rule(chatPane, '.msg-block');
+    expect(block).toMatch(/contain:\s*layout\s+paint/);
   });
 });

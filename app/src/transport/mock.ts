@@ -19,6 +19,18 @@ export class MockTransport implements ChibiTransport {
   private handlers = new Map<BackendEventName, Set<AnyHandler>>();
   /** Command name → factory of the result (or thrower) for one invocation. */
   private commandScripts = new Map<BackendCommand, ScriptedCommand>();
+  /**
+   * Inert defaults for the file-pane commands: browser-only dev must not
+   * throw when such a command is invoked without a scripted responder.
+   */
+  private commandDefaults = new Map<BackendCommand, ScriptedCommand>([
+    ['pick_view_files', () => []],
+    ['approve_view_file', (args) => (args as { path?: string } | undefined)?.path ?? ''],
+    [
+      'read_text_file',
+      () => ({ kind: 'text', content: '', truncated: false, size: 0, mtime: null }),
+    ],
+  ]);
   /** Queue of pending events drained by `pumpEvents` (or auto-pumped). */
   private queue: { event: BackendEventName; payload: unknown; delayMs: number }[] = [];
   private pumpTimer: ReturnType<typeof setTimeout> | null = null;
@@ -98,7 +110,7 @@ export class MockTransport implements ChibiTransport {
     ...args: CommandMap[K][0] extends undefined ? [] : [CommandMap[K][0]]
   ): Promise<CommandMap[K][1]> {
     this.invocations.push({ cmd, args: args[0] });
-    const script = this.commandScripts.get(cmd);
+    const script = this.commandScripts.get(cmd) ?? this.commandDefaults.get(cmd);
     if (!script) {
       throw new Error(`MockTransport: no script for command "${cmd}"`);
     }

@@ -56,10 +56,17 @@
     chat,
     models = [],
     advertised = [],
+    disabled = false,
   }: {
     chat: ChatState;
     models?: ModelEntry[];
     advertised?: string[];
+    /**
+     * Read-only mode (split view): an inactive pane's composer cannot take
+     * focus, send or dictate; clicking anywhere in the pane activates it
+     * first (the shell wires that). The default keeps the classic behavior.
+     */
+    disabled?: boolean;
   } = $props();
 
   let value = $state('');
@@ -154,6 +161,7 @@
   }
 
   async function send(): Promise<void> {
+    if (disabled) return;
     const text = value.trim();
     if (sendDisabled) return;
     if (isLocalCommand(text)) {
@@ -187,6 +195,9 @@
   }
 
   function onKeydown(event: KeyboardEvent): void {
+    // A read-only (inactive pane) composer reacts to no keys at all: Escape
+    // must never cancel another pane's in-flight request through it.
+    if (disabled) return;
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       void send();
@@ -507,9 +518,10 @@
       bind:this={textarea}
       bind:value
       rows="1"
-      placeholder="Message chibi…  ( / for commands )"
+      placeholder={disabled ? 'Click this pane to type…' : 'Message chibi…  ( / for commands )'}
       aria-label="Message input"
       data-testid="composer-input"
+      {disabled}
       oninput={autoGrow}
       onkeydown={onKeydown}
     ></textarea>
@@ -520,7 +532,7 @@
           class="attach-btn"
           title="Attach file"
           aria-label="Attach file"
-          disabled={picking}
+          disabled={picking || disabled}
           onclick={() => void pickFiles()}
           data-testid="attach-btn"
         >
@@ -532,7 +544,7 @@
         groups={modelGroups}
         label="Model"
         id="composer-model-select"
-        disabled={totalModelOptions(modelGroups) === 0}
+        disabled={disabled || totalModelOptions(modelGroups) === 0}
       />
       <button
         type="button"
@@ -540,7 +552,7 @@
         class:busy={chat.modelsFetching}
         title="Refresh model list"
         aria-label="Refresh model list"
-        disabled={chat.modelsFetching}
+        disabled={chat.modelsFetching || disabled}
         onclick={() => void chat.refreshModels()}
         data-testid="models-refresh-btn"
       >
@@ -574,7 +586,7 @@
               ? 'Transcribing'
               : 'Dictate'}
           aria-busy={dictation.phase === 'transcribing'}
-          disabled={dictation.phase === 'idle' && chat.inFlight}
+          disabled={disabled || (dictation.phase === 'idle' && chat.inFlight)}
           onclick={() => void dictation.toggle(insertTranscript)}
           data-testid="dictation-btn"
         >
@@ -589,7 +601,7 @@
         class="send-btn"
         title="Send (Enter)"
         aria-label="Send"
-        disabled={sendDisabled}
+        disabled={sendDisabled || disabled}
         onclick={() => void send()}
         data-testid="send-btn"
       >

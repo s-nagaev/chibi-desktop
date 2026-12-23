@@ -2,6 +2,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
+import { SPLIT_VIEW_STORAGE_KEY } from './splitView.svelte';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { StoredThread } from '../../transport/types';
@@ -12,6 +13,10 @@ const mock = () => transport as MockTransport;
 
 function target(): HTMLElement {
   document.body.innerHTML = '';
+  // The shell restores the split view layout from persistence at mount; a
+  // layout an earlier test left behind would send restore() through its
+  // async thread-load path and race the synchronous DOM queries below.
+  localStorage.removeItem(SPLIT_VIEW_STORAGE_KEY);
   const div = document.createElement('div');
   document.body.appendChild(div);
   return div;
