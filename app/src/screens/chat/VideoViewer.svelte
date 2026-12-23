@@ -12,10 +12,21 @@
    * element.
    *
    * After the metadata loads, a preview frame is captured at a chosen second
-   * (10 s by default, half of the duration for shorter videos): the element is
-   * seeked, the frame is drawn into an offscreen canvas and kept as a data
-   * URL. The second can be edited and the frame retaken without interrupting
-   * normal playback.
+   * (10 s by default, half of the duration for shorter videos): the element
+   * is seeked, the frame is drawn into an offscreen canvas and kept as a
+   * data URL, and the element is seeked back, so playback still starts where
+   * the user was (at the top for the automatic first capture). A seek that
+   * never settles (aborted load, non-seekable stream) gives up after a
+   * timeout instead of parking the capture in the busy state forever, and
+   * an unmount aborts the pending seek. The second can be edited and the
+   * frame retaken without interrupting normal playback.
+   *
+   * The element carries `crossorigin="anonymous"`: its source is the
+   * cross-origin `viewfile://` scheme, and drawing a cross-origin media
+   * element into a canvas taints it unless the request is CORS-mode and the
+   * protocol answers with `Access-Control-Allow-Origin` (which it does).
+   * Without the attribute `canvas.toDataURL()` throws a SecurityError in
+   * the real webview.
    */
   import { playback } from '../../stores/playback.svelte';
 
@@ -36,6 +47,8 @@
   const DEFAULT_CAPTURE_SECOND = 10;
   /** Tolerance below which a seek is considered a no-op. */
   const SEEK_EPSILON = 0.001;
+  /** How long a seek may take before the capture gives up on it. */
+  const SEEK_TIMEOUT_MS = 10_000;
 
   let status = $state<MediaState>('loading');
   /** Bumped by Retry so the `<video>` element is re-created. */
@@ -47,6 +60,16 @@
   let previewSecond = $state<number | null>(null);
   /** Raw text of the seconds input, kept as a string for free typing. */
   let secondInput = $state<string>(String(DEFAULT_CAPTURE_SECOND));
+
+  /** Set once the component unmounted; pending capture work stops writing. */
+  let disposed = false;
+  /** Rejects the in-flight seek; the unmount cleanup calls it. */
+  let abortSeek: (() => void) | null = null;
+
+  $effect(() => () => {
+    disposed = true;
+    abortSeek?.();
+  });
 
   // A new URL starts from scratch: loading, fresh element, no preview. Runs on
   // mount too, so a pane path change resets the viewer.
@@ -71,25 +94,29 @@
 
   /**
    * Seeks the element to `second` and resolves on the `seeked` event. Rejects
-   * if the element errors while seeking.
+   * if the element errors while seeking, if the seek takes longer than
+   * `SEEK_TIMEOUT_MS`, or if the component unmounts mid-seek (a seeked event
+   * that never fires would otherwise park the caller forever).
    */
   function seekTo(video: HTMLVideoElement, second: number): Promise<void> {
     if (Math.abs(video.currentTime - second) < SEEK_EPSILON) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      const onSeeked = (): void => {
-        cleanup();
-        resolve();
-      };
-      const onError = (): void => {
-        cleanup();
-        reject(new Error('seek failed'));
-      };
-      const cleanup = (): void => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (error: Error | null): void => {
+        if (timer !== null) clearTimeout(timer);
         video.removeEventListener('seeked', onSeeked);
         video.removeEventListener('error', onError);
+        if (abortSeek === abort) abortSeek = null;
+        if (error === null) resolve();
+        else reject(error);
       };
+      const onSeeked = (): void => finish(null);
+      const onError = (): void => finish(new Error('seek failed'));
+      const abort = (): void => finish(new Error('seek aborted'));
+      timer = setTimeout(() => finish(new Error('seek timed out')), SEEK_TIMEOUT_MS);
       video.addEventListener('seeked', onSeeked, { once: true });
       video.addEventListener('error', onError, { once: true });
+      abortSeek = abort;
       video.currentTime = second;
     });
   }
@@ -107,7 +134,12 @@
     return dataUrl;
   }
 
-  /** Captures the frame at `second`; failures land in the error state. */
+  /**
+   * Captures the frame at `second`; failures land in the error state. The
+   * seek happens on the visible element, so the position it started at is
+   * restored afterwards: the automatic first capture comes back to 0 s and
+   * normal playback is never moved by the capture.
+   */
   async function captureFrame(second: number): Promise<void> {
     const video = videoEl;
     if (video === null || status !== 'loaded') return;
@@ -116,13 +148,20 @@
       return;
     }
     captureState = 'capturing';
+    const restoreTo = video.currentTime;
     try {
       await seekTo(video, second);
-      previewUrl = drawFrame(video);
+      const frame = drawFrame(video);
+      if (disposed) return;
+      previewUrl = frame;
       previewSecond = second;
       captureState = 'done';
     } catch {
-      captureState = 'error';
+      if (!disposed) captureState = 'error';
+    } finally {
+      // Fire-and-forget: a failed restore seek must not overwrite the
+      // capture state (its own timeout rejects into the abandoned promise).
+      if (!disposed) void seekTo(video, restoreTo).catch(() => undefined);
     }
   }
 
@@ -177,6 +216,7 @@
           src={url}
           controls
           preload="metadata"
+          crossorigin="anonymous"
           aria-label="Video {name}"
           bind:this={videoEl}
           onloadedmetadata={onLoadedMetadata}

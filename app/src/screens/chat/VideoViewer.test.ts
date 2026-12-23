@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import VideoViewer from './VideoViewer.svelte';
 
@@ -114,7 +114,7 @@ afterEach(() => {
 });
 
 describe('VideoViewer', () => {
-  it('renders a video with controls, preload metadata and the viewfile protocol URL', () => {
+  it('renders a video with controls, preload metadata, CORS mode and the viewfile protocol URL', () => {
     mountViewer();
     const video = byTestId('video-el') as HTMLVideoElement;
     expect(video).not.toBeNull();
@@ -122,6 +122,9 @@ describe('VideoViewer', () => {
     expect(video.getAttribute('src')).toBe(URL_A);
     expect(video.hasAttribute('controls')).toBe(true);
     expect(video.getAttribute('preload')).toBe('metadata');
+    // The cross-origin viewfile:// source must be requested in CORS mode,
+    // or drawing it into a canvas taints the canvas and toDataURL throws.
+    expect(video.getAttribute('crossorigin')).toBe('anonymous');
     expect(video.getAttribute('aria-label')).toBe('Video clip.mp4');
     expect(byTestId('video-loading')).not.toBeNull();
     expect(byTestId('video-error')).toBeNull();
@@ -165,7 +168,7 @@ describe('VideoViewer', () => {
 });
 
 describe('VideoViewer frame capture', () => {
-  it('captures a frame at 10 s after metadata loads when the video is long enough', async () => {
+  it('captures a frame at 10 s after metadata loads and restores the playback position', async () => {
     installMediaMock({ duration: 30 });
     installCanvasMock();
     mountViewer();
@@ -174,8 +177,9 @@ describe('VideoViewer frame capture', () => {
     dispatch(video, 'loadedmetadata');
     await settle();
 
-    expect(video.currentTime).toBe(10);
-    expect((video as HTMLVideoElement & { __time?: number }).__time).toBe(10);
+    // The capture seeked to 10 s and came back: playback still starts at 0.
+    expect(video.currentTime).toBe(0);
+    expect((video as HTMLVideoElement & { __time?: number }).__time).toBe(0);
     const preview = byTestId('frame-preview') as HTMLImageElement;
     expect(preview).not.toBeNull();
     expect(preview.getAttribute('src')).toBe('data:image/jpeg;base64,frame');
@@ -196,13 +200,13 @@ describe('VideoViewer frame capture', () => {
     dispatch(video, 'loadedmetadata');
     await settle();
 
-    expect(video.currentTime).toBe(3);
+    expect(video.currentTime).toBe(0);
     expect(byTestId('frame-caption')?.textContent).toContain('3');
     const input = byTestId('frame-second-input') as HTMLInputElement;
     expect(input.value).toBe('3');
   });
 
-  it('captures at the second chosen by the user when retaking', async () => {
+  it('captures at the second chosen by the user when retaking, then restores the position', async () => {
     installMediaMock({ duration: 60 });
     installCanvasMock();
     mountViewer();
@@ -220,11 +224,12 @@ describe('VideoViewer frame capture', () => {
     await settle();
 
     const video = byTestId('video-el') as HTMLVideoElement & { __time?: number };
-    expect(video.__time).toBe(15);
     expect(byTestId('frame-caption')?.textContent).toContain('15');
     expect((byTestId('frame-preview') as HTMLImageElement).getAttribute('src')).toBe(
       'data:image/jpeg;base64,frame',
     );
+    // The retake seeked to 15 s and returned to the position before it.
+    expect(video.__time).toBe(0);
   });
 
   it('shows an error state and does not throw when the capture fails', async () => {
@@ -251,5 +256,31 @@ describe('VideoViewer frame capture', () => {
 
     expect(byTestId('frame-error')).not.toBeNull();
     expect(byTestId('frame-preview')).toBeNull();
+  });
+
+  it('gives up on a seek that never settles and shows the error state', async () => {
+    vi.useFakeTimers();
+    try {
+      installMediaMock({ duration: 30 });
+      // The seek stalls: setting currentTime fires no seeked event.
+      Object.defineProperty(HTMLMediaElement.prototype, 'currentTime', {
+        configurable: true,
+        get(this: HTMLMediaElement) {
+          return 0;
+        },
+        set(this: HTMLMediaElement) {},
+      });
+      installCanvasMock();
+      mountViewer();
+
+      dispatch(byTestId('video-el'), 'loadedmetadata');
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(byTestId('frame-error')).not.toBeNull();
+      // The capture button recovers once the stuck seek gave up.
+      expect((byTestId('frame-capture') as HTMLButtonElement).disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
