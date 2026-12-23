@@ -835,14 +835,14 @@ describe('SplitViewStore file panes', () => {
 });
 
 describe('SplitViewStore persistence v2 and migration', () => {
-  it('writes the v2 shape with the pane kinds', async () => {
+  it('writes the v3 shape with the pane kinds', async () => {
     const store = await blankStore({
       'thread-1': storedThread('thread-1', 'One'),
     });
     await store.openInSplit('thread-1');
     store.openFile('/tmp/notes.md');
     const data = persistedData();
-    expect(data.version).toBe(2);
+    expect(data.version).toBe(3);
     expect(data.panes).toEqual([
       { kind: 'chat', threadId: '' },
       { kind: 'chat', threadId: 'thread-1' },
@@ -886,8 +886,8 @@ describe('SplitViewStore persistence v2 and migration', () => {
     expect(store.panes).toHaveLength(2);
     expect(store.panes.every((p) => p.kind === 'chat')).toBe(true);
     expect(store.panes.map((p) => chatId(p))).toEqual(['thread-1', '']);
-    // The store writes the v2 shape from now on.
-    expect(persistedData().version).toBe(2);
+    // The store writes the v3 shape from now on.
+    expect(persistedData().version).toBe(3);
     expect(persistedData().panes).toEqual([
       { kind: 'chat', threadId: 'thread-1' },
       { kind: 'chat', threadId: '' },
@@ -1069,5 +1069,197 @@ describe('SplitViewStore persistence v2 and migration', () => {
     expect(store.panes).toHaveLength(1);
     expect(store.panes[0].kind).toBe('chat');
     expect(chatId(store.panes[0])).toBe('');
+  });
+});
+
+describe('SplitViewStore collection panes', () => {
+  it('opens a collection pane right of the active pane and activates it', async () => {
+    const store = await blankStore();
+    store.setAvailableWidth(1200);
+    const result = store.openCollection('col-1');
+    expect(result.ok).toBe(true);
+    expect(store.panes).toHaveLength(2);
+    expect(store.panes[0].kind).toBe('chat');
+    expect(store.panes[1].kind).toBe('collection');
+    expect(
+      store.panes[1].kind === 'collection' ? store.panes[1].collectionId : '',
+    ).toBe('col-1');
+    expect(store.activePane?.id).toBe(store.panes[1].id);
+    // The even redistribution covers the collection pane like any other pane.
+    const budget = 1200 - 6;
+    expect(store.widths).toEqual([Math.floor(budget / 2), budget - Math.floor(budget / 2)]);
+  });
+
+  it('keeps two different collections in two different panes', async () => {
+    const store = await blankStore();
+    store.openCollection('col-1');
+    store.openCollection('col-2');
+    expect(store.panes).toHaveLength(3);
+    expect(store.panes[1].kind === 'collection' ? store.panes[1].collectionId : '').toBe('col-1');
+    expect(store.panes[2].kind === 'collection' ? store.panes[2].collectionId : '').toBe('col-2');
+    expect(store.activePane?.id).toBe(store.panes[2].id);
+  });
+
+  it('dedupes a collection already shown in a pane by activating it', async () => {
+    const store = await blankStore();
+    const first = store.openCollection('col-1');
+    expect(first.ok).toBe(true);
+    const paneId = first.ok ? first.pane.id : '';
+    const again = store.openCollection('col-1');
+    expect(again.ok).toBe(true);
+    if (again.ok) expect(again.pane.id).toBe(paneId);
+    expect(store.panes).toHaveLength(2);
+    expect(store.activePane?.id).toBe(paneId);
+  });
+
+  it('returns the typed limit result at MAX_PANES without adding a collection pane', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    await store.openInSplit('thread-1');
+    await store.openInSplit('thread-2');
+    expect(store.panes).toHaveLength(MAX_PANES);
+    const before = store.panes.map((p) => p.id);
+    const result = store.openCollection('col-1');
+    expect(result).toEqual({ ok: false, reason: 'limit' });
+    expect(store.panes.map((p) => p.id)).toEqual(before);
+  });
+
+  it('finds a collection pane by its id and never a chat pane by one', async () => {
+    const store = await blankStore();
+    store.openCollection('col-1');
+    expect(store.paneOfCollection('col-1')?.kind).toBe('collection');
+    expect(store.paneOfCollection('col-2')).toBeNull();
+    // A chat pane is never a collection pane.
+    expect(store.paneOfCollection('')).toBeNull();
+  });
+
+  it('closes a collection pane without touching the chat panes', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    await store.openInSplit('thread-1');
+    store.openCollection('col-1');
+    expect(store.panes).toHaveLength(3);
+    const collectionPane = store.panes[2];
+    store.closePane(collectionPane.id);
+    expect(store.panes).toHaveLength(2);
+    // The chat pane keeps its thread.
+    expect(chatId(store.panes[1])).toBe('thread-1');
+    // The widths stay index-aligned with the survivors.
+    expect(store.widths).toHaveLength(2);
+  });
+});
+
+describe('SplitViewStore persistence v3: collection panes', () => {
+  it('persists a collection pane by its collection id only', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    await store.openInSplit('thread-1');
+    store.openCollection('col-1');
+    const data = persistedData();
+    expect(data.version).toBe(3);
+    expect(data.panes).toEqual([
+      { kind: 'chat', threadId: '' },
+      { kind: 'chat', threadId: 'thread-1' },
+      { kind: 'collection', collectionId: 'col-1' },
+    ]);
+    // A collection pane persists only its id: no runtime snapshot state.
+    expect(Object.keys(data.panes[2]).sort()).toEqual(['collectionId', 'kind']);
+  });
+
+  it('round-trips a collection pane through persistence', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+    });
+    await store.openInSplit('thread-1');
+    store.openCollection('col-1');
+
+    const restored = new SplitViewStore(transport);
+    await restored.restore();
+    expect(restored.panes).toHaveLength(3);
+    expect(chatId(restored.panes[0])).toBe('');
+    expect(chatId(restored.panes[1])).toBe('thread-1');
+    expect(restored.panes[2].kind).toBe('collection');
+    expect(
+      restored.panes[2].kind === 'collection' ? restored.panes[2].collectionId : '',
+    ).toBe('col-1');
+  });
+
+  it('migrates a v2 blob (no collection entries) into the v3 shape on the next persist', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 2,
+        panes: [
+          { kind: 'chat', threadId: 'thread-1' },
+          { kind: 'file', path: '/tmp/notes.md' },
+        ],
+        activeIndex: 0,
+        widths: [600, 500],
+        sidebarCollapsed: false,
+      }),
+    );
+    seedThreads({ 'thread-1': storedThread('thread-1', 'One') });
+    mock().respondWith('approve_view_file', (raw) => (raw as { path: string }).path);
+    const store = new SplitViewStore(transport);
+    await store.restore();
+    expect(store.panes).toHaveLength(2);
+    // The next persist writes the v3 shape.
+    expect(persistedData().version).toBe(3);
+    expect(persistedData().panes).toEqual([
+      { kind: 'chat', threadId: 'thread-1' },
+      { kind: 'file', path: '/tmp/notes.md' },
+    ]);
+  });
+
+  it('drops a collection entry without a usable id and keeps the rest', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 3,
+        panes: [
+          { kind: 'collection', collectionId: 'col-1' },
+          { kind: 'collection', collectionId: '' },
+          { kind: 'collection', collectionId: 42 },
+          { kind: 'chat', threadId: '' },
+        ],
+        activeIndex: 0,
+        widths: [600, 500, 400, 300],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({});
+    await store.restore();
+    expect(store.panes).toHaveLength(2);
+    expect(store.panes[0].kind).toBe('collection');
+    expect(store.panes[1].kind).toBe('chat');
+  });
+
+  it('keeps a restored collection pane whose collection no longer exists (the pane shows the error state)', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 3,
+        panes: [{ kind: 'collection', collectionId: 'col-gone' }],
+        activeIndex: 0,
+        widths: [600],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({});
+    // `collection_load` is never scripted: any pane-level load would reject.
+    await store.restore();
+    // The pane survives the restore (unlike an unapprovable file pane): the
+    // missing collection surfaces as the pane's own error state.
+    expect(store.panes).toHaveLength(1);
+    expect(store.panes[0].kind).toBe('collection');
+    expect(
+      store.panes[0].kind === 'collection' ? store.panes[0].collectionId : '',
+    ).toBe('col-gone');
   });
 });

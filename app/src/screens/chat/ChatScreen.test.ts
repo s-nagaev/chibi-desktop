@@ -3357,7 +3357,7 @@ describe('ChatScreen split view: divider drag and pane activation', () => {
 describe('ChatScreen sidebar collapse', () => {
   afterEach(() => {
     // A collection opened by a test must never leak into the next one: the
-    // store is a singleton and the read-only view replaces the panes.
+    // store is a singleton shared across the file.
     collections.close();
   });
 
@@ -3472,18 +3472,17 @@ describe('ChatScreen sidebar collapse', () => {
     unmount(instance);
   });
 
-  it('keeps the sidebar reachable while a collection is open over the collapsed sidebar', async () => {
+  it('opens a collection as a pane inside the split view over the collapsed sidebar', async () => {
     const instance = await mountWithPanes(1);
     expect(sidebar()).not.toBeNull();
     collapseButton().click();
     flushSync();
     expect(sidebar()).toBeNull();
 
-    // Open a collection over the collapsed sidebar (the store call is the
-    // app-level entry; the rows that would click it are hidden). The panes
-    // are replaced by the CollectionView, so the pane's restore button is
-    // not rendered: the sidebar must stay visible or the collapse would be
-    // unrecoverable.
+    // Open a collection (the store call is the app-level entry; the rows
+    // that would click it are hidden). The collection opens as a pane inside
+    // the strip: the chat pane stays, the sidebar stays hidden, and the
+    // leftmost pane keeps the restore button that brings it back.
     mock()
       .respond('collection_load', {
         id: 'col-1',
@@ -3501,25 +3500,28 @@ describe('ChatScreen sidebar collapse', () => {
           },
         ],
       });
-    await collections.open('col-1');
+    const result = splitView.openCollection('col-1');
+    expect(result.ok).toBe(true);
     flushSync();
-    expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
-    expect(sidebar()).not.toBeNull();
-
-    // Closing the collection returns to the panes: the sidebar hides again
-    // (the collapse flag is still set) and the restore button is back in
-    // the left pane topbar.
-    (document.body.querySelector('[data-testid="collection-close"]') as HTMLButtonElement).click();
-    flushSync();
-    expect(document.body.querySelector('[data-testid="collection-view"]')).toBeNull();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+    });
+    // No full-strip takeover: the chat pane is still rendered next to the
+    // collection pane.
+    expect(document.body.querySelector('[data-testid="chat-pane"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="collection-pane"]')).not.toBeNull();
     expect(sidebar()).toBeNull();
     const restore = restoreButton();
     expect(restore).not.toBeNull();
-    expect(restore!.closest('.topbar-group')?.querySelector('[data-testid="thread-title"]')).not.toBeNull();
-
     restore!.click();
     flushSync();
     expect(sidebar()).not.toBeNull();
+
+    // Closing the collection removes only its pane: the chat pane survives.
+    (document.body.querySelector('[data-testid="collection-close"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="collection-pane"]')).toBeNull();
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]').length).toBe(1);
 
     unmount(instance);
   });

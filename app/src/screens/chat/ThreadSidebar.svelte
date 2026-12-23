@@ -115,10 +115,7 @@
     openSearch();
   }
 
-
   async function open(id: string): Promise<void> {
-    // Opening a chat leaves the read-only collection view.
-    collections.close();
     // The store routes the open through the active pane and dedupes: a
     // thread already shown in a pane is activated, never duplicated.
     await splitView.openInActivePane(id);
@@ -129,6 +126,12 @@
   /** The thread the ACTIVE pane shows, or null while the shell is restoring. */
   function activeThreadId(): string | null {
     return splitView.activeChatPane()?.chat.threadId ?? null;
+  }
+
+  /** The collection the ACTIVE pane shows, or null for any other pane kind. */
+  function activeCollectionId(): string | null {
+    const pane = splitView.activePane;
+    return pane !== null && pane.kind === 'collection' ? pane.collectionId : null;
   }
 
   /** True when the thread is open in a pane other than the active one. */
@@ -195,12 +198,16 @@
     }
   }
 
-  /** Open one collection in the read-only view (never through the chat pipeline). */
-  async function openCollection(id: string): Promise<void> {
-    try {
-      await collections.open(id);
-    } catch {
-      // A failed load leaves the previous view in place.
+  /**
+   * Open one collection as a pane inside the split view (never through the
+   * chat pipeline, and never a full-strip takeover): the store dedupes and
+   * enforces the pane cap, and the pane loads the snapshot itself. A failure
+   * is reported through the toast instead of a dialog.
+   */
+  function openCollection(id: string): void {
+    const result = splitView.openCollection(id);
+    if (!result.ok) {
+      showSplitToast('Split view holds at most 3 panes. Close a pane first.');
     }
   }
 
@@ -932,11 +939,11 @@
     {/snippet}
 
     {#snippet collectionRow(row: SidebarRow)}
-      <div class="thread" class:active={collections.selected?.id === row.id}>
+      <div class="thread" class:active={activeCollectionId() === row.id}>
         <button
           type="button"
           class="thread-open"
-          onclick={() => void openCollection(row.id)}
+          onclick={() => openCollection(row.id)}
           oncontextmenu={(event) => openCollectionMenu(row, event)}
           data-testid="collection-item"
         >

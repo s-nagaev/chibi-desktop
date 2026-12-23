@@ -175,7 +175,7 @@ describe('file panes integration across relaunch', () => {
     unmount(instance);
   });
 
-  it('migrates a legacy v1 layout to chat panes and rewrites it as v2', async () => {
+  it('migrates a legacy v1 layout to chat panes and rewrites it as v3', async () => {
     persistLayout({
       threadIds: ['thread-1', 'thread-2'],
       activeIndex: 0,
@@ -199,7 +199,7 @@ describe('file panes integration across relaunch', () => {
     const raw = localStorage.getItem(SPLIT_VIEW_STORAGE_KEY);
     expect(raw).not.toBeNull();
     const persisted = JSON.parse(raw ?? '{}') as { version?: number; panes?: unknown[] };
-    expect(persisted.version).toBe(2);
+    expect(persisted.version).toBe(3);
     expect(persisted.panes).toEqual([
       { kind: 'chat', threadId: 'thread-1' },
       { kind: 'chat', threadId: 'thread-2' },
