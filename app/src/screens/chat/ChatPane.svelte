@@ -9,8 +9,11 @@
    * The pane performs no global startup side effects: the shell runs those
    * once against the first pane after `restore()`.
    */
+  import { onDestroy } from 'svelte';
   import { connection } from '../../stores/connection.svelte';
   import { playback, type PlaybackQueueEntry } from '../../stores/playback.svelte';
+  import { transport } from '../../transport';
+  import { asCmdError } from '../../transport/types';
   import PlaybackWidget from '../../components/PlaybackWidget.svelte';
   import MessageBubble from './MessageBubble.svelte';
   import MessageActions from './MessageActions.svelte';
@@ -343,6 +346,62 @@
     );
   }
 
+  // --- Save the attachment the context menu was opened on -------------------
+
+  /** Brief non-modal feedback for the attachment save flow; auto-dismissed. */
+  let saveToast = $state<string | null>(null);
+  let saveToastKind = $state<'ok' | 'error'>('ok');
+  let saveToastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function showSaveToast(message: string, kind: 'ok' | 'error'): void {
+    saveToast = message;
+    saveToastKind = kind;
+    if (saveToastTimer !== undefined) clearTimeout(saveToastTimer);
+    saveToastTimer = setTimeout(() => {
+      saveToast = null;
+      saveToastTimer = undefined;
+    }, 4000);
+  }
+
+  onDestroy(() => {
+    if (saveToastTimer !== undefined) clearTimeout(saveToastTimer);
+  });
+
+  /** Guard against double-clicking Save while the dialog or copy is in flight. */
+  let saving = $state(false);
+
+  /**
+   * Save the one attachment the context menu was opened on: native save
+   * dialog (the shell starts it in the Downloads directory), then the
+   * validated copy. Cancelling the dialog copies nothing and shows no
+   * feedback. URL-sourced attachments have no local file to copy, so the
+   * menu hides the action for them (and the caller passes no `onsavefile`).
+   */
+  async function saveAttachment(): Promise<void> {
+    const attachment = menuAttachment;
+    if (attachment === null || attachment.source !== 'file' || saving) return;
+    closeMessageMenu();
+    saving = true;
+    try {
+      const destination = await transport.invoke('pick_save_path', {
+        title: 'Save attachment',
+        defaultName: attachment.filename,
+      });
+      if (destination === null || destination === undefined || destination === '') return;
+      await transport.invoke('download_attachment', {
+        sourcePath: attachment.payload,
+        destinationPath: destination,
+      });
+      showSaveToast(`Saved to ${destination}`, 'ok');
+    } catch (err) {
+      const cmdError = asCmdError(err);
+      const reason = cmdError?.message ?? (err instanceof Error ? err.message : String(err));
+      showSaveToast(`Could not save the attachment: ${reason}`, 'error');
+    } finally {
+      saving = false;
+    }
+  }
+
   $effect(() => {
     const el = conversation;
     if (!el) return;
@@ -527,6 +586,9 @@
     }}
     onforward={forwardMessage}
     onforwardfile={menuAttachment !== null ? forwardAttachment : undefined}
+    onsavefile={menuAttachment !== null && menuAttachment.source === 'file'
+      ? saveAttachment
+      : undefined}
     onreadaloud={speakSelection}
     selection={menuSelection}
     readSelection={menuReadSelection}
@@ -540,6 +602,17 @@
     {chat}
     onclose={() => (forwardPayload = null)}
   />
+{/if}
+
+{#if saveToast !== null}
+  <div
+    class="save-toast"
+    class:toast-error={saveToastKind === 'error'}
+    role="status"
+    data-testid="chat-save-toast"
+  >
+    {saveToast}
+  </div>
 {/if}
 
 <style>
@@ -813,5 +886,29 @@
 
   .pane.readonly :global(.composer textarea:focus) {
     outline: none;
+  }
+
+  /* Non-modal attachment-save feedback toast, same box as the file pane's
+     save toast. */
+  .save-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 80;
+    max-width: 70vw;
+    padding: 8px 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+    overflow-wrap: anywhere;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  }
+
+  .save-toast.toast-error {
+    border-color: var(--danger-border);
+    color: var(--danger);
   }
 </style>

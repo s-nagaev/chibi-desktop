@@ -5,7 +5,8 @@
    * menu opened (plan task 3, speech routed through the shared SpeechService
    * by ChatScreen), the "Forward to collection" action that hands the message
    * off to the forward
-   * dialog, and the per-message Delete (a UI-only hide; the strict
+   * dialog, the actions on the one attachment the menu opened on (Forward
+   * file, Save...), and the per-message Delete (a UI-only hide; the strict
    * confirmation lives in ChatScreen). `ChatMessage.content` stores the
    * markdown source for both roles (user input goes through the same
    * pipeline, see MessageBubble), so with no selection the two copy actions
@@ -30,6 +31,7 @@
     ondelete,
     onforward,
     onforwardfile,
+    onsavefile,
     onreadaloud,
     selection = '',
     readSelection = '',
@@ -46,6 +48,11 @@
      * it from the right-click target); omitted hides the action.
      */
     onforwardfile?: () => void;
+    /**
+     * Save the one attachment the menu was opened on to a destination the
+     * user picks in the native dialog; omitted hides the action.
+     */
+    onsavefile?: () => void;
     /**
      * Speak the highlighted text (plan task 3); the caller captured it when
      * the menu opened. Omitted, or an empty `readSelection` (no highlight, or
@@ -176,6 +183,20 @@
       }}
     >
       Forward file
+    </button>
+  {/if}
+  {#if onsavefile !== undefined && !message.streaming}
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      data-testid="msg-save-file-action"
+      onclick={() => {
+        onsavefile?.();
+        onclose();
+      }}
+    >
+      Save...
     </button>
   {/if}
   {#if ondelete !== undefined && !message.streaming}

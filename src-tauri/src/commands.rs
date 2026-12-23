@@ -1411,13 +1411,14 @@ pub async fn pick_upload_files(
 
 /// Native save-file picker for the attachment download flow: `invoke(
 /// "pick_save_path", { title?, defaultName? })` opens the platform save
-/// dialog pre-named with the attachment's filename and answers the chosen
-/// absolute destination (the caller then copies the bytes with
-/// `download_attachment`). The save variant (not `pick_file`, the open
-/// panel) is what lets the user type a new name: an open dialog would force
-/// picking an existing file and silently overwrite it. The dialog answers a
-/// nonexistent destination by design; `copy_attachment` creates it. Cancel
-/// answers `null`, never an error.
+/// dialog pre-named with the attachment's filename and starting in the
+/// user's Downloads directory (the same chain the file pane's save dialog
+/// uses), answering the chosen absolute destination (the caller then copies
+/// the bytes with `download_attachment`). The save variant (not `pick_file`,
+/// the open panel) is what lets the user type a new name: an open dialog
+/// would force picking an existing file and silently overwrite it. The
+/// dialog answers a nonexistent destination by design; `copy_attachment`
+/// creates it. Cancel answers `null`, never an error.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn pick_save_path(
     app: tauri::AppHandle,
@@ -1433,6 +1434,9 @@ pub async fn pick_save_path(
     }
     if let Some(name) = default_name {
         builder = builder.set_file_name(name);
+    }
+    if let Some(dir) = default_save_directory() {
+        builder = builder.set_directory(dir);
     }
     builder.save_file(move |file| {
         let _ = tx.send(file.map(|picked| picked.to_string()));
@@ -1470,8 +1474,8 @@ pub async fn pick_save_view_file_path(
         .map_err(|_| CmdError::new(codes::FAILED, "save picker was dropped"))
 }
 
-/// The fallback chain behind the file pane's Save dialog default directory:
-/// the platform Downloads directory, then `<home>/Downloads`, then the home
+/// The fallback chain behind the save dialogs' default directory: the
+/// platform Downloads directory, then `<home>/Downloads`, then the home
 /// directory itself. `None` only when none of them can be resolved, in which
 /// case the dialog keeps its own default.
 pub(crate) fn save_directory_from(
@@ -1490,8 +1494,8 @@ pub(crate) fn save_directory_from(
     }
 }
 
-/// The directory the file pane's Save dialog starts in (see
-/// [`save_directory_from`] for the chain).
+/// The directory the save dialogs start in (see [`save_directory_from`] for
+/// the chain).
 pub(crate) fn default_save_directory() -> Option<PathBuf> {
     save_directory_from(dirs::download_dir(), dirs::home_dir())
 }

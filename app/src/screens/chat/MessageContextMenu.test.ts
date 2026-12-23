@@ -45,6 +45,7 @@ function seed(): void {
       commands: [],
       models: false,
       subagents: false,
+      media: true,
     })
     .respond('get_app_settings', SEED_SETTINGS)
     .respond('thread_list', [])
@@ -71,6 +72,38 @@ async function runTurn(prompt: string, answer: string): Promise<void> {
   mock().emit('backend://result', { requestId: 'r-copy', threadId, content: answer });
   await vi.waitFor(() => {
     expect(document.body.querySelector('[data-testid="msg-assistant"]')).not.toBeNull();
+  });
+}
+
+/**
+ * Runs a turn whose assistant message carries one stored attachment (the
+ * live media frame lands after the result, the late-reattach path the real
+ * stream also exercises).
+ */
+async function runTurnWithAttachment(
+  overrides: { filename?: string; payload?: string; source?: 'file' | 'url' } = {},
+): Promise<void> {
+  const filename = overrides.filename ?? 'benchmark-report.pdf';
+  const payload = overrides.payload ?? '/data/media/benchmark-report.pdf';
+  const source = overrides.source ?? 'file';
+  if (source === 'file') mock().respond('attachment_asset_uri', `asset://localhost${payload}`);
+  await runTurn('send me the report', 'Here is the report.');
+  const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+  const threadId = (save?.args as { thread: { id: string } }).thread.id;
+  mock().emit('backend://attachment', {
+    requestId: 'r-copy',
+    threadId,
+    kind: 'file',
+    mimeType: 'application/pdf',
+    filename,
+    size: 2 * 1024 * 1024,
+    source,
+    payload,
+    caption: null,
+  });
+  flushSync();
+  await vi.waitFor(() => {
+    expect(document.body.querySelector('[data-att-payload]')).not.toBeNull();
   });
 }
 
@@ -407,6 +440,194 @@ describe('copy uses the selected text when highlighted inside the bubble', () =>
     await vi.waitFor(() => {
       expect(writeText).toHaveBeenCalledWith('A closure captures its free variables.');
     });
+
+    unmount(instance);
+  });
+});
+
+describe('save attachment from the message context menu', () => {
+  const FILENAME = 'benchmark-report.pdf';
+  const PAYLOAD = '/data/media/benchmark-report.pdf';
+  const DESTINATION = '/Users/me/Downloads/benchmark-report.pdf';
+
+  function attachmentTarget(): HTMLElement {
+    return document.body.querySelector('[data-att-payload]') as HTMLElement;
+  }
+
+  function saveAction(): HTMLButtonElement | null {
+    return document.body.querySelector('[data-testid="msg-save-file-action"]');
+  }
+
+  function saveToast(): HTMLElement | null {
+    return document.body.querySelector('[data-testid="chat-save-toast"]');
+  }
+
+  function saveCommands(): { cmd: string; args: unknown }[] {
+    return mock()
+      .invocations.filter((i) => i.cmd === 'pick_save_path' || i.cmd === 'download_attachment')
+      .map((i) => ({ cmd: i.cmd, args: i.args }));
+  }
+
+  it('shows Save... next to Forward file when the right-click lands on the attachment', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await runTurnWithAttachment();
+
+    const tag = attachmentTarget();
+    expect(tag).not.toBeNull();
+    openMenuOn(tag);
+
+    const action = saveAction();
+    expect(action).not.toBeNull();
+    expect(action!.textContent?.trim()).toBe('Save...');
+    expect(action!.getAttribute('role')).toBe('menuitem');
+    const items = [...contextMenu()!.querySelectorAll('[role="menuitem"]')];
+    expect(items.map((i) => i.textContent?.trim())).toEqual([
+      'Copy',
+      'Copy as Markdown',
+      'Forward to collection',
+      'Forward file',
+      'Save...',
+      'Delete',
+    ]);
+
+    unmount(instance);
+  });
+
+  it('hides Save... on a plain message without an attachment', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await runTurn('what is a closure?', 'A closure captures its free variables.');
+
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    openMenuOn(bubble);
+    expect(contextMenu()).not.toBeNull();
+    expect(saveAction()).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('hides Save... when the right-click misses the attachment of an attachment message', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await runTurnWithAttachment();
+
+    // The bubble article sits outside the attachment wrapper: no attachment
+    // is under the cursor, so the single-file actions stay hidden.
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    openMenuOn(bubble);
+    expect(contextMenu()).not.toBeNull();
+    expect(saveAction()).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('asks for a destination with the file name, copies through download_attachment and confirms', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await runTurnWithAttachment();
+    mock().respond('pick_save_path', DESTINATION);
+    mock().respond('download_attachment', { savedPath: DESTINATION });
+
+    openMenuOn(attachmentTarget());
+    mock().invocations.length = 0;
+    saveAction()!.click();
+    flushSync();
+
+    await vi.waitFor(() => expect(saveToast()).not.toBeNull());
+    expect(saveCommands()).toEqual([
+      { cmd: 'pick_save_path', args: { title: 'Save attachment', defaultName: FILENAME } },
+      {
+        cmd: 'download_attachment',
+        args: { sourcePath: PAYLOAD, destinationPath: DESTINATION },
+      },
+    ]);
+    expect(saveToast()?.textContent).toContain(`Saved to ${DESTINATION}`);
+    expect(saveToast()?.classList.contains('toast-error')).toBe(false);
+    expect(contextMenu()).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('copies nothing and shows no toast when the save dialog is cancelled', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await runTurnWithAttachment();
+    mock().respond('pick_save_path', null);
+
+    openMenuOn(attachmentTarget());
+    mock().invocations.length = 0;
+    saveAction()!.click();
+    flushSync();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    expect(saveCommands().map((i) => i.cmd)).toEqual(['pick_save_path']);
+    expect(saveToast()).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('shows the failure message in an error toast when the copy fails', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await runTurnWithAttachment();
+    mock().respond('pick_save_path', '/tmp/out/report.pdf');
+    mock().respondWith('download_attachment', () => {
+      throw { code: 'invalid_value', message: 'attachment source is outside storage' };
+    });
+
+    openMenuOn(attachmentTarget());
+    saveAction()!.click();
+    flushSync();
+
+    await vi.waitFor(() => expect(saveToast()).not.toBeNull());
+    expect(saveToast()?.textContent).toContain(
+      'Could not save the attachment: attachment source is outside storage',
+    );
+    expect(saveToast()?.classList.contains('toast-error')).toBe(true);
+
+    unmount(instance);
+  });
+
+  it('hides Save... for a URL-sourced attachment (no local file to copy)', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await runTurnWithAttachment({
+      filename: 'diagram.png',
+      payload: 'https://example.com/diagram.png',
+      source: 'url',
+    });
+
+    openMenuOn(attachmentTarget());
+    expect(contextMenu()).not.toBeNull();
+    expect(saveAction()).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('shows feedback when the save dialog command fails', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await runTurnWithAttachment();
+    mock().respond('pick_save_path', new Error('save picker was dropped'));
+
+    openMenuOn(attachmentTarget());
+    mock().invocations.length = 0;
+    saveAction()!.click();
+    flushSync();
+
+    await vi.waitFor(() => expect(saveToast()).not.toBeNull());
+    expect(saveToast()?.textContent).toContain('Could not save the attachment: save picker was dropped');
+    expect(saveCommands().map((i) => i.cmd)).toEqual(['pick_save_path']);
 
     unmount(instance);
   });
