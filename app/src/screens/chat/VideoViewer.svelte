@@ -10,6 +10,12 @@
    * report a generic message (the protocol may have answered 403 or 404, or
    * the webview may lack a codec for the container); Retry re-creates the
    * element.
+   *
+   * After the metadata loads, a preview frame is captured at a chosen second
+   * (10 s by default, half of the duration for shorter videos): the element is
+   * seeked, the frame is drawn into an offscreen canvas and kept as a data
+   * URL. The second can be edited and the frame retaken without interrupting
+   * normal playback.
    */
   import { playback } from '../../stores/playback.svelte';
 
@@ -24,21 +30,118 @@
   } = $props();
 
   type MediaState = 'loading' | 'loaded' | 'error';
+  type CaptureState = 'idle' | 'capturing' | 'done' | 'error';
+
+  /** Preferred preview second when the video is long enough. */
+  const DEFAULT_CAPTURE_SECOND = 10;
+  /** Tolerance below which a seek is considered a no-op. */
+  const SEEK_EPSILON = 0.001;
 
   let status = $state<MediaState>('loading');
   /** Bumped by Retry so the `<video>` element is re-created. */
   let retrySeq = $state<number>(0);
 
-  // A new URL starts from scratch: loading, fresh element. Runs on mount too,
-  // so a pane path change resets the viewer.
+  let videoEl = $state<HTMLVideoElement | null>(null);
+  let captureState = $state<CaptureState>('idle');
+  let previewUrl = $state<string | null>(null);
+  let previewSecond = $state<number | null>(null);
+  /** Raw text of the seconds input, kept as a string for free typing. */
+  let secondInput = $state<string>(String(DEFAULT_CAPTURE_SECOND));
+
+  // A new URL starts from scratch: loading, fresh element, no preview. Runs on
+  // mount too, so a pane path change resets the viewer.
   $effect(() => {
     url;
     status = 'loading';
     retrySeq = 0;
+    captureState = 'idle';
+    previewUrl = null;
+    previewSecond = null;
+    secondInput = String(DEFAULT_CAPTURE_SECOND);
   });
+
+  /** Picks the initial capture second: 10 s, or half of a shorter duration. */
+  function defaultTargetSecond(video: HTMLVideoElement | null): number {
+    if (video === null) return DEFAULT_CAPTURE_SECOND;
+    const duration = video.duration;
+    if (!Number.isFinite(duration) || duration <= 0) return 0;
+    if (duration >= DEFAULT_CAPTURE_SECOND) return DEFAULT_CAPTURE_SECOND;
+    return duration / 2;
+  }
+
+  /**
+   * Seeks the element to `second` and resolves on the `seeked` event. Rejects
+   * if the element errors while seeking.
+   */
+  function seekTo(video: HTMLVideoElement, second: number): Promise<void> {
+    if (Math.abs(video.currentTime - second) < SEEK_EPSILON) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const onSeeked = (): void => {
+        cleanup();
+        resolve();
+      };
+      const onError = (): void => {
+        cleanup();
+        reject(new Error('seek failed'));
+      };
+      const cleanup = (): void => {
+        video.removeEventListener('seeked', onSeeked);
+        video.removeEventListener('error', onError);
+      };
+      video.addEventListener('seeked', onSeeked, { once: true });
+      video.addEventListener('error', onError, { once: true });
+      video.currentTime = second;
+    });
+  }
+
+  /** Draws the current frame into an offscreen canvas and returns a data URL. */
+  function drawFrame(video: HTMLVideoElement): string {
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (ctx === null) throw new Error('canvas unavailable');
+    ctx.drawImage(video, 0, 0);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+    if (!dataUrl) throw new Error('empty data url');
+    return dataUrl;
+  }
+
+  /** Captures the frame at `second`; failures land in the error state. */
+  async function captureFrame(second: number): Promise<void> {
+    const video = videoEl;
+    if (video === null || status !== 'loaded') return;
+    if (video.videoWidth <= 0 || video.videoHeight <= 0) {
+      captureState = 'error';
+      return;
+    }
+    captureState = 'capturing';
+    try {
+      await seekTo(video, second);
+      previewUrl = drawFrame(video);
+      previewSecond = second;
+      captureState = 'done';
+    } catch {
+      captureState = 'error';
+    }
+  }
+
+  /** Retakes the frame at the second from the input, clamped to >= 0. */
+  function retake(): void {
+    if (captureState === 'capturing') return;
+    const second = Number.parseFloat(secondInput);
+    if (!Number.isFinite(second) || second < 0) {
+      captureState = 'error';
+      return;
+    }
+    void captureFrame(second);
+  }
 
   function onLoadedMetadata(): void {
     status = 'loaded';
+    const target = defaultTargetSecond(videoEl);
+    secondInput = String(target);
+    void captureFrame(target);
   }
 
   function onError(): void {
@@ -75,6 +178,7 @@
           controls
           preload="metadata"
           aria-label="Video {name}"
+          bind:this={videoEl}
           onloadedmetadata={onLoadedMetadata}
           onerror={onError}
           onplay={onPlay}
@@ -87,6 +191,45 @@
         <div class="media-overlay" data-testid="video-loading">Loading…</div>
       {/if}
     </div>
+    {#if status === 'loaded'}
+      <div class="frame-bar" data-testid="frame-bar">
+        {#if previewUrl !== null}
+          <img
+            class="frame-preview"
+            src={previewUrl}
+            alt="Preview frame at {previewSecond} s"
+            data-testid="frame-preview"
+          />
+          <span class="frame-caption" data-testid="frame-caption">
+            Frame at {previewSecond} s
+          </span>
+        {/if}
+        <label class="frame-field">
+          Second
+          <input
+            type="number"
+            min="0"
+            step="1"
+            bind:value={secondInput}
+            data-testid="frame-second-input"
+          />
+        </label>
+        <button
+          type="button"
+          class="btn frame-capture"
+          onclick={retake}
+          disabled={captureState === 'capturing'}
+          data-testid="frame-capture"
+        >
+          {previewUrl === null ? 'Capture frame' : 'Retake frame'}
+        </button>
+        {#if captureState === 'capturing'}
+          <span class="frame-status" data-testid="frame-capturing">Capturing…</span>
+        {:else if captureState === 'error'}
+          <span class="frame-status" data-testid="frame-error">Could not capture a frame.</span>
+        {/if}
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -127,6 +270,54 @@
     color: var(--text-muted);
     font-size: var(--fs-sm);
     pointer-events: none;
+  }
+
+  .frame-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: var(--sp-2) var(--sp-4);
+    border-top: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .frame-preview {
+    height: 40px;
+    width: auto;
+    border-radius: var(--r-xs);
+    background: #000;
+  }
+
+  .frame-caption {
+    color: var(--text-muted);
+    font-size: var(--fs-xs);
+  }
+
+  .frame-field {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    color: var(--text-muted);
+    font-size: var(--fs-xs);
+  }
+
+  .frame-field input {
+    width: 5em;
+    padding: var(--sp-1) var(--sp-2);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-xs);
+    background: var(--bg-code);
+    color: var(--text-primary);
+    font-size: var(--fs-xs);
+  }
+
+  .frame-capture {
+    font-size: var(--fs-xs);
+  }
+
+  .frame-status {
+    color: var(--text-muted);
+    font-size: var(--fs-xs);
   }
 
   .media-center {
