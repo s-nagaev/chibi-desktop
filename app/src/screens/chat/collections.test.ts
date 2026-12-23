@@ -255,6 +255,89 @@ describe('collections in the sidebar and the read-only view', () => {
     unmount(instance);
   });
 
+  it('does not render thoughts under a file-forward entry, even for legacy data', async () => {
+    seedCollections();
+    // An entry stored before the payload stopped copying the source
+    // message's thoughts: the file forward still carries them in old data.
+    mock().respond('collection_load', {
+      ...STORED,
+      messages: [
+        {
+          id: 'e-file',
+          forwardedAt: 30,
+          sourceThreadId: 'thread-a',
+          sourceThreadTitle: 'Chat A',
+          provenance: 'agent',
+          forwardKind: 'file',
+          message: {
+            id: 'm-file',
+            role: 'assistant',
+            content: 'recording.mp3',
+            createdAt: 25,
+            model: 'glm-5.3',
+            thoughts: 'thinking out loud',
+            attachments: [
+              {
+                kind: 'audio',
+                mimeType: 'audio/mpeg',
+                filename: 'recording.mp3',
+                size: 123_456,
+                source: 'file',
+                payload: '/storage/threads/t1/uploads/recording.mp3',
+                caption: null,
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const instance = await mountChat();
+
+    (document.body.querySelector('[data-testid="collection-item"]') as HTMLButtonElement).click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+    });
+
+    expect(
+      document.body.querySelector('[data-testid="collection-entry-provenance"]')?.textContent,
+    ).toContain('File forwarded from');
+    expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="msg-thoughts"]')).toBeNull();
+    expect(document.body.textContent).not.toContain('thinking out loud');
+
+    unmount(instance);
+  });
+
+  it('still renders thoughts under a normal message-forward entry', async () => {
+    seedCollections();
+    mock().respond('collection_load', {
+      ...STORED,
+      messages: [
+        {
+          ...STORED.messages[0],
+          message: {
+            ...STORED.messages[0].message,
+            thoughts: 'reasoning about the answer',
+          },
+        },
+      ],
+    });
+    const instance = await mountChat();
+
+    (document.body.querySelector('[data-testid="collection-item"]') as HTMLButtonElement).click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="collection-view"]')).not.toBeNull();
+    });
+
+    const thoughts = document.body.querySelector('[data-testid="msg-thoughts"]');
+    expect(thoughts).not.toBeNull();
+    expect(thoughts?.textContent).toContain('reasoning about the answer');
+
+    unmount(instance);
+  });
+
   it('creates a new collection from the sidebar background menu', async () => {
     seedCollections();
     const instance = await mountChat();

@@ -33,6 +33,16 @@
     await collections.removeEntry(collectionId, entry.id);
   }
 
+  /**
+   * The thoughts a collection entry renders: never any for a file forward.
+   * Entries written before the payload stopped copying the source message's
+   * thoughts may still carry them in old data; the file is not the reasoning.
+   */
+  function entryThoughts(entry: CollectionEntry): string | undefined {
+    if (isFileForwardEntry(entry)) return undefined;
+    return entry.message.thoughts ?? undefined;
+  }
+
   /** Adapter: a collection entry rendered as a settled chat message. */
   function toChatMessage(entry: CollectionEntry): ChatMessage {
     const m = entry.message;
@@ -44,7 +54,7 @@
       model: m.model ?? undefined,
       streaming: false,
       lost: false,
-      thoughts: m.thoughts ?? undefined,
+      thoughts: entryThoughts(entry),
       toolCalls: m.toolCalls?.length
         ? m.toolCalls.map((call) => ({
             id: call.id,
@@ -67,7 +77,7 @@
       content: m.content,
       createdAt: m.createdAt ?? entry.forwardedAt,
       model: m.model ?? undefined,
-      thoughts: m.thoughts ?? undefined,
+      thoughts: entryThoughts(entry),
       toolCalls: m.toolCalls ?? undefined,
       attachments: m.attachments ?? undefined,
       sourceThreadId: entry.sourceThreadId,

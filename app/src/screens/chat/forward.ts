@@ -53,15 +53,14 @@ export function provenanceLabel(provenance: string): string {
  * Snapshot one attachment (not the whole message) into a forward payload:
  * the content names the file, and the attachments list carries exactly the
  * forwarded file so the collection entry keeps the media playable. The
- * message's text, tool calls and other attachments stay behind.
+ * message's text, tool calls, model, thoughts and other attachments stay
+ * behind: a file forward carries the file only, never the model's reasoning.
  */
 export function payloadFromAttachment(
   message: {
     id: string;
     role: 'user' | 'assistant';
     createdAt: number;
-    model?: string;
-    thoughts?: string;
   },
   attachment: StoredAttachment,
   sourceThreadId: string,
@@ -72,8 +71,6 @@ export function payloadFromAttachment(
     role: message.role,
     content: attachment.filename,
     createdAt: message.createdAt,
-    model: message.model,
-    thoughts: message.thoughts,
     attachments: [attachment],
     fileForward: true,
     sourceThreadId,
@@ -101,21 +98,24 @@ export function composeForwardedContent(comment: string, payload: ForwardPayload
 
 /** Build the collection entry a payload becomes when stored in a collection. */
 export function entryFromPayload(payload: ForwardPayload): CollectionEntry {
+  const fileForward = payload.fileForward === true;
   return {
     id: newId(),
     forwardedAt: Date.now(),
     sourceThreadId: payload.sourceThreadId,
     sourceThreadTitle: payload.sourceThreadTitle,
     provenance: provenanceOf(payload),
-    forwardKind: payload.fileForward === true ? 'file' : null,
+    forwardKind: fileForward ? 'file' : null,
     message: {
       id: payload.messageId,
       role: payload.role,
       content: payload.content,
       createdAt: payload.createdAt,
-      model: payload.model ?? null,
+      // A file forward stores no model or thoughts: the source message's
+      // reasoning must never cling to the file entry.
+      model: fileForward ? null : (payload.model ?? null),
       provider: null,
-      thoughts: payload.thoughts ?? null,
+      thoughts: fileForward ? null : (payload.thoughts ?? null),
       usage: null,
       toolCalls: payload.toolCalls ?? null,
       attachments: payload.attachments ?? null,
