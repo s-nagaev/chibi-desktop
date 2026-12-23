@@ -114,7 +114,9 @@ summary drifts.
 ## Behavioral contracts — do not break
 
 - **The bridge is the only seam.** Everything the webview can do is a
-  command or an event; it never sees a process, a pipe or a file. New
+  command or an event; it never sees a process or a pipe. File contents
+  reach it through the `read_text_file` command and the `viewfile://`
+  custom protocol (the file pane's image, video and pdf viewers). New
   backend functionality flows: `chibi-protocol` frame → pipeline →
   `bridge.rs` event → `types.ts` payload type → store → component.
 - **Terminal frames are `result` and `error` only.** `delta`, `status`,
