@@ -3,6 +3,7 @@ packages:
 allowBuilds:
   esbuild: true
   "@tauri-apps/cli": true
+  canvas: false
 
 overrides:
   katex: 0.19.1

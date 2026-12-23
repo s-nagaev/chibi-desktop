@@ -3,16 +3,18 @@
  * case-insensitive mapping from a file path to the viewer kind the pane
  * dispatches on. Markdown files get the markdown viewer, common source
  * extensions the code viewer, images the image viewer, videos the video
- * viewer, and everything else (plain text, logs, unknown extensions) the
- * plain text viewer. The backend's binary sniff guards the unknown extensions:
- * a binary answer never reaches a text viewer at all.
+ * viewer, PDFs the PDF viewer, and everything else (plain text, logs,
+ * unknown extensions) the plain text viewer. The backend's binary sniff
+ * guards the unknown extensions: a binary answer never reaches a text viewer
+ * at all.
  *
- * The image and video viewers load their bytes over the `viewfile://` custom
- * URI scheme instead of the `read_text_file` command (see `viewfileUrl`).
+ * The image, video and PDF viewers load their bytes over the `viewfile://`
+ * custom URI scheme instead of the `read_text_file` command (see
+ * `viewfileUrl`).
  */
 
 /** The viewer kinds a file pane can dispatch to. */
-export type FileViewer = 'text' | 'code' | 'md' | 'image' | 'video';
+export type FileViewer = 'text' | 'code' | 'md' | 'image' | 'video' | 'pdf';
 
 const MARKDOWN_EXTENSIONS: ReadonlySet<string> = new Set(['md', 'markdown']);
 
@@ -43,6 +45,12 @@ export const VIDEO_EXTENSIONS: ReadonlySet<string> = new Set([
   'm4v',
   'ogv',
 ]);
+
+/**
+ * Extensions the PDF viewer opens; mirrors the PDF arm of the `viewfile`
+ * protocol's content-type table (`src-tauri/src/viewfile_protocol.rs`).
+ */
+export const PDF_EXTENSIONS: ReadonlySet<string> = new Set(['pdf']);
 
 const CODE_EXTENSIONS: ReadonlySet<string> = new Set([
   // JS / TS family
@@ -152,6 +160,7 @@ export function viewerForPath(path: string): FileViewer {
   if (CODE_EXTENSIONS.has(ext)) return 'code';
   if (IMAGE_EXTENSIONS.has(ext)) return 'image';
   if (VIDEO_EXTENSIONS.has(ext)) return 'video';
+  if (PDF_EXTENSIONS.has(ext)) return 'pdf';
   return 'text';
 }
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   IMAGE_EXTENSIONS,
+  PDF_EXTENSIONS,
   VIDEO_EXTENSIONS,
   extensionOf,
   fileNameOf,
@@ -70,6 +71,12 @@ describe('viewerForPath', () => {
     }
   });
 
+  it('maps pdf files to the pdf viewer', () => {
+    expect(viewerForPath('/some/report.pdf')).toBe('pdf');
+    expect(viewerForPath('/tmp/REPORT.PDF')).toBe('pdf');
+    expect(PDF_EXTENSIONS.has('pdf')).toBe(true);
+  });
+
   it('is case-insensitive', () => {
     expect(viewerForPath('/tmp/NOTES.MD')).toBe('md');
     expect(viewerForPath('/tmp/MAIN.TS')).toBe('code');
@@ -78,11 +85,13 @@ describe('viewerForPath', () => {
     expect(viewerForPath('/tmp/CLIP.MP4')).toBe('video');
     expect(viewerForPath('/tmp/PHOTO.JPEG')).toBe('image');
     expect(viewerForPath('/tmp/CLIP.MOV')).toBe('video');
+    expect(viewerForPath('/tmp/REPORT.PDF')).toBe('pdf');
   });
 
   it('keeps image-only and video-only extensions on one side each', () => {
     expect(IMAGE_EXTENSIONS.has('mp4')).toBe(false);
     expect(VIDEO_EXTENSIONS.has('png')).toBe(false);
+    expect(PDF_EXTENSIONS.has('png')).toBe(false);
   });
 });
 
