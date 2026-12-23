@@ -1,11 +1,12 @@
 <script lang="ts">
   /**
    * One attachment inside a chat bubble (mockup conv-t6): image thumbnail or
-   * figure (click opens the lightbox), video block with a static first frame
-   * (click opens the lightbox), audio player row, file row with download. The
-   * user and assistant roles share the kinds but not the layout: user media
-   * renders compact chips/thumbs per the approved mockup, assistant media
-   * renders the inline media blocks. A file whose bytes cannot be resolved
+   * figure (click opens the lightbox), video block showing a frame captured
+   * past 0 s (click opens the lightbox), audio player row, file row with
+   * download. The user and assistant roles share the kinds but not the
+   * layout: user media renders compact chips/thumbs per the approved mockup,
+   * assistant media renders the inline media blocks. A file whose bytes
+   * cannot be resolved
    * (missing file, unresolvable storage path, failed asset fetch) degrades to
    * a neutral placeholder row with the filename, never a broken image.
    *
@@ -13,14 +14,15 @@
    * the app-shell `PlaybackChannel` own exactly one channel. An audio row is
    * an active REFLECTION of the store while its resolved URI is the channel
    * src (position, duration, playing state and seeks all follow the store);
-   * otherwise it renders its own idle state. A video block renders a static
-   * first frame with a store-driven progress bar; real playback happens in
-   * the channel or in the lightbox pane.
+   * otherwise it renders its own idle state. A video block renders a captured
+   * frame (past 0 s) with a store-driven progress bar; real playback happens
+   * in the channel or in the lightbox pane.
    */
   import { errors } from '../../stores/errors.svelte';
   import { playback } from '../../stores/playback.svelte';
   import type { AttachmentView } from './media';
   import { lightbox } from './lightbox.svelte';
+  import { captureVideoFrame, DEFAULT_FRAME_TIME } from './videoFrame';
 
   let {
     view,
@@ -198,6 +200,57 @@
     observer.observe(stage);
     return () => observer.disconnect();
   });
+
+  /**
+   * Data URL of the frame captured past 0 s, shown over the poster video.
+   * `null` until a capture succeeds (or after a `src` change); a failed
+   * capture leaves it null so the plain first frame stays visible with no
+   * error UI.
+   */
+  let posterFrame = $state<string | null>(null);
+  /** Sequence guard: only the latest capture may update the frame state. */
+  let captureSeq = 0;
+  /** Aborts the in-flight seek when the capture is superseded or torn down. */
+  let captureController: AbortController | null = null;
+
+  function cancelCapture(): void {
+    captureSeq += 1;
+    captureController?.abort();
+    captureController = null;
+  }
+
+  // A new src starts from a clean poster: the old frame belongs to the old
+  // media, and the cleanup aborts any in-flight capture on src change and
+  // on unmount.
+  $effect(() => {
+    src;
+    posterFrame = null;
+    cancelCapture();
+    return () => {
+      cancelCapture();
+    };
+  });
+
+  /**
+   * Captures one frame at DEFAULT_FRAME_TIME (half the duration when the
+   * video is shorter) as soon as the metadata is loaded. `captureVideoFrame`
+   * never throws: a failure keeps the plain first frame, and a capture
+   * superseded by a newer one or by teardown is dropped.
+   */
+  function onPosterMetadata(event: Event): void {
+    const video = event.currentTarget as HTMLVideoElement;
+    cancelCapture();
+    const seq = ++captureSeq;
+    const controller = new AbortController();
+    captureController = controller;
+    void captureVideoFrame(video, DEFAULT_FRAME_TIME, { signal: controller.signal }).then(
+      (result) => {
+        if (seq !== captureSeq) return;
+        captureController = null;
+        if (result.ok) posterFrame = result.dataUrl;
+      },
+    );
+  }
 </script>
 
 {#if broken}
@@ -291,8 +344,9 @@
     </figure>
   {:else if view.kind === 'video' && src}
     <div class="att-video" data-testid="att-video">
-      <!-- Static first frame: the poster element never plays (no controls,
-           no autoplay). Real playback lives in the channel or the pane. -->
+      <!-- Static preview: the poster element never plays (no controls, no
+           autoplay); it only loads metadata so one frame past 0 s can be
+           captured. Real playback lives in the channel or the pane. -->
       <button
         type="button"
         class="att-video-stage"
@@ -303,16 +357,32 @@
         data-testid="att-video-open"
       >
         {#if stageVisible}
+          <!-- crossorigin: the asset:// protocol answers with
+               Access-Control-Allow-Origin, without it the canvas would be
+               tainted and toDataURL would throw. -->
           <video
             class="att-poster"
             {src}
             preload="metadata"
+            crossorigin="anonymous"
+            poster={posterFrame ?? undefined}
             muted
             playsinline
             aria-hidden="true"
             tabindex="-1"
             onplay={() => playback.noteVideoStart()}
+            onloadedmetadata={onPosterMetadata}
+            data-testid="att-video-poster"
           ></video>
+          {#if posterFrame}
+            <img
+              class="att-poster att-frame"
+              src={posterFrame}
+              alt=""
+              aria-hidden="true"
+              data-testid="att-video-frame"
+            />
+          {/if}
         {:else}
           <span class="att-poster att-poster-idle" aria-hidden="true"></span>
         {/if}
@@ -673,6 +743,12 @@
   /* Offscreen placeholder: a plain black frame, no live media element. */
   .att-video-stage .att-poster-idle {
     object-fit: fill;
+  }
+
+  /* Captured preview frame: covers the poster video once capture succeeds. */
+  .att-video-stage .att-frame {
+    position: absolute;
+    inset: 0;
   }
 
   .att-video-veil {
