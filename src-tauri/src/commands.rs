@@ -1672,9 +1672,26 @@ pub async fn read_text_file(
 }
 
 // ---------------------------------------------------------------------------
-// Microphone capture (STT chain task 5 spike: prove the capture path; the
-// whisper integration builds on these commands in task 6)
+// File pane save flow (the pane's "Save..." context action)
 // ---------------------------------------------------------------------------
+/// Whether `a` and `b` resolve to the same file: device and inode on Unix
+/// (a canonical comparison alone misses a hard link to the source), the
+/// literal comparison elsewhere. A missing side (the destination usually
+/// does not exist yet) falls back to the literal comparison.
+#[cfg(unix)]
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(meta_a), Ok(meta_b)) => meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino(),
+        _ => a == b,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
 /// The copy behind `save_view_file`, separated so the allowlist gate stays
 /// testable without a Tauri runtime. The source is re-canonicalized against
 /// the view allowlist (the exact gate `read_text_file` and the `viewfile://`
@@ -1689,13 +1706,11 @@ pub(crate) async fn save_view_file_state(
 ) -> Result<DownloadedAttachment, CmdError> {
     let source = state.resolve_view_file(source_path)?;
     // The destination usually does not exist yet (the dialog answers a new
-    // path), so the literal comparison covers it; an existing destination is
-    // compared canonically, which also catches a symlink aliased to the
-    // source.
-    let same_file = match destination_path.canonicalize() {
-        Ok(destination) => destination == source,
-        Err(_) => destination_path == source,
-    };
+    // path), so the literal fallback covers it. An existing destination is
+    // compared by device and inode, which catches a symlink alias and a
+    // hard link to the source alike: the copy truncates the destination,
+    // and truncating the source itself would destroy the file being saved.
+    let same_file = is_same_file(destination_path, &source);
     if same_file {
         return Err(CmdError::new(
             codes::INVALID_VALUE,
@@ -1724,6 +1739,10 @@ pub async fn save_view_file(
     .await
 }
 
+// ---------------------------------------------------------------------------
+// Microphone capture (STT chain task 5 spike: prove the capture path; the
+// whisper integration builds on these commands in task 6)
+// ---------------------------------------------------------------------------
 /// `voice_start_capture` answer: the live session id and the temp WAV it is
 /// writing (16 kHz mono i16 under the app data dir).
 #[derive(Clone, Debug, Serialize)]
@@ -3315,6 +3334,28 @@ mod tests {
         state.approve_view_file(&source).unwrap();
 
         let err = save_view_file_state(&state, &source, &source)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "pane body");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A hard link to the source is refused too: the copy truncates the
+    /// destination, and truncating a hard link truncates the source itself.
+    /// Canonical comparison alone misses this (both paths are distinct and
+    /// canonical), so the guard compares device and inode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_view_file_rejects_a_hard_link_to_the_source() {
+        let (state, root) = test_state("save-view-hardlink").await;
+        let source = root.join("report.md");
+        std::fs::write(&source, "pane body").unwrap();
+        state.approve_view_file(&source).unwrap();
+        let link = root.join("linked-copy.md");
+        std::fs::hard_link(&source, &link).unwrap();
+
+        let err = save_view_file_state(&state, &source, &link)
             .await
             .unwrap_err();
         assert_eq!(err.code, codes::INVALID_VALUE);
