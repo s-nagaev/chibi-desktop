@@ -202,8 +202,9 @@ function drawFrame(video: HTMLVideoElement, canvasFactory: FrameCanvasFactory): 
  * video, see `resolveFrameTime`). Never throws: failures come back as
  * `{ ok: false, error }` so the viewer can show an inline error state.
  *
- * The video is left paused at the captured time: nothing is played and no src
- * is touched, so the visible element stays fully seekable and playable.
+ * The capture seeks the element and leaves it paused at the captured time;
+ * the viewer restores the position and playing state the element had before
+ * the capture (a superseded capture leaves that to the newer one).
  */
 export async function captureVideoFrame(
   video: HTMLVideoElement | null,

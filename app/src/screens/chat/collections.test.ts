@@ -801,7 +801,7 @@ describe('collection panes in the split view', () => {
     await vi.waitFor(() => expect(collectionPanes()).toHaveLength(1));
     expect(splitView.panes).toHaveLength(2);
 
-    mock().respond('collection_delete', null);
+    mock().respond('collection_delete', true);
     await collections.remove('col-1');
     flushSync();
 

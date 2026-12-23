@@ -165,8 +165,10 @@ describe('VideoViewer', () => {
     expect(byTestId('video-el')).toBe(video);
     expect(video.hasAttribute('controls')).toBe(true);
     expect(video.getAttribute('src')).toBe(URL_A);
+    // The capture handed the position back: the video sits at 0 s again.
+    expect(seeks).toEqual([10, 0]);
     expect(video.paused).toBe(true);
-    expect(video.currentTime).toBe(10);
+    expect(video.currentTime).toBe(0);
   });
 
   it('falls back to half the duration when the video is shorter than 10 s', async () => {
@@ -200,7 +202,7 @@ describe('VideoViewer', () => {
     canvas.toDataURL = () => 'data:image/jpeg;base64,SECOND';
     (byTestId('video-capture') as HTMLButtonElement).click();
     flushSync();
-    expect(seeks).toEqual([10, 25]);
+    expect(seeks).toEqual([10, 0, 25]);
 
     dispatch(video, 'seeked');
     await vi.waitFor(() =>
@@ -209,6 +211,8 @@ describe('VideoViewer', () => {
       ),
     );
     expect(byTestId('video-frame-status')?.textContent).toContain('25');
+    // The retake also handed the position back.
+    expect(seeks).toEqual([10, 0, 25, 0]);
   });
 
   it('keeps the capture button disabled until metadata is loaded and the capture settles', async () => {
@@ -322,12 +326,43 @@ describe('VideoViewer', () => {
     dispatch(video, 'loadedmetadata');
     dispatch(video, 'seeked');
     await vi.waitFor(() => expect(byTestId('video-frame-preview')).not.toBeNull());
-    expect(seeks).toEqual([10]);
+    expect(seeks).toEqual([10, 0]);
 
     dispatch(video, 'play');
     dispatch(video, 'pause');
     dispatch(video, 'seeking');
-    expect(seeks).toEqual([10]);
+    expect(seeks).toEqual([10, 0]);
     expect(byTestId('video-el')).toBe(video);
+  });
+
+  it('restores the playback position and playing state a capture borrowed', async () => {
+    mountViewer();
+    const video = byTestId('video-el') as HTMLVideoElement;
+    fakeVideoMetrics(video, { duration: 60 });
+    const seeks = trackSeeks(video);
+    // The user is mid-playback at 42 s when the metadata lands.
+    let playing = true;
+    Object.defineProperty(video, 'paused', { configurable: true, get: () => !playing });
+    const playSpy = vi.fn(() => {
+      playing = true;
+      return Promise.resolve();
+    });
+    Object.defineProperty(video, 'play', { configurable: true, value: playSpy });
+    video.currentTime = 42;
+
+    dispatch(video, 'loadedmetadata');
+    // The capture seeks to the default frame time (the playing state reads
+    // through the overridden getter, so the borrowed state is "playing").
+    expect(seeks).toEqual([42, 10]);
+
+    dispatch(video, 'seeked');
+    await vi.waitFor(() => expect(byTestId('video-frame-preview')).not.toBeNull());
+
+    // The capture handed the playback back: 42 s and playing again, while the
+    // reported frame time stays the captured second.
+    expect(seeks).toEqual([42, 10, 42]);
+    expect(video.currentTime).toBe(42);
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(byTestId('video-frame-status')?.textContent).toContain('10');
   });
 });

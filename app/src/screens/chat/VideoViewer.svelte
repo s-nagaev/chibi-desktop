@@ -16,14 +16,15 @@
    * offscreen canvas and shown above the video and as its poster. The time
    * input and the "Capture frame" button let the user pick another second and
    * retake the frame. The visible `<video>` is never re-created by a capture,
-   * so playback and seeking keep working.
+   * and a capture hands back the playback position and playing state it
+   * borrowed, so playback and seeking keep working.
    *
    * The video is loaded with `crossorigin="anonymous"`: the `viewfile://`
    * protocol answers with `Access-Control-Allow-Origin: *`, and without a
    * CORS-enabled fetch the canvas would be tainted and `toDataURL` would throw.
    */
   import { playback } from '../../stores/playback.svelte';
-  import { captureVideoFrame, DEFAULT_FRAME_TIME } from './videoFrame';
+  import { captureVideoFrame, resolveFrameTime, DEFAULT_FRAME_TIME } from './videoFrame';
 
   let {
     url,
@@ -96,7 +97,9 @@
   /**
    * Captures the frame at the requested second into the preview. Never throws
    * and never touches the video's src: the element stays playable and
-   * seekable. A capture superseded by a newer one or by a reset is dropped.
+   * seekable. The playback the capture borrows (position and playing state)
+   * is restored afterwards, so a capture never moves or pauses the video for
+   * good. A capture superseded by a newer one or by a reset is dropped.
    */
   async function captureFrame(video: HTMLVideoElement | null = videoEl): Promise<void> {
     const seq = ++captureSeq;
@@ -105,24 +108,45 @@
     captureController = controller;
     frameStatus = 'capturing';
     frameError = null;
-    const result = await captureVideoFrame(video, requestedFrameTime(), {
-      signal: controller.signal,
-    });
-    if (seq !== captureSeq) return;
-    captureController = null;
-    if (result.ok) {
-      frameDataUrl = result.dataUrl;
-      frameTime = video !== null && Number.isFinite(video.currentTime)
-        ? video.currentTime
-        : requestedFrameTime();
-      frameStatus = 'captured';
-      frameError = null;
-    } else if (result.aborted) {
-      // Superseded or torn down: leave the last good frame in place.
-      frameStatus = frameDataUrl !== null ? 'captured' : 'idle';
-    } else {
-      frameError = result.error;
-      frameStatus = 'error';
+    const prevTime =
+      video !== null && Number.isFinite(video.currentTime) ? video.currentTime : null;
+    const wasPlaying = video !== null && !video.paused;
+    try {
+      const result = await captureVideoFrame(video, requestedFrameTime(), {
+        signal: controller.signal,
+      });
+      if (seq !== captureSeq) return;
+      captureController = null;
+      if (result.ok) {
+        frameDataUrl = result.dataUrl;
+        // The capture seeked elsewhere; report the frame's own time, not the
+        // element's position (which the restore below hands back).
+        frameTime =
+          video !== null
+            ? resolveFrameTime(requestedFrameTime(), video.duration)
+            : requestedFrameTime();
+        frameStatus = 'captured';
+        frameError = null;
+      } else if (result.aborted) {
+        // Superseded or torn down: leave the last good frame in place.
+        frameStatus = frameDataUrl !== null ? 'captured' : 'idle';
+      } else {
+        frameError = result.error;
+        frameStatus = 'error';
+      }
+    } finally {
+      // A superseded capture leaves the playback to the newer one, and a
+      // disposed element (unmount, Retry re-create) has nothing to restore.
+      if (video !== null && seq === captureSeq && video.isConnected) {
+        if (prevTime !== null) {
+          try {
+            video.currentTime = prevTime;
+          } catch {
+            // An unseekable element keeps the captured position.
+          }
+        }
+        if (wasPlaying) void video.play().catch(() => {});
+      }
     }
   }
 
