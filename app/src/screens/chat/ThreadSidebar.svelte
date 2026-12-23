@@ -206,14 +206,36 @@
   }
 
   /**
-   * Open one collection as a pane inside the split view (never through the
-   * chat pipeline). The store dedupes by collection id and enforces the pane
-   * cap; a refused open reports through the existing split toast.
+   * Open one collection the way a chat opens: in the active pane, else in the
+   * nearest collection pane, else (no collection pane yet) in a new pane. The
+   * store dedupes by collection id and enforces the pane cap; a refused open
+   * reports through the existing split toast.
    */
   function openCollection(id: string): void {
-    const result = splitView.openCollection(id);
+    const result = splitView.openCollectionInActivePane(id);
     if (!result.ok) {
-      showSplitToast('Split view holds at most 3 panes. Close a pane first.');
+      showSplitToast(
+        result.reason === 'limit'
+          ? 'Split view holds at most 3 panes. Close a pane first.'
+          : 'Could not open this collection in split view.',
+      );
+    }
+  }
+
+  /**
+   * Context menu entry: open the collection in a NEW pane right of the active
+   * one. The store dedupes and enforces the pane cap; a failure is reported
+   * through the toast instead of a dialog.
+   */
+  function openCollectionInSplitView(collection: CollectionTarget): void {
+    closeCollectionMenu();
+    const result = splitView.openCollection(collection.id);
+    if (!result.ok) {
+      showSplitToast(
+        result.reason === 'limit'
+          ? 'Split view holds at most 3 panes. Close a pane first.'
+          : 'Could not open this collection in split view.',
+      );
     }
   }
 
@@ -1277,6 +1299,16 @@
     style="left: {collectionMenuX}px; top: {collectionMenuY}px;"
   >
     {#if collectionMoveFor === null}
+      <button
+        type="button"
+        class="ctx-item is-new"
+        role="menuitem"
+        onclick={() => collectionMenuFor !== null && openCollectionInSplitView(collectionMenuFor)}
+        data-testid="collection-split-action"
+      >
+        Open in split view
+      </button>
+      <div class="ctx-sep" role="separator"></div>
       <button
         type="button"
         class="ctx-item"

@@ -390,6 +390,39 @@ export class SplitViewStore {
   }
 
   /**
+   * Open `collectionId` the way a chat opens: a pane already showing it is
+   * merely activated; otherwise the active pane's collection switches to the
+   * collection (the pane id stays the same, its component reloads for the new
+   * id). With a chat or file pane active the collection goes to the nearest
+   * collection pane (the left neighbour first, then the right ones). With no
+   * collection pane at all the collection opens in a new pane instead (the
+   * pane cap applies, and a refused open changes nothing).
+   */
+  openCollectionInActivePane(collectionId: string): OpenSplitResult {
+    const existing = this.paneOfCollection(collectionId);
+    if (existing) {
+      if (existing.id !== this.activePaneId) this.setActivePane(existing.id);
+      return { ok: true, pane: existing };
+    }
+    const active = this.activePane;
+    if (active === null) return { ok: false, reason: 'load' };
+    if (active.kind === 'collection') {
+      active.collectionId = collectionId;
+      this.persist();
+      return { ok: true, pane: active };
+    }
+    const nearest = this.nearestCollectionPane();
+    if (nearest !== null) {
+      nearest.collectionId = collectionId;
+      this.persist();
+      return { ok: true, pane: nearest };
+    }
+    // No collection pane at all: the collection opens in a new pane. A
+    // refused open (the pane cap) changes nothing.
+    return this.openCollection(collectionId);
+  }
+
+  /**
    * Open a collection in a NEW pane inserted immediately to the right of the
    * active one, then activate it. Mirrors `openFile`: dedupe by collection
    * id first (an existing pane is activated and returned), then the pane cap.
@@ -735,6 +768,28 @@ export class SplitViewStore {
     for (let i = activeIdx + 1; i < this.panes.length; i++) {
       const pane = this.panes[i];
       if (pane.kind === 'chat') return pane;
+    }
+    return null;
+  }
+
+  /**
+   * The collection pane nearest to the active one: the left neighbours first
+   * (the closest one wins), then the right neighbours. Null when the layout
+   * holds no collection pane at all.
+   */
+  private nearestCollectionPane(): CollectionPaneView | null {
+    const active = this.activePane;
+    const activeIdx = active === null ? -1 : this.panes.indexOf(active);
+    if (activeIdx === -1) {
+      return this.panes.find((p): p is CollectionPaneView => p.kind === 'collection') ?? null;
+    }
+    for (let i = activeIdx - 1; i >= 0; i--) {
+      const pane = this.panes[i];
+      if (pane.kind === 'collection') return pane;
+    }
+    for (let i = activeIdx + 1; i < this.panes.length; i++) {
+      const pane = this.panes[i];
+      if (pane.kind === 'collection') return pane;
     }
     return null;
   }

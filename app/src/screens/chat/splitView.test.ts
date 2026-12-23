@@ -66,6 +66,13 @@ function activeThreadId(store: SplitViewStore): string {
   return pane !== null && pane.kind === 'chat' ? pane.chat.threadId : '';
 }
 
+/** The collection id of a pane; '' for a chat or file pane. */
+function collectionIdOf(pane: ViewPane | null | undefined): string {
+  return pane !== null && pane !== undefined && pane.kind === 'collection'
+    ? pane.collectionId
+    : '';
+}
+
 /** A fresh store restored against an empty persistence (one blank pane). */
 async function blankStore(threadsById: Record<string, StoredThread> = {}): Promise<SplitViewStore> {
   seedThreads(threadsById);
@@ -1215,6 +1222,121 @@ describe('SplitViewStore collection panes', () => {
     expect(store.panes).toHaveLength(0);
     expect(store.widths).toHaveLength(0);
     expect(store.activePaneId).toBe('');
+  });
+});
+
+describe('SplitViewStore openCollectionInActivePane', () => {
+  it('switches the active collection pane to another collection without a new pane', async () => {
+    const store = await blankStore();
+    store.openCollection('col-1');
+    // panes: [blank chat, col-1], active is the collection pane.
+    const paneId = store.panes[1].id;
+
+    const result = store.openCollectionInActivePane('col-2');
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.pane.id).toBe(paneId);
+    expect(store.panes).toHaveLength(2);
+    expect(collectionIdOf(store.panes[1])).toBe('col-2');
+    // The pane id stays stable and the pane keeps the active slot.
+    expect(store.panes[1].id).toBe(paneId);
+    expect(store.activePane?.id).toBe(paneId);
+    expect(persistedData().panes).toEqual([
+      { kind: 'chat', threadId: '' },
+      { kind: 'collection', collectionId: 'col-2' },
+    ]);
+  });
+
+  it('activates an existing collection pane instead of switching the active one', async () => {
+    const store = await blankStore();
+    store.openCollection('col-1');
+    store.openCollection('col-2');
+    // panes: [blank chat, col-1, col-2], active is the col-2 pane.
+    const col1PaneId = store.panes[1].id;
+    const col2PaneId = store.panes[2].id;
+
+    const result = store.openCollectionInActivePane('col-1');
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.pane.id).toBe(col1PaneId);
+    // No pane added and no collection swapped: the existing pane activated.
+    expect(store.panes).toHaveLength(3);
+    expect(store.activePane?.id).toBe(col1PaneId);
+    expect(collectionIdOf(store.panes[1])).toBe('col-1');
+    expect(collectionIdOf(store.panes[2])).toBe('col-2');
+    expect(store.panes[2].id).toBe(col2PaneId);
+  });
+
+  it('routes to the nearest collection pane when a chat pane is active', async () => {
+    const store = await blankStore();
+    store.openCollection('col-1');
+    store.setActivePane(store.panes[0].id);
+    // panes: [blank chat, col-1], active is the chat pane.
+    const colPaneId = store.panes[1].id;
+
+    const result = store.openCollectionInActivePane('col-2');
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.pane.id).toBe(colPaneId);
+    expect(store.panes).toHaveLength(2);
+    expect(collectionIdOf(store.panes[1])).toBe('col-2');
+    expect(store.activePane?.id).toBe(store.panes[0].id);
+  });
+
+  it('prefers the left collection neighbour over the right one', async () => {
+    const store = await blankStore();
+    // A layout with a collection pane on each side of the active file pane.
+    store.teardown();
+    store.panes.push({ kind: 'collection', id: 'pane-c1', collectionId: 'col-1' });
+    store.panes.push({ kind: 'file', id: 'pane-file', path: '/tmp/notes.md' });
+    store.panes.push({ kind: 'collection', id: 'pane-c2', collectionId: 'col-2' });
+    store.widths.push(400, 400, 400);
+    store.activePaneId = 'pane-file';
+
+    const result = store.openCollectionInActivePane('col-3');
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.pane.id).toBe('pane-c1');
+    expect(collectionIdOf(store.panes[0])).toBe('col-3');
+    expect(collectionIdOf(store.panes[2])).toBe('col-2');
+  });
+
+  it('routes to a collection pane to the right when none sits to the left', async () => {
+    const store = await blankStore();
+    store.openFile('/tmp/notes.md');
+    store.openCollection('col-1');
+    // panes: [blank chat, file, col-1], active is the collection pane.
+    store.setActivePane(store.panes[1].id);
+    expect(store.activePane?.kind).toBe('file');
+
+    const result = store.openCollectionInActivePane('col-2');
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.pane.id).toBe(store.panes[2].id);
+    expect(store.panes).toHaveLength(3);
+    expect(collectionIdOf(store.panes[2])).toBe('col-2');
+    expect(store.activePane?.id).toBe(store.panes[1].id);
+  });
+
+  it('opens a new pane when the layout holds no collection pane', async () => {
+    const store = await blankStore();
+    const result = store.openCollectionInActivePane('col-1');
+    expect(result.ok).toBe(true);
+    expect(store.panes).toHaveLength(2);
+    expect(store.panes[1].kind).toBe('collection');
+    expect(collectionIdOf(store.panes[1])).toBe('col-1');
+    expect(store.activePane?.id).toBe(store.panes[1].id);
+  });
+
+  it('enforces the pane cap when a new pane is needed', async () => {
+    const store = await blankStore({
+      'thread-1': storedThread('thread-1', 'One'),
+      'thread-2': storedThread('thread-2', 'Two'),
+    });
+    await store.openInSplit('thread-1');
+    await store.openInSplit('thread-2');
+    // Three chat panes at the cap: there is no collection pane to reuse.
+    expect(store.panes).toHaveLength(MAX_PANES);
+    const before = store.panes.map((p) => p.id);
+
+    const result = store.openCollectionInActivePane('col-1');
+    expect(result).toEqual({ ok: false, reason: 'limit' });
+    expect(store.panes.map((p) => p.id)).toEqual(before);
   });
 });
 
