@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { selectedTextIn, type SelectionLike } from './selection';
+import { rawSelectedTextIn, selectedTextIn, type SelectionLike } from './selection';
 
 /** Minimal DOM scaffold: a bubble with two paragraphs of prose. */
 function makeBubble(): { bubble: HTMLDivElement; p1: HTMLElement; p2: HTMLElement } {
@@ -74,5 +74,56 @@ describe('selectedTextIn (context-menu read-aloud capture)', () => {
     const { bubble } = makeBubble();
     expect(selectedTextIn(null, bubble)).toBe('');
     expect(selectedTextIn(fakeSelection([rangeOver(bubble)]), null)).toBe('');
+  });
+});
+
+describe('rawSelectedTextIn (copy actions capture)', () => {
+  it('returns the selected text with its original line breaks and whitespace', () => {
+    const { bubble, p1 } = makeBubble();
+    p1.textContent = 'Line one\n\n  Line two\nLine three';
+    const text = rawSelectedTextIn(fakeSelection([rangeOver(p1)]), bubble);
+    expect(text).toBe('Line one\n\n  Line two\nLine three');
+  });
+
+  it('trims only the outer whitespace of the selection', () => {
+    const { bubble, p1 } = makeBubble();
+    p1.textContent = '  padded  ';
+    expect(rawSelectedTextIn(fakeSelection([rangeOver(p1)]), bubble)).toBe('padded');
+  });
+
+  it('returns empty for a whitespace-only selection', () => {
+    const { bubble, p1 } = makeBubble();
+    p1.textContent = '   \n\t  ';
+    expect(rawSelectedTextIn(fakeSelection([rangeOver(p1)]), bubble)).toBe('');
+  });
+
+  it('returns empty for a collapsed caret, no range or null inputs', () => {
+    const { bubble, p1 } = makeBubble();
+    const range = document.createRange();
+    range.setStart(p1.firstChild!, 0);
+    range.collapse(true);
+    expect(rawSelectedTextIn(fakeSelection([range]), bubble)).toBe('');
+    expect(rawSelectedTextIn(fakeSelection([]), bubble)).toBe('');
+    expect(rawSelectedTextIn(null, bubble)).toBe('');
+    expect(rawSelectedTextIn(fakeSelection([rangeOver(p1)]), null)).toBe('');
+  });
+
+  it('returns empty when a range reaches outside the container', () => {
+    const { bubble, p1 } = makeBubble();
+    const outside = document.createElement('p');
+    outside.textContent = 'Composer text outside the bubble.';
+    document.body.append(bubble, outside);
+    const range = document.createRange();
+    range.setStart(p1.firstChild!, 0);
+    range.setEnd(outside.firstChild!, 7);
+    expect(rawSelectedTextIn(fakeSelection([range]), bubble)).toBe('');
+  });
+
+  it('keeps multi-range selections that stay inside the container', () => {
+    const { bubble, p1, p2 } = makeBubble();
+    const text = rawSelectedTextIn(fakeSelection([rangeOver(p1), rangeOver(p2)]), bubble);
+    expect(text).toBe(
+      'First paragraph of the answer. Second paragraph continues here.',
+    );
   });
 });

@@ -24,7 +24,7 @@
   import type { ChatMessage, ChatState } from './state.svelte';
   import { formatToolArgs } from './toolArgs';
   import { audioTracksInMessageOrder } from './audioQueue';
-  import { selectedTextIn } from './selection';
+  import { rawSelectedTextIn, selectedTextIn } from './selection';
   import { speech } from '../../lib/speech.svelte';
   import { appSettings } from '../../stores/settings.svelte';
   import { splitView } from './splitView.svelte';
@@ -221,11 +221,13 @@
   let menuX = $state(0);
   let menuY = $state(0);
   /**
-   * The text highlighted inside the bubble when the menu opened (plan task
-   * 3): a non-collapsed selection fully inside the bubble arms the "Read
-   * aloud" context item; an empty string hides it.
+   * The text highlighted inside the bubble when the menu opened: the raw
+   * capture feeds the Copy / Copy as Markdown items (line breaks preserved),
+   * the whitespace-collapsed capture arms "Read aloud" (plan task 3). Both
+   * are empty when nothing is selected inside the bubble.
    */
   let menuSelection = $state('');
+  let menuReadSelection = $state('');
 
   // Delegated on the transcript (a JS listener, like the scroll probe): any
   // right-click inside a bubble opens the menu at the cursor; right-clicks
@@ -251,22 +253,22 @@
     menuMessage = message;
     menuX = event.clientX;
     menuY = event.clientY;
-    menuSelection =
-      typeof window !== 'undefined'
-        ? selectedTextIn(window.getSelection(), bubble)
-        : '';
+    const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+    menuSelection = rawSelectedTextIn(selection, bubble);
+    menuReadSelection = selectedTextIn(selection, bubble);
   }
 
   function closeMessageMenu(): void {
     menuMessage = null;
     menuAttachment = null;
     menuSelection = '';
+    menuReadSelection = '';
   }
 
   /** Speak the selection captured with the open menu (voice/rate from the app settings). */
   function speakSelection(): void {
-    if (menuSelection === '') return;
-    speech.speak(menuSelection, {
+    if (menuReadSelection === '') return;
+    speech.speak(menuReadSelection, {
       voice: appSettings.settings?.ttsVoice ?? '',
       rate: appSettings.settings?.ttsRate ?? 1,
     });
@@ -527,6 +529,7 @@
     onforwardfile={menuAttachment !== null ? forwardAttachment : undefined}
     onreadaloud={speakSelection}
     selection={menuSelection}
+    readSelection={menuReadSelection}
   />
 {/if}
 

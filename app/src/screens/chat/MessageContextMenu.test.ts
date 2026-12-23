@@ -326,3 +326,88 @@ describe('read selection aloud (plan task 3)', () => {
     unmount(instance);
   });
 });
+
+describe('copy uses the selected text when highlighted inside the bubble', () => {
+  it('Copy writes only the selected fragment when text is selected', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const { writeText } = stubClipboard();
+    await runTurn('what is a closure?', 'A closure captures its free variables.');
+
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    stubSelection('captures its free variables', bubble);
+    openMenuOn(bubble);
+    (document.body.querySelector('[data-testid="msg-copy-action"]') as HTMLButtonElement).click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith('captures its free variables');
+    });
+
+    unmount(instance);
+  });
+
+  it('Copy as Markdown writes only the selected text with its line breaks preserved', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const { writeText } = stubClipboard();
+    const answer = 'First line of the answer.\n\nSecond paragraph.\n- item one';
+    await runTurn('markdown please', answer);
+
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    const selected = 'First line of the answer.\n\nSecond paragraph.';
+    stubSelection(selected, bubble);
+    openMenuOn(bubble);
+    (document.body.querySelector('[data-testid="msg-copy-md-action"]') as HTMLButtonElement).click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(selected);
+    });
+
+    unmount(instance);
+  });
+
+  it('Copy as Markdown falls back to the full markdown source with no selection', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const { writeText } = stubClipboard();
+    const answer = 'Use `const` for bindings.\n\n- item one\n- item two';
+    await runTurn('markdown please', answer);
+
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    openMenuOn(bubble);
+    (document.body.querySelector('[data-testid="msg-copy-md-action"]') as HTMLButtonElement).click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(answer);
+    });
+
+    unmount(instance);
+  });
+
+  it('Copy falls back to the whole message when the selection sits outside the bubble', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const { writeText } = stubClipboard();
+    await runTurn('what is a closure?', 'A closure captures its free variables.');
+
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    const outside = document.body.querySelector('[data-testid="composer-input"]') as HTMLElement;
+    stubSelection('composer text', outside);
+    openMenuOn(bubble);
+    (document.body.querySelector('[data-testid="msg-copy-action"]') as HTMLButtonElement).click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith('A closure captures its free variables.');
+    });
+
+    unmount(instance);
+  });
+});
