@@ -1340,6 +1340,45 @@ pub async fn pick_save_path(
     rx.await
         .map_err(|_| CmdError::new(codes::FAILED, "save picker was dropped"))
 }
+/// The default directory of the file-pane save dialog: the user's Downloads
+/// directory, falling back to `~/Downloads`, then to the home directory.
+/// `None` (no resolvable home) leaves the dialog on its platform default.
+fn default_save_directory() -> Option<PathBuf> {
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .or_else(dirs::home_dir)
+}
+
+/// Native save-file picker for the file pane's "Save..." action: `invoke(
+/// "pick_save_view_file_path", { defaultName? })` opens the platform save
+/// dialog rooted in the user's Downloads directory and pre-named with the
+/// pane file's base name, and answers the chosen absolute destination (the
+/// bytes are copied afterwards by `save_view_file`, the allowlist-gated
+/// command). A dedicated command (not a flag on `pick_save_path`) keeps the
+/// attachment download flow untouched and the Downloads default in one place.
+/// The dialog answers a nonexistent destination by design;
+/// `save_view_file`'s copy creates it. Cancel answers `null`, never an error.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn pick_save_view_file_path(
+    app: tauri::AppHandle,
+    default_name: Option<String>,
+) -> Result<Option<String>, CmdError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    let mut builder = app.dialog().file().set_title("Save file");
+    if let Some(name) = default_name {
+        builder = builder.set_file_name(name);
+    }
+    if let Some(directory) = default_save_directory() {
+        builder = builder.set_directory(directory);
+    }
+    builder.save_file(move |file| {
+        let _ = tx.send(file.map(|picked| picked.to_string()));
+    });
+    rx.await
+        .map_err(|_| CmdError::new(codes::FAILED, "save picker was dropped"))
+}
 
 /// `encodeURIComponent`-equivalent byte encoding, so the asset URI the shell
 /// builds is exactly the one the webview's `convertFileSrc` would build
@@ -1636,6 +1675,54 @@ pub async fn read_text_file(
 // Microphone capture (STT chain task 5 spike: prove the capture path; the
 // whisper integration builds on these commands in task 6)
 // ---------------------------------------------------------------------------
+/// The copy behind `save_view_file`, separated so the allowlist gate stays
+/// testable without a Tauri runtime. The source is re-canonicalized against
+/// the view allowlist (the exact gate `read_text_file` and the `viewfile://`
+/// protocol pass through, so an arbitrary path can never be copied out), a
+/// destination equal to the source is refused, and the copy itself reuses
+/// `copy_attachment` (parents created, filesystem work off the async
+/// executor).
+pub(crate) async fn save_view_file_state(
+    state: &AppState,
+    source_path: &Path,
+    destination_path: &Path,
+) -> Result<DownloadedAttachment, CmdError> {
+    let source = state.resolve_view_file(source_path)?;
+    // The destination usually does not exist yet (the dialog answers a new
+    // path), so the literal comparison covers it; an existing destination is
+    // compared canonically, which also catches a symlink aliased to the
+    // source.
+    let same_file = match destination_path.canonicalize() {
+        Ok(destination) => destination == source,
+        Err(_) => destination_path == source,
+    };
+    if same_file {
+        return Err(CmdError::new(
+            codes::INVALID_VALUE,
+            "the destination is the file being saved",
+        ));
+    }
+    copy_attachment(&source, destination_path).await
+}
+
+/// Copy one approved file-pane file to a user-chosen destination (the pane's
+/// "Save..." context action). The source is validated against the view
+/// allowlist, not the backend attachment storage: file panes hold
+/// user-approved workspace files, and the same gate that lets the pane read
+/// the file lets it leave a copy of exactly that file and nothing else.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn save_view_file(
+    state: State<'_, AppState>,
+    source_path: String,
+    destination_path: String,
+) -> Result<DownloadedAttachment, CmdError> {
+    save_view_file_state(
+        state.inner(),
+        Path::new(&source_path),
+        Path::new(&destination_path),
+    )
+    .await
+}
 
 /// `voice_start_capture` answer: the live session id and the temp WAV it is
 /// writing (16 kHz mono i16 under the app data dir).
@@ -3171,6 +3258,67 @@ mod tests {
             .approve_view_file(&root.join("absent.md"))
             .unwrap_err();
         assert_eq!(missing.code, codes::NOT_FOUND);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // save_view_file (file pane save flow)
+    // -----------------------------------------------------------------------
+
+    /// An allowlisted file is copied to the chosen destination (parents
+    /// created by the shared copy helper) and the answer names the copy.
+    #[tokio::test]
+    async fn save_view_file_copies_an_allowlisted_file() {
+        let (state, root) = test_state("save-view-ok").await;
+        let source = root.join("report.md");
+        std::fs::write(&source, "pane body").unwrap();
+        state.approve_view_file(&source).unwrap();
+
+        let destination = root.join("copies").join("report.md");
+        let saved = save_view_file_state(&state, &source, &destination)
+            .await
+            .expect("allowlisted copy succeeds");
+        assert_eq!(saved.saved_path, destination.display().to_string());
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "pane body");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A source that was never approved is refused with `invalid_value`: the
+    /// save flow passes the same allowlist gate the readers do, so it cannot
+    /// copy an arbitrary path out of the machine.
+    #[tokio::test]
+    async fn save_view_file_rejects_a_non_allowlisted_source() {
+        let (state, root) = test_state("save-view-denied").await;
+        let source = root.join("secret.md");
+        std::fs::write(&source, "private").unwrap();
+
+        let err = save_view_file_state(&state, &source, &root.join("out.md"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(
+            err.message.contains("not approved for viewing"),
+            "message names the gate: {}",
+            err.message
+        );
+        assert!(!root.join("out.md").exists(), "nothing was copied");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A destination equal to the source is refused: saving over the pane's
+    /// own file would destroy it, and the refusal leaves the source intact.
+    #[tokio::test]
+    async fn save_view_file_rejects_the_source_as_its_own_destination() {
+        let (state, root) = test_state("save-view-same").await;
+        let source = root.join("report.md");
+        std::fs::write(&source, "pane body").unwrap();
+        state.approve_view_file(&source).unwrap();
+
+        let err = save_view_file_state(&state, &source, &source)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "pane body");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

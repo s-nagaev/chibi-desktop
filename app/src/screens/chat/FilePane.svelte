@@ -178,6 +178,86 @@
   const shownLabel = $derived(
     truncated ? formatBytes(Math.min(size, READ_CAP_BYTES)) : '',
   );
+
+  // --- Save... context menu (the pane's content area) ----------------------
+
+  let menuOpen = $state(false);
+  let menuX = $state(0);
+  let menuY = $state(0);
+  let menu: HTMLDivElement | null = $state(null);
+  let menuLeft = $state(0);
+  let menuTop = $state(0);
+
+  function openMenu(event: MouseEvent): void {
+    event.preventDefault();
+    menuX = event.clientX;
+    menuY = event.clientY;
+    menuOpen = true;
+  }
+
+  function closeMenu(): void {
+    menuOpen = false;
+  }
+
+  // Viewport-safe placement, one getBoundingClientRect pass per open/prop
+  // change (the same pattern as MessageContextMenu).
+  $effect(() => {
+    const el = menu;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const margin = 8;
+    menuLeft = Math.max(margin, Math.min(menuX, window.innerWidth - rect.width - margin));
+    menuTop =
+      menuY + rect.height > window.innerHeight - margin
+        ? Math.max(margin, menuY - rect.height)
+        : menuY;
+  });
+
+  /** Non-modal save feedback (no dialog): one toast, auto-dismissed. */
+  let saveToast = $state<string | null>(null);
+  let saveToastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function showSaveToast(message: string): void {
+    saveToast = message;
+    if (saveToastTimer !== undefined) clearTimeout(saveToastTimer);
+    saveToastTimer = setTimeout(() => (saveToast = null), 4000);
+  }
+
+  let saving = $state(false);
+
+  /**
+   * Save flow: the dialog opens rooted in the user's Downloads directory and
+   * pre-named with the file's base name (`pick_save_view_file_path`); a
+   * cancel answers `null` and copies nothing. The chosen destination goes to
+   * `save_view_file`, whose allowlist gate is the same one the pane's own
+   * readers pass. Success and failure surface through the pane toast.
+   */
+  async function saveFile(): Promise<void> {
+    if (saving) return;
+    closeMenu();
+    saving = true;
+    try {
+      const destination = await transport.invoke('pick_save_view_file_path', {
+        defaultName: title,
+      });
+      if (destination === null) return;
+      await transport.invoke('save_view_file', {
+        sourcePath: pane.path,
+        destinationPath: destination,
+      });
+      showSaveToast(`Saved to ${destination}`);
+    } catch {
+      showSaveToast(`Could not save ${title}.`);
+    } finally {
+      saving = false;
+    }
+  }
+  /** Timer cleanup on unmount (the toast must not resurrect itself). */
+  $effect(() => {
+    return () => {
+      if (saveToastTimer !== undefined) clearTimeout(saveToastTimer);
+    };
+  });
 </script>
 
 <!-- Clicking or focusing anywhere in the pane activates it (same pattern as
@@ -192,6 +272,7 @@
   style="flex: 0 0 {width}px;"
   onpointerdown={onActivate}
   onfocusin={onActivate}
+  oncontextmenu={openMenu}
 >
   <div class="main">
     <header class="topbar">
@@ -296,8 +377,48 @@
         </div>
       {/if}
     </div>
+
+    {#if saveToast !== null}
+      <!-- Save feedback (success and failure): non-modal, auto-dismissed. -->
+      <div class="file-toast" role="status" data-testid="file-save-toast">{saveToast}</div>
+    {/if}
   </div>
+
+  {#if menuOpen}
+    <div
+      class="ctx-menu"
+      role="menu"
+      data-file-menu=""
+      data-testid="file-context-menu"
+      bind:this={menu}
+      style="left: {menuLeft}px; top: {menuTop}px;"
+    >
+      <button
+        type="button"
+        class="ctx-item"
+        role="menuitem"
+        data-testid="file-save-action"
+        onclick={() => void saveFile()}
+      >
+        Save...
+      </button>
+    </div>
+  {/if}
 </section>
+
+<!-- The menu closes on a pointerdown anywhere else (same pattern as the
+     message context menu) and on Escape. -->
+<svelte:window
+  onpointerdown={(event) => {
+    const target = event.target as Element | null;
+    if (menuOpen && target?.closest('[data-file-menu]') === null) {
+      closeMenu();
+    }
+  }}
+  onkeydown={(event) => {
+    if (menuOpen && event.key === 'Escape') closeMenu();
+  }}
+/>
 
 <style>
   /* Same pane geometry and topbar styling as ChatPane (scoped copy: the
@@ -307,6 +428,7 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
+    position: relative;
   }
 
   .main {
@@ -514,5 +636,53 @@
 
   .file-retry {
     margin-top: var(--sp-3);
+  }
+
+  /* ---- save context menu (same look as MessageContextMenu) ---- */
+
+  .ctx-menu {
+    position: fixed;
+    z-index: 60;
+    min-width: 140px;
+    padding: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  }
+
+  .ctx-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    color: var(--text-secondary);
+    font-size: var(--fs-sm);
+  }
+
+  .ctx-item:hover {
+    background: var(--bg-panel);
+    color: var(--text-primary);
+  }
+
+  /* ---- save toast (same look as the sidebar's split toast) ---- */
+
+  .file-toast {
+    position: absolute;
+    left: var(--sp-5);
+    bottom: var(--sp-4);
+    z-index: 55;
+    max-width: calc(100% - 2 * var(--sp-5));
+    padding: 6px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--fs-xs);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

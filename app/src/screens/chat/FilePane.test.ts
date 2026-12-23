@@ -124,7 +124,7 @@ describe('FilePane inside the split view store', () => {
   it('uses splitView.closePane when the close button is clicked', () => {
     mock().respond('read_text_file', textRead('hello'));
     const closeSpy = vi.spyOn(splitView, 'closePane').mockImplementation(() => {});
-    mountPane('/tmp/work/notes.md');
+    mountPane('/tmp/work/notes.txt');
 
     const close = byId('pane-close') as HTMLButtonElement;
     expect(close).not.toBeNull();
@@ -136,14 +136,14 @@ describe('FilePane inside the split view store', () => {
 
   it('leaves the close button out when the pane cannot be closed', () => {
     mock().respond('read_text_file', textRead('hello'));
-    mountPane('/tmp/work/notes.md', { canClose: false });
+    mountPane('/tmp/work/notes.txt', { canClose: false });
     expect(byId('pane-close')).toBeNull();
   });
 
   it('calls onActivate on a pointerdown anywhere in the pane', () => {
     mock().respond('read_text_file', textRead('hello'));
     const onActivate = vi.fn();
-    mountPane('/tmp/work/notes.md', { onActivate });
+    mountPane('/tmp/work/notes.txt', { onActivate });
     flushSync();
     onActivate.mockClear();
 
@@ -609,5 +609,98 @@ describe('FilePane image and video viewers', () => {
     mountPane('/tmp/notes.txt');
     await vi.waitFor(() => expect(textViewer()).not.toBeNull());
     expect(mock().invocations.filter((i) => i.cmd === 'read_text_file')).toHaveLength(1);
+  });
+});
+
+describe('FilePane save context menu', () => {
+  function openMenuOnBody(): void {
+    byId('file-pane-body')!.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 30, clientY: 40 }),
+    );
+    flushSync();
+  }
+
+  function mountWithRead(path: string): void {
+    mock().invocations.length = 0;
+    mock().respond('read_text_file', textRead('hello'));
+    mountPane(path);
+  }
+
+  it('shows the Save item when the content area is right-clicked', async () => {
+    mountWithRead('/tmp/work/notes.txt');
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
+    expect(byId('file-context-menu')).toBeNull();
+
+    openMenuOnBody();
+
+    expect(byId('file-context-menu')).not.toBeNull();
+    const item = byId('file-save-action') as HTMLButtonElement;
+    expect(item).not.toBeNull();
+    expect(item.textContent).toBe('Save...');
+  });
+
+  it('clicking Save opens the dialog with the file name and copies to the chosen destination', async () => {
+    mountWithRead('/tmp/work/notes.txt');
+    mock().respond('pick_save_view_file_path', '/Users/me/Downloads/notes.txt');
+    mock().respond('save_view_file', { savedPath: '/Users/me/Downloads/notes.txt' });
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
+
+    mock().invocations.length = 0;
+    openMenuOnBody();
+    (byId('file-save-action') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(byId('file-save-toast')).not.toBeNull());
+
+    const invocations = mock().invocations;
+    const pick = invocations.find((i) => i.cmd === 'pick_save_view_file_path');
+    expect(pick?.args).toEqual({ defaultName: 'notes.txt' });
+    const save = invocations.find((i) => i.cmd === 'save_view_file');
+    expect(save?.args).toEqual({
+      sourcePath: '/tmp/work/notes.txt',
+      destinationPath: '/Users/me/Downloads/notes.txt',
+    });
+    expect(byId('file-save-toast')?.textContent).toContain('Saved');
+    // The menu closes itself once the flow starts.
+    expect(byId('file-context-menu')).toBeNull();
+  });
+
+  it('cancelling the dialog copies nothing and shows no feedback', async () => {
+    mountWithRead('/tmp/work/notes.txt');
+    mock().respond('pick_save_view_file_path', null);
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
+
+    openMenuOnBody();
+    (byId('file-save-action') as HTMLButtonElement).click();
+    flushSync();
+    await vi.waitFor(() => expect(byId('file-context-menu')).toBeNull());
+
+    expect(mock().invocations.filter((i) => i.cmd === 'save_view_file')).toHaveLength(0);
+    expect(byId('file-save-toast')).toBeNull();
+  });
+
+  it('a failed copy reports feedback and never claims success', async () => {
+    mountWithRead('/tmp/work/notes.txt');
+    mock().respond('pick_save_view_file_path', '/Users/me/Downloads/notes.txt');
+    mock().respond('save_view_file', new Error('not approved for viewing'));
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
+
+    openMenuOnBody();
+    (byId('file-save-action') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(byId('file-save-toast')).not.toBeNull());
+
+    expect(byId('file-save-toast')?.textContent).toContain('Could not save');
+    expect(byId('file-save-toast')?.textContent).not.toContain('Saved');
+  });
+
+  it('closes the menu on a pointerdown outside of it', async () => {
+    mountWithRead('/tmp/work/notes.txt');
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
+
+    openMenuOnBody();
+    expect(byId('file-context-menu')).not.toBeNull();
+
+    document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    flushSync();
+
+    expect(byId('file-context-menu')).toBeNull();
   });
 });
