@@ -2,15 +2,47 @@
  * File pane path helpers and the extension-to-viewer registry: one pure,
  * case-insensitive mapping from a file path to the viewer kind the pane
  * dispatches on. Markdown files get the markdown viewer, common source
- * extensions the code viewer, and everything else (plain text, logs, unknown
- * extensions) the plain text viewer. The backend's binary sniff guards the
- * unknown extensions: a binary answer never reaches the viewer at all.
+ * extensions the code viewer, images the image viewer, videos the video
+ * viewer, and everything else (plain text, logs, unknown extensions) the
+ * plain text viewer. The backend's binary sniff guards the unknown extensions:
+ * a binary answer never reaches a text viewer at all.
+ *
+ * The image and video viewers load their bytes over the `viewfile://` custom
+ * URI scheme instead of the `read_text_file` command (see `viewfileUrl`).
  */
 
 /** The viewer kinds a file pane can dispatch to. */
-export type FileViewer = 'text' | 'code' | 'md';
+export type FileViewer = 'text' | 'code' | 'md' | 'image' | 'video';
 
 const MARKDOWN_EXTENSIONS: ReadonlySet<string> = new Set(['md', 'markdown']);
+
+/**
+ * Extensions the image viewer opens; mirrors the image arm of the `viewfile`
+ * protocol's content-type table (`src-tauri/src/viewfile_protocol.rs`).
+ */
+export const IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'svg',
+  'bmp',
+  'ico',
+  'avif',
+]);
+
+/**
+ * Extensions the video viewer opens; mirrors the video arm of the `viewfile`
+ * protocol's content-type table (`src-tauri/src/viewfile_protocol.rs`).
+ */
+export const VIDEO_EXTENSIONS: ReadonlySet<string> = new Set([
+  'mp4',
+  'webm',
+  'mov',
+  'm4v',
+  'ogv',
+]);
 
 const CODE_EXTENSIONS: ReadonlySet<string> = new Set([
   // JS / TS family
@@ -118,7 +150,54 @@ export function viewerForPath(path: string): FileViewer {
   const ext = extensionOf(path);
   if (MARKDOWN_EXTENSIONS.has(ext)) return 'md';
   if (CODE_EXTENSIONS.has(ext)) return 'code';
+  if (IMAGE_EXTENSIONS.has(ext)) return 'image';
+  if (VIDEO_EXTENSIONS.has(ext)) return 'video';
   return 'text';
+}
+
+/**
+ * Percent-encode one path segment for a URI: the frontend mirror of the Rust
+ * `uri_component` (`src-tauri/src/commands.rs`) that the `viewfile_uri`
+ * builder uses. ASCII letters, digits and `- _ . ! ~ * ' ( )` pass through;
+ * every other byte (including `/`, spaces and all non-ASCII UTF-8 bytes) is
+ * encoded as `%XX` with uppercase hex.
+ */
+export function uriComponent(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let out = '';
+  for (const byte of bytes) {
+    const keep =
+      (byte >= 0x30 && byte <= 0x39) || // 0-9
+      (byte >= 0x41 && byte <= 0x5a) || // A-Z
+      (byte >= 0x61 && byte <= 0x7a) || // a-z
+      byte === 0x2d || // -
+      byte === 0x5f || // _
+      byte === 0x2e || // .
+      byte === 0x21 || // !
+      byte === 0x7e || // ~
+      byte === 0x2a || // *
+      byte === 0x27 || // '
+      byte === 0x28 || // (
+      byte === 0x29; // )
+    if (keep) {
+      out += String.fromCharCode(byte);
+    } else {
+      out += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+    }
+  }
+  return out;
+}
+
+/** Prefix of every `viewfile://` URL; mirrors `VIEWFILE_SCHEME` in Rust. */
+export const VIEWFILE_URL_PREFIX = 'viewfile://localhost/';
+
+/**
+ * The URL the image and video viewers load from: `viewfile://localhost/` plus
+ * the WHOLE path percent-encoded (separators included), the same shape the
+ * Rust `viewfile_uri` builds and the `viewfile` protocol handler decodes.
+ */
+export function viewfileUrl(path: string): string {
+  return `${VIEWFILE_URL_PREFIX}${uriComponent(path)}`;
 }
 
 /**

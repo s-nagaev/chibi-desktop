@@ -251,10 +251,10 @@ describe('FilePane read states', () => {
 
   it('shows the unsupported preview placeholder for a binary answer', async () => {
     mock().respond('read_text_file', { kind: 'binary' });
-    mountPane('/tmp/picture.png');
+    mountPane('/tmp/archive.bin');
     await vi.waitFor(() => expect(byId('file-binary')).not.toBeNull());
     expect(byId('file-binary')?.textContent).toContain('Unsupported preview');
-    expect(byId('file-binary-name')?.textContent).toBe('picture.png');
+    expect(byId('file-binary-name')?.textContent).toBe('archive.bin');
     expect(byId('file-view')).toBeNull();
   });
 
@@ -473,5 +473,121 @@ describe('FilePane code and text viewers', () => {
     await vi.waitFor(() => expect(codeEl()?.textContent).toBe('content of /tmp/second.ts\nmore'));
     expect(wrapToggle()!.getAttribute('aria-pressed')).toBe('false');
     expect(codeBody()!.classList.contains('wrap')).toBe(false);
+  });
+});
+
+describe('FilePane image and video viewers', () => {
+  it('dispatches an image to the image viewer over the viewfile protocol without read_text_file', async () => {
+    mock().invocations.length = 0;
+    mountPane('/tmp/work/photo.png');
+    await vi.waitFor(() => expect(byId('image-viewer')).not.toBeNull());
+
+    expect(mock().invocations.filter((i) => i.cmd === 'read_text_file')).toHaveLength(0);
+    expect(byId('file-view')?.getAttribute('data-viewer')).toBe('image');
+    const img = byId('image-el') as HTMLImageElement;
+    expect(img.tagName).toBe('IMG');
+    expect(img.getAttribute('src')).toBe(
+      'viewfile://localhost/%2Ftmp%2Fwork%2Fphoto.png',
+    );
+    expect(byId('image-name')?.textContent).toBe('photo.png');
+    expect(byId('file-loading')).toBeNull();
+    expect(byId('file-error')).toBeNull();
+  });
+
+  it('dispatches a video to the video viewer over the viewfile protocol without read_text_file', async () => {
+    mock().invocations.length = 0;
+    mountPane('/tmp/work/clip.mp4');
+    await vi.waitFor(() => expect(byId('video-viewer')).not.toBeNull());
+
+    expect(mock().invocations.filter((i) => i.cmd === 'read_text_file')).toHaveLength(0);
+    expect(byId('file-view')?.getAttribute('data-viewer')).toBe('video');
+    const video = byId('video-el') as HTMLVideoElement;
+    expect(video.tagName).toBe('VIDEO');
+    expect(video.getAttribute('src')).toBe(
+      'viewfile://localhost/%2Ftmp%2Fwork%2Fclip.mp4',
+    );
+    expect(video.hasAttribute('controls')).toBe(true);
+    expect(video.getAttribute('preload')).toBe('metadata');
+  });
+
+  it('percent-encodes spaces and non-ASCII characters in the protocol URL', async () => {
+    mountPane('/tmp/my folder/世界 (1).png');
+    await vi.waitFor(() => expect(byId('image-el')).not.toBeNull());
+    expect(byId('image-el')?.getAttribute('src')).toBe(
+      'viewfile://localhost/%2Ftmp%2Fmy%20folder%2F%E4%B8%96%E7%95%8C%20(1).png',
+    );
+  });
+
+  it('shows no wrap toggle for image and video viewers', async () => {
+    mountPane('/tmp/photo.jpg');
+    await vi.waitFor(() => expect(byId('image-viewer')).not.toBeNull());
+    expect(wrapToggle()).toBeNull();
+
+    unmount(instance!);
+    instance = null;
+    mountPane('/tmp/clip.webm');
+    await vi.waitFor(() => expect(byId('video-viewer')).not.toBeNull());
+    expect(wrapToggle()).toBeNull();
+  });
+
+  it('re-reads a media path change from the protocol and never calls read_text_file', async () => {
+    mock().invocations.length = 0;
+    mount(FilePaneHarness, { target: target() });
+    setHarnessPath('/tmp/first.png');
+    flushSync();
+    await vi.waitFor(() =>
+      expect(byId('image-el')?.getAttribute('src')).toBe(
+        'viewfile://localhost/%2Ftmp%2Ffirst.png',
+      ),
+    );
+
+    setHarnessPath('/tmp/second.mp4');
+    flushSync();
+    await vi.waitFor(() =>
+      expect(byId('video-el')?.getAttribute('src')).toBe(
+        'viewfile://localhost/%2Ftmp%2Fsecond.mp4',
+      ),
+    );
+    expect(byId('file-pane-title')?.textContent).toBe('second.mp4');
+    expect(byId('image-viewer')).toBeNull();
+    expect(mock().invocations.filter((i) => i.cmd === 'read_text_file')).toHaveLength(0);
+  });
+
+  it('shows the generic error state when the image fails to load, never a blank pane', async () => {
+    mock().invocations.length = 0;
+    mountPane('/tmp/photo.png');
+    await vi.waitFor(() => expect(byId('image-el')).not.toBeNull());
+
+    byId('image-el')!.dispatchEvent(new Event('error'));
+    flushSync();
+
+    expect(byId('image-error')).not.toBeNull();
+    expect(byId('image-error')?.textContent).toContain('Could not open this file');
+    expect(byId('image-error-name')?.textContent).toBe('photo.png');
+    expect(byId('file-view')?.getAttribute('data-viewer')).toBe('image');
+    expect(mock().invocations.filter((i) => i.cmd === 'read_text_file')).toHaveLength(0);
+  });
+
+  it('shows the generic error state when the video fails to load, never a blank pane', async () => {
+    mock().invocations.length = 0;
+    mountPane('/tmp/clip.mp4');
+    await vi.waitFor(() => expect(byId('video-el')).not.toBeNull());
+
+    byId('video-el')!.dispatchEvent(new Event('error'));
+    flushSync();
+
+    expect(byId('video-error')).not.toBeNull();
+    expect(byId('video-error')?.textContent).toContain('Could not open this file');
+    expect(byId('video-error-name')?.textContent).toBe('clip.mp4');
+    expect(byId('file-view')?.getAttribute('data-viewer')).toBe('video');
+    expect(mock().invocations.filter((i) => i.cmd === 'read_text_file')).toHaveLength(0);
+  });
+
+  it('still reads a text pane sibling through read_text_file', async () => {
+    mock().invocations.length = 0;
+    mock().respond('read_text_file', textRead('plain text'));
+    mountPane('/tmp/notes.txt');
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
+    expect(mock().invocations.filter((i) => i.cmd === 'read_text_file')).toHaveLength(1);
   });
 });

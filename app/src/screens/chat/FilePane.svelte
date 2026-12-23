@@ -11,14 +11,22 @@
    * the pane reads lazily on mount and on path change through the
    * `read_text_file` command (the allowlist-gated backend read; the frontend
    * never touches the filesystem itself).
+   *
+   * Image and video files are the exception: they are never read through
+   * `read_text_file`. The pane hands the `viewfile://` protocol URL to
+   * `ImageViewer` / `VideoViewer`, which load the bytes directly from the
+   * backend's custom URI scheme (`viewfile_protocol.rs`, Range-capable and
+   * gated by the same allowlist).
    */
   import { transport } from '../../transport';
   import { asCmdError } from '../../transport/types';
   import { formatBytes } from './attachments';
   import CodeViewer from './CodeViewer.svelte';
+  import ImageViewer from './ImageViewer.svelte';
   import MarkdownViewer from './MarkdownViewer.svelte';
   import TextViewer from './TextViewer.svelte';
-  import { fileNameOf, parentDirectoryOf, viewerForPath } from './fileViewers';
+  import VideoViewer from './VideoViewer.svelte';
+  import { fileNameOf, parentDirectoryOf, viewerForPath, viewfileUrl } from './fileViewers';
   import { splitView } from './splitView.svelte';
   import type { FilePaneView } from './splitView.svelte';
 
@@ -55,6 +63,7 @@
     | { status: 'loading' }
     | { status: 'error'; reason: string }
     | { status: 'binary' }
+    | { status: 'media' }
     | { status: 'text'; content: string; truncated: boolean; size: number };
 
   let loadState = $state<PaneLoadState>({ status: 'loading' });
@@ -92,8 +101,23 @@
     return { status: 'error', reason: 'Unexpected answer while reading the file.' };
   }
 
+  /**
+   * Whether the path is served by the `viewfile://` protocol (image or video)
+   * instead of the text read command.
+   */
+  function isProtocolViewer(path: string): boolean {
+    const kind = viewerForPath(path);
+    return kind === 'image' || kind === 'video';
+  }
+
   async function load(path: string): Promise<void> {
     const seq = ++requestSeq;
+    // Image and video bytes come from the `viewfile://` protocol directly:
+    // never ask `read_text_file` for them (it would refuse the binary body).
+    if (isProtocolViewer(path)) {
+      loadState = { status: 'media' };
+      return;
+    }
     loadState = { status: 'loading' };
     try {
       const answer: unknown = await transport.invoke('read_text_file', { path });
@@ -132,6 +156,8 @@
   const size = $derived(loadState.status === 'text' ? loadState.size : 0);
   const errorReason = $derived(loadState.status === 'error' ? loadState.reason : '');
   const viewer = $derived(viewerForPath(pane.path));
+  /** The `viewfile://` URL the image/video viewers load from. */
+  const mediaUrl = $derived(viewfileUrl(pane.path));
   /** Whether the wrap toggle applies to the current viewer (code and text only). */
   const hasWrap = $derived(viewer === 'code' || viewer === 'text');
   const wrapOn = $derived(viewer === 'code' ? codeWrap : textWrap);
@@ -240,6 +266,14 @@
           <p class="file-state-title">Unsupported preview</p>
           <p class="file-state-detail" data-testid="file-binary-name">{title}</p>
           <p class="file-state-hint">Binary files (including audio) are not previewed in a text pane.</p>
+        </div>
+      {:else if status === 'media'}
+        <div class="file-view media" data-testid="file-view" data-viewer={viewer}>
+          {#if viewer === 'image'}
+            <ImageViewer url={mediaUrl} name={title} />
+          {:else if viewer === 'video'}
+            <VideoViewer url={mediaUrl} name={title} />
+          {/if}
         </div>
       {:else}
         {#if truncated}
@@ -432,6 +466,15 @@
   /* ---- viewer body ---- */
 
   .file-view {
+    min-height: 0;
+  }
+
+  /* Image and video viewers fill the pane body: the stage owns its own
+     scroller and fits the media to the available height. */
+  .file-view.media {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
     min-height: 0;
   }
 
