@@ -518,6 +518,17 @@ describe('FilePane image and video viewers', () => {
     expect(video.hasAttribute('controls')).toBe(true);
     expect(video.getAttribute('preload')).toBe('metadata');
   });
+  it('dispatches a pdf to the pdf viewer over the viewfile protocol without read_text_file', async () => {
+    mock().invocations.length = 0;
+    mountPane('/tmp/work/report.pdf');
+    await vi.waitFor(() => expect(byId('pdf-viewer')).not.toBeNull());
+
+    expect(mock().invocations.filter((i) => i.cmd === 'read_text_file')).toHaveLength(0);
+    expect(byId('file-view')?.getAttribute('data-viewer')).toBe('pdf');
+    expect(byId('pdf-viewer')).not.toBeNull();
+    expect(byId('file-pane-title')?.textContent).toBe('report.pdf');
+  });
+
 
   it('percent-encodes spaces and non-ASCII characters in the protocol URL', async () => {
     mountPane('/tmp/my folder/世界 (1).png');

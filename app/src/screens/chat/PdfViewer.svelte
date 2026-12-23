@@ -158,7 +158,11 @@
       rerenderVisible();
     } catch {
       if (seq !== loadSeq) return;
+      // A failure after the document landed (for example `getPage` throwing)
+      // must still release it, or the proxy leaks until the next teardown.
+      const failed = doc;
       doc = null;
+      if (failed !== null) void failed.destroy();
       status = 'error';
     }
   }
@@ -209,6 +213,15 @@
     }
   }
 
+  /** A rejected render task is an error unless the render was cancelled. */
+  function isCancelledRender(err: unknown): boolean {
+    if ((err as { name?: string } | null)?.name === 'RenderingCancelledException') {
+      return true;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return message.includes('cancel');
+  }
+
   function queueRender(page: number): void {
     if (doc === null || status !== 'loaded') return;
     if (renderedPages.has(page)) return;
@@ -237,8 +250,12 @@
       const task = pdfPage.render({ canvasContext: ctx, viewport });
       renderTasks.set(page, task);
       await task.promise;
-    } catch {
+    } catch (err) {
       // A cancelled render task rejects; that is not an error to surface.
+      // Any other failure un-marks the page so a later re-render pass (a zoom
+      // change or a renewed intersection) can retry it instead of leaving a
+      // permanently blank canvas behind a "rendered" mark.
+      if (!isCancelledRender(err)) renderedPages.delete(page);
     } finally {
       if (gen === renderGen) renderTasks.delete(page);
     }
