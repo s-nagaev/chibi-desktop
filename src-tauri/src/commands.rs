@@ -629,6 +629,21 @@ impl AppState {
         allow_view_path(&mut allowlist, path)
     }
 
+    /// The allowlist gate for one file-pane request: re-canonicalize the
+    /// incoming path and require membership in the approved set. A path that
+    /// vanished is `not_found`; a path that now resolves elsewhere (a swapped
+    /// symlink) or was never approved is `invalid_value`. The canonical form is
+    /// what the caller reads or serves. Both `read_text_file` and the
+    /// `viewfile://` protocol go through this method, so the allowlist never
+    /// leaves this type.
+    pub(crate) fn resolve_view_file(&self, path: &Path) -> Result<PathBuf, CmdError> {
+        let allowlist = self
+            .view_files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        canonical_allowed_path(&allowlist, path)
+    }
+
     /// Read one approved file for a text viewer. The incoming path is
     /// re-canonicalized at read time and must still be in the allowlist: a
     /// symlink swapped in after approval resolves to its unapproved target
@@ -638,11 +653,8 @@ impl AppState {
         path: &Path,
         max_bytes: Option<u32>,
     ) -> Result<ViewFileRead, CmdError> {
-        let allowlist = self
-            .view_files
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        read_view_file(&allowlist, path, max_bytes)
+        let canonical = self.resolve_view_file(path)?;
+        read_canonical_view_file(&canonical, max_bytes)
     }
 
     /// Clone a source thread's backend history into a fresh thread: the
@@ -1332,7 +1344,7 @@ pub async fn pick_save_path(
 /// `encodeURIComponent`-equivalent byte encoding, so the asset URI the shell
 /// builds is exactly the one the webview's `convertFileSrc` would build
 /// (everything outside the unreserved-plus-sub-delims set is percent-escaped).
-fn uri_component(path: &str) -> String {
+pub(crate) fn uri_component(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {
         let keep = byte.is_ascii_alphanumeric()
@@ -1468,18 +1480,31 @@ fn utf8_floor(bytes: &[u8], cap: usize) -> usize {
     cut
 }
 
-/// The pure read behind `read_text_file`: allowlist gate, binary sniff (a NUL
-/// in the first 8 KB), capped head read with a UTF-8-boundary cut, and the
-/// full size plus mtime. `max_bytes` is clamped to [`VIEW_MAX_BYTES`].
+/// The pure read behind `read_text_file`: allowlist gate, then the canonical
+/// read. Kept for tests of the allowlist gate and the read together; the
+/// `AppState` method composes [`AppState::resolve_view_file`] with
+/// [`read_canonical_view_file`].
+#[cfg(test)]
 pub(crate) fn read_view_file(
     allowlist: &HashSet<PathBuf>,
     path: &Path,
     max_bytes: Option<u32>,
 ) -> Result<ViewFileRead, CmdError> {
+    let canonical = canonical_allowed_path(allowlist, path)?;
+    read_canonical_view_file(&canonical, max_bytes)
+}
+
+/// The pure read behind `read_text_file` once the allowlist gate has resolved
+/// the canonical path: binary sniff (a NUL in the first 8 KB), capped head
+/// read with a UTF-8-boundary cut, and the full size plus mtime. `max_bytes`
+/// is clamped to [`VIEW_MAX_BYTES`].
+pub(crate) fn read_canonical_view_file(
+    canonical: &Path,
+    max_bytes: Option<u32>,
+) -> Result<ViewFileRead, CmdError> {
     use std::io::Read;
 
-    let canonical = canonical_allowed_path(allowlist, path)?;
-    let metadata = std::fs::metadata(&canonical)
+    let metadata = std::fs::metadata(canonical)
         .map_err(|e| CmdError::new(codes::NOT_FOUND, format!("file not found: {e}")))?;
     if !metadata.is_file() {
         return Err(CmdError::new(
@@ -1497,7 +1522,7 @@ pub(crate) fn read_view_file(
     let cap = max_bytes
         .unwrap_or(DEFAULT_VIEW_MAX_BYTES)
         .min(VIEW_MAX_BYTES) as usize;
-    let mut file = std::fs::File::open(&canonical)
+    let mut file = std::fs::File::open(canonical)
         .map_err(|e| CmdError::new(codes::IO, format!("open failed: {e}")))?;
 
     // The sniff window is always the first 8 KB (or the whole file if

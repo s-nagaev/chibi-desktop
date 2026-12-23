@@ -23,6 +23,7 @@ pub mod collection_store;
 pub mod commands;
 pub mod install;
 pub mod thread_store;
+pub mod viewfile_protocol;
 pub mod voice_capture;
 pub mod voice_transcribe;
 
@@ -94,6 +95,14 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // The `viewfile://` scheme serves allowlisted file-pane media (image,
+        // video, PDF) with HTTP Range support. The handler looks up `AppState`
+        // per request: the state is managed later in `.setup()`, after this
+        // builder chain.
+        .register_asynchronous_uri_scheme_protocol(
+            viewfile_protocol::VIEWFILE_SCHEME,
+            viewfile_protocol::handle,
+        )
         .setup(move |app| {
             let data_dir = backend_store::resolve_root();
             // The backend hardcodes `~/chibi-bot/settings`; when the home
