@@ -657,6 +657,65 @@ impl AppState {
         read_canonical_view_file(&canonical, max_bytes)
     }
 
+    /// The destination check behind `save_view_file`: refuse a copy whose
+    /// destination resolves to the same file as the approved source (a save
+    /// over itself is a no-op at best and truncates the file at worst) or
+    /// onto a directory.
+    pub(crate) fn resolve_save_destination(
+        source: &Path,
+        destination: &Path,
+    ) -> Result<PathBuf, CmdError> {
+        if destination.is_dir() {
+            return Err(CmdError::new(
+                codes::INVALID_VALUE,
+                "destination is a directory, not a file path",
+            ));
+        }
+        // The destination usually does not exist yet, so it is also compared
+        // through its canonicalized parent (which resolves any symlinked
+        // folder) against the canonical source.
+        let canonical_source = source
+            .canonicalize()
+            .map_err(|e| CmdError::new(codes::NOT_FOUND, format!("file not found: {e}")))?;
+        let same = match destination.canonicalize() {
+            Ok(canonical_destination) => canonical_destination == canonical_source,
+            Err(_) => match (destination.parent(), destination.file_name()) {
+                (Some(parent), Some(name)) => parent
+                    .canonicalize()
+                    .map(|canonical_parent| canonical_parent.join(name) == canonical_source)
+                    .unwrap_or(false),
+                _ => false,
+            },
+        };
+        if same {
+            return Err(CmdError::new(
+                codes::INVALID_VALUE,
+                "source and destination are the same file",
+            ));
+        }
+        Ok(destination.to_path_buf())
+    }
+
+    /// Copy one approved file-pane file to a user-chosen destination. The
+    /// source passes the same allowlist gate as `read_text_file` and the
+    /// `viewfile://` protocol (`resolve_view_file`), so an unapproved path
+    /// is refused with `invalid_value` and a vanished one with `not_found`.
+    /// The destination is never allowlisted: the user picked it in the save
+    /// dialog, and copying to a file the user chose is the point of the
+    /// action.
+    pub async fn save_view_file(
+        &self,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<DownloadedAttachment, CmdError> {
+        let canonical_source = self.resolve_view_file(source)?;
+        let destination = Self::resolve_save_destination(&canonical_source, destination)?;
+        let saved = copy_file(&canonical_source, &destination, "file", "save").await?;
+        Ok(DownloadedAttachment {
+            saved_path: saved.display().to_string(),
+        })
+    }
+
     /// Clone a source thread's backend history into a fresh thread: the
     /// backend's `/new_thread_with_current_context` hidden command, sent as an
     /// ordinary request on the destination thread's identity. The bridge
@@ -1258,28 +1317,42 @@ pub(crate) async fn copy_attachment(
     source: &Path,
     destination: &Path,
 ) -> Result<DownloadedAttachment, CmdError> {
+    let saved = copy_file(source, destination, "attachment", "download").await?;
+    Ok(DownloadedAttachment {
+        saved_path: saved.display().to_string(),
+    })
+}
+
+/// Copy one regular file to a destination path, creating its parent
+/// directories first. Shared by `download_attachment` (the attachment save
+/// flow, `subject` = "attachment", `verb` = "download") and `save_view_file`
+/// (the file pane's Save action); the callers own the source validation.
+/// Filesystem work stays off the async executor (the shell runs tokio).
+/// Answers the destination path as given.
+pub(crate) async fn copy_file(
+    source: &Path,
+    destination: &Path,
+    subject: &str,
+    verb: &str,
+) -> Result<PathBuf, CmdError> {
     if !source.is_file() {
         return Err(CmdError::new(
             codes::INVALID_VALUE,
-            "attachment source is not a regular file",
+            format!("{subject} source is not a regular file"),
         ));
     }
     let destination = destination.to_path_buf();
     let source = source.to_path_buf();
-    // Filesystem work stays off the async executor (the shell runs tokio).
-    let saved = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(source, &destination)?;
+        std::fs::copy(&source, &destination)?;
         Ok(destination)
     })
     .await
-    .map_err(|e| CmdError::new(codes::FAILED, format!("download task failed: {e}")))?
-    .map_err(|e| CmdError::new(codes::IO, format!("download failed: {e}")))?;
-    Ok(DownloadedAttachment {
-        saved_path: saved.display().to_string(),
-    })
+    .map_err(|e| CmdError::new(codes::FAILED, format!("{verb} task failed: {e}")))?
+    .map_err(|e| CmdError::new(codes::IO, format!("{verb} failed: {e}")))
 }
 
 /// Native file picker for the composer's upload affordance: `invoke(
@@ -1339,6 +1412,61 @@ pub async fn pick_save_path(
     });
     rx.await
         .map_err(|_| CmdError::new(codes::FAILED, "save picker was dropped"))
+}
+
+/// Native save-file picker for a file pane: `invoke(
+/// "pick_save_view_file_path", { name })` opens the platform save dialog
+/// pre-named with the file's base name and defaulting to the user's
+/// Downloads directory, and answers the chosen absolute destination (the
+/// caller then copies the bytes with `save_view_file`). Cancel answers
+/// `null`, never an error.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn pick_save_view_file_path(
+    app: tauri::AppHandle,
+    name: String,
+) -> Result<Option<String>, CmdError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("Save file")
+        .set_file_name(name);
+    if let Some(dir) = default_save_directory() {
+        builder = builder.set_directory(dir);
+    }
+    builder.save_file(move |file| {
+        let _ = tx.send(file.map(|picked| picked.to_string()));
+    });
+    rx.await
+        .map_err(|_| CmdError::new(codes::FAILED, "save picker was dropped"))
+}
+
+/// The fallback chain behind the file pane's Save dialog default directory:
+/// the platform Downloads directory, then `<home>/Downloads`, then the home
+/// directory itself. `None` only when none of them can be resolved, in which
+/// case the dialog keeps its own default.
+pub(crate) fn save_directory_from(
+    downloads: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(downloads) = downloads {
+        return Some(downloads);
+    }
+    let home = home?;
+    let fallback = home.join("Downloads");
+    if fallback.is_dir() {
+        Some(fallback)
+    } else {
+        Some(home)
+    }
+}
+
+/// The directory the file pane's Save dialog starts in (see
+/// [`save_directory_from`] for the chain).
+pub(crate) fn default_save_directory() -> Option<PathBuf> {
+    save_directory_from(dirs::download_dir(), dirs::home_dir())
 }
 
 /// `encodeURIComponent`-equivalent byte encoding, so the asset URI the shell
@@ -1630,6 +1758,23 @@ pub async fn read_text_file(
     })
     .await
     .map_err(|e| CmdError::new(codes::FAILED, format!("read task failed: {e}")))?
+}
+
+/// Save one approved file-pane file to a user-chosen destination (the
+/// file pane's right-click "Save..." action). The source must still be in
+/// the view allowlist (`resolve_view_file`, the same gate as
+/// `read_text_file` and `viewfile://`); the destination comes from the
+/// native save dialog (`pick_save_view_file_path`) and may not resolve to
+/// the same file as the source. Answers the saved path.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn save_view_file(
+    state: State<'_, AppState>,
+    source_path: String,
+    destination_path: String,
+) -> Result<DownloadedAttachment, CmdError> {
+    state
+        .save_view_file(Path::new(&source_path), Path::new(&destination_path))
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -3172,5 +3317,143 @@ mod tests {
             .unwrap_err();
         assert_eq!(missing.code, codes::NOT_FOUND);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `save_view_file` copies an allowlisted file to a destination (creating
+    /// its parent directories), answers the saved path and leaves the source
+    /// untouched.
+    #[tokio::test]
+    async fn save_view_file_copies_an_allowlisted_file() {
+        let (state, root) = test_state("save-ok").await;
+        let file = root.join("source").join("notes.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "# saved notes").unwrap();
+        state.approve_view_file(&file).expect("approved");
+
+        let destination = root.join("exports").join("nested").join("notes.md");
+        let saved = state
+            .save_view_file(&file, &destination)
+            .await
+            .expect("save succeeds");
+        assert_eq!(saved.saved_path, destination.display().to_string());
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "# saved notes"
+        );
+        assert!(file.is_file(), "the source stays in place");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The source must pass the same view allowlist as `read_text_file`: an
+    /// unapproved path is refused and nothing is written.
+    #[tokio::test]
+    async fn save_view_file_rejects_a_non_allowlisted_source() {
+        let (state, root) = test_state("save-denied").await;
+        let secret = root.join("secret.txt");
+        std::fs::write(&secret, "do not copy").unwrap();
+        let destination = root.join("leak.txt");
+
+        let err = state
+            .save_view_file(&secret, &destination)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(
+            err.message.contains("not approved for viewing"),
+            "message names the gate: {}",
+            err.message
+        );
+        assert!(!destination.exists(), "nothing is copied on refusal");
+
+        let missing = state
+            .save_view_file(&root.join("gone.txt"), &destination)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, codes::NOT_FOUND);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Saving an approved file over itself is refused with `invalid_value`,
+    /// whether the destination is the literal path, the canonical path or a
+    /// not-yet-existing name inside a symlinked parent directory that resolves
+    /// to the source's directory.
+    #[tokio::test]
+    async fn save_view_file_rejects_the_same_source_and_destination() {
+        let (state, root) = test_state("save-same").await;
+        let file = root.join("notes.md");
+        std::fs::write(&file, "content").unwrap();
+        state.approve_view_file(&file).expect("approved");
+
+        let err = state.save_view_file(&file, &file).await.unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(err.message.contains("same file"), "{}", err.message);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
+
+        let canonical = file.canonicalize().unwrap();
+        let err = state.save_view_file(&file, &canonical).await.unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
+
+        // A destination that does not exist yet but whose parent directory is
+        // a symlink to the source's directory resolves to the same file.
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            let err = state
+                .save_view_file(&file, &link.join("notes.md"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, codes::INVALID_VALUE);
+            assert!(err.message.contains("same file"), "{}", err.message);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A destination that is an existing directory is refused instead of
+    /// copying into it (the destination is a file path, not a folder).
+    #[tokio::test]
+    async fn save_view_file_rejects_a_directory_destination() {
+        let (state, root) = test_state("save-dir").await;
+        let file = root.join("notes.md");
+        std::fs::write(&file, "content").unwrap();
+        state.approve_view_file(&file).expect("approved");
+        let folder = root.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let err = state.save_view_file(&file, &folder).await.unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(err.message.contains("directory"), "{}", err.message);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The Save dialog's starting directory chain: the platform Downloads
+    /// directory wins, then `<home>/Downloads` when it exists, then the home
+    /// directory itself; nothing only when both are unknown.
+    #[test]
+    fn save_directory_prefers_downloads_then_home() {
+        let downloads = Some(PathBuf::from("/platform/Downloads"));
+        let home = Some(PathBuf::from("/home/user"));
+        assert_eq!(
+            save_directory_from(downloads.clone(), home.clone()),
+            downloads
+        );
+
+        let root = std::env::temp_dir().join(format!("chibi-save-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("Downloads")).unwrap();
+        assert_eq!(
+            save_directory_from(None, Some(root.clone())),
+            Some(root.join("Downloads"))
+        );
+
+        std::fs::remove_dir_all(root.join("Downloads")).unwrap();
+        assert_eq!(
+            save_directory_from(None, Some(root.clone())),
+            Some(root.clone()),
+            "no Downloads folder falls back to home"
+        );
+        assert_eq!(save_directory_from(None, None), None);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

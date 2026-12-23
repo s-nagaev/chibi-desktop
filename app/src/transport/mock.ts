@@ -30,6 +30,13 @@ export class MockTransport implements ChibiTransport {
       'read_text_file',
       () => ({ kind: 'text', content: '', truncated: false, size: 0, mtime: null }),
     ],
+    ['pick_save_view_file_path', () => null],
+    [
+      'save_view_file',
+      (args) => ({
+        savedPath: (args as { destinationPath?: string } | undefined)?.destinationPath ?? '',
+      }),
+    ],
   ]);
   /** Queue of pending events drained by `pumpEvents` (or auto-pumped). */
   private queue: { event: BackendEventName; payload: unknown; delayMs: number }[] = [];

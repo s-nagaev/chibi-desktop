@@ -190,6 +190,8 @@ pub fn run() {
             commands::pick_view_files,
             commands::approve_view_file,
             commands::read_text_file,
+            commands::pick_save_view_file_path,
+            commands::save_view_file,
             commands::app_version,
         ])
         // Section 5.3: closing the window takes the same graceful path as the

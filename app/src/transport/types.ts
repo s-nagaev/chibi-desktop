@@ -847,6 +847,22 @@ export interface CommandMap {
    * placeholder.
    */
   read_text_file: [{ path: string; maxBytes?: number | null }, ViewFileRead];
+  /**
+   * Native save-file picker for a file pane: opens the platform save dialog
+   * pre-named with the file's base name and defaulting to the user's
+   * Downloads directory. Cancel answers `null`, never an error.
+   */
+  pick_save_view_file_path: [{ name: string }, string | null];
+  /**
+   * Copy one approved file-pane file to a user-chosen destination. The
+   * source is validated against the view allowlist (an unapproved path fails
+   * with `invalid_value`, the same file as both source and destination too);
+   * the answer names the saved path.
+   */
+  save_view_file: [
+    { sourcePath: string; destinationPath: string },
+    { savedPath: string },
+  ];
   shutdown_backend: [undefined, void];
   reconnect: [undefined, void];
   get_connection_state: [undefined, ConnectionEvent];

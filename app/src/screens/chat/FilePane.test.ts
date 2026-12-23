@@ -611,3 +611,172 @@ describe('FilePane image and video viewers', () => {
     expect(mock().invocations.filter((i) => i.cmd === 'read_text_file')).toHaveLength(1);
   });
 });
+
+describe('FilePane file context menu (Save...)', () => {
+  function openMenu(el: Element): void {
+    el.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }),
+    );
+    flushSync();
+  }
+
+  function saveAction(): HTMLButtonElement | null {
+    return byId('file-save-action') as HTMLButtonElement | null;
+  }
+
+  function saveToast(): HTMLElement | null {
+    return byId('file-save-toast');
+  }
+
+  function commandsRun(): string[] {
+    return mock()
+      .invocations.filter(
+        (i) => i.cmd === 'pick_save_view_file_path' || i.cmd === 'save_view_file',
+      )
+      .map((i) => i.cmd);
+  }
+
+  async function mountTextPane(path = '/tmp/work/notes.txt'): Promise<void> {
+    mock().respond('read_text_file', textRead('hello'));
+    mountPane(path);
+    await vi.waitFor(() => expect(textViewer()).not.toBeNull());
+  }
+
+  it('shows a Save... item when the content area is right-clicked', async () => {
+    await mountTextPane();
+    expect(byId('file-context-menu')).toBeNull();
+
+    openMenu(byId('file-pane-body')!);
+    const menu = byId('file-context-menu');
+    expect(menu).not.toBeNull();
+    expect(menu!.getAttribute('role')).toBe('menu');
+    expect(saveAction()?.textContent?.trim()).toBe('Save...');
+    expect(saveAction()?.getAttribute('role')).toBe('menuitem');
+  });
+
+  it('also opens the menu on a right-click over the pane header', async () => {
+    await mountTextPane();
+    openMenu(byId('file-pane-title')!);
+    expect(saveAction()).not.toBeNull();
+  });
+
+  it('offers the save action on a media (image) pane body too', async () => {
+    mountPane('/tmp/work/photo.png');
+    await vi.waitFor(() => expect(byId('image-viewer')).not.toBeNull());
+    openMenu(byId('image-viewer')!);
+    expect(saveAction()).not.toBeNull();
+  });
+
+  it('asks for a destination with the file name, then copies through save_view_file', async () => {
+    mock().respond('pick_save_view_file_path', '/Users/me/Downloads/notes.txt');
+    mock().respond('save_view_file', { savedPath: '/Users/me/Downloads/notes.txt' });
+    await mountTextPane();
+
+    openMenu(byId('file-pane-body')!);
+    mock().invocations.length = 0;
+    saveAction()!.click();
+    flushSync();
+
+    await vi.waitFor(() => expect(saveToast()).not.toBeNull());
+    expect(commandsRun()).toEqual(['pick_save_view_file_path', 'save_view_file']);
+    expect(mock().invocations.filter((i) => i.cmd === 'pick_save_view_file_path')).toEqual([
+      { cmd: 'pick_save_view_file_path', args: { name: 'notes.txt' } },
+    ]);
+    expect(mock().invocations.filter((i) => i.cmd === 'save_view_file')).toEqual([
+      {
+        cmd: 'save_view_file',
+        args: {
+          sourcePath: '/tmp/work/notes.txt',
+          destinationPath: '/Users/me/Downloads/notes.txt',
+        },
+      },
+    ]);
+    expect(saveToast()?.textContent).toContain('Saved to /Users/me/Downloads/notes.txt');
+    expect(byId('file-context-menu')).toBeNull();
+  });
+
+  it('copies nothing and shows no feedback when the dialog is cancelled', async () => {
+    mock().respond('pick_save_view_file_path', null);
+    await mountTextPane();
+
+    openMenu(byId('file-pane-body')!);
+    mock().invocations.length = 0;
+    saveAction()!.click();
+    flushSync();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    expect(commandsRun()).toEqual(['pick_save_view_file_path']);
+    expect(saveToast()).toBeNull();
+  });
+
+  it('shows the backend failure message when the copy fails', async () => {
+    mock().respond('pick_save_view_file_path', '/tmp/out/notes.md');
+    mock().respondWith('save_view_file', () => {
+      throw { code: 'invalid_value', message: 'source and destination are the same file' };
+    });
+    await mountTextPane();
+
+    openMenu(byId('file-pane-body')!);
+    saveAction()!.click();
+    flushSync();
+
+    await vi.waitFor(() => expect(saveToast()).not.toBeNull());
+    expect(saveToast()?.textContent).toContain(
+      'Could not save the file: source and destination are the same file',
+    );
+    expect(saveToast()?.classList.contains('toast-error')).toBe(true);
+  });
+
+  it('shows feedback when the save dialog command fails', async () => {
+    mock().respond('pick_save_view_file_path', new Error('save picker was dropped'));
+    await mountTextPane();
+
+    openMenu(byId('file-pane-body')!);
+    mock().invocations.length = 0;
+    saveAction()!.click();
+    flushSync();
+
+    await vi.waitFor(() => expect(saveToast()).not.toBeNull());
+    expect(saveToast()?.textContent).toContain('Could not save the file: save picker was dropped');
+    expect(commandsRun()).toEqual(['pick_save_view_file_path']);
+  });
+
+  it('closes the menu on Escape and on an outside pointerdown', async () => {
+    await mountTextPane();
+
+    openMenu(byId('file-pane-body')!);
+    expect(byId('file-context-menu')).not.toBeNull();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    flushSync();
+    expect(byId('file-context-menu')).toBeNull();
+
+    openMenu(byId('file-pane-body')!);
+    expect(byId('file-context-menu')).not.toBeNull();
+    document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    flushSync();
+    expect(byId('file-context-menu')).toBeNull();
+  });
+
+  it('auto-dismisses the save toast after a few seconds', async () => {
+    mock().respond('pick_save_view_file_path', '/tmp/out/notes.md');
+    mock().respond('save_view_file', { savedPath: '/tmp/out/notes.md' });
+    await mountTextPane();
+
+    vi.useFakeTimers();
+    try {
+      openMenu(byId('file-pane-body')!);
+      saveAction()!.click();
+      flushSync();
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+      flushSync();
+      expect(saveToast()).not.toBeNull();
+
+      vi.advanceTimersByTime(4000);
+      flushSync();
+      expect(saveToast()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -271,4 +271,21 @@ describe('file pane view command types', () => {
     expect(text.kind === 'text' ? text.content : '').toBe('# Notes');
     expect(binary.kind === 'binary' ? 'binary' : '').toBe('binary');
   });
+
+  it('carries the file pane save commands', () => {
+    const pickArgs: CommandMap['pick_save_view_file_path'][0] = { name: 'notes.md' };
+    const saveArgs: CommandMap['save_view_file'][0] = {
+      sourcePath: '/tmp/notes.md',
+      destinationPath: '/Users/me/Downloads/notes.md',
+    };
+    expect(pickArgs.name).toBe('notes.md');
+    expect(saveArgs.destinationPath).toContain('Downloads');
+
+    const cancelled: CommandMap['pick_save_view_file_path'][1] = null;
+    const picked: CommandMap['pick_save_view_file_path'][1] = '/Users/me/Downloads/notes.md';
+    const saved: CommandMap['save_view_file'][1] = { savedPath: '/Users/me/Downloads/notes.md' };
+    expect(cancelled).toBeNull();
+    expect(picked).toContain('notes.md');
+    expect(saved.savedPath).toContain('notes.md');
+  });
 });
