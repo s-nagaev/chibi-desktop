@@ -57,7 +57,55 @@ function makeCanvas(dataUrl = 'data:image/jpeg;base64,FRAME'): FakeCanvas {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
+
+interface PresentedFrameStub {
+  /** Presents the registered frame callbacks (what the browser would do). */
+  present: () => void;
+  /** Handles `requestVideoFrameCallback` handed out so far. */
+  handles: number[];
+  /** Handles torn down through `cancelVideoFrameCallback`. */
+  cancelled: number[];
+}
+
+/** Stubs the presented-frame callbacks on one video element. */
+function stubPresentedFrame(video: HTMLVideoElement): PresentedFrameStub {
+  const pending = new Map<number, VideoFrameRequestCallback>();
+  const handles: number[] = [];
+  const cancelled: number[] = [];
+  let nextHandle = 0;
+  Object.defineProperty(video, 'requestVideoFrameCallback', {
+    value: (callback: VideoFrameRequestCallback): number => {
+      nextHandle += 1;
+      pending.set(nextHandle, callback);
+      handles.push(nextHandle);
+      return nextHandle;
+    },
+    configurable: true,
+  });
+  Object.defineProperty(video, 'cancelVideoFrameCallback', {
+    value: (handle: number): void => {
+      pending.delete(handle);
+      cancelled.push(handle);
+    },
+    configurable: true,
+  });
+  return {
+    present: () => {
+      for (const callback of [...pending.values()]) {
+        callback(0, {} as unknown as VideoFrameCallbackMetadata);
+      }
+      pending.clear();
+    },
+    handles,
+    cancelled,
+  };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+}
 
 describe('resolveFrameTime', () => {
   it('uses the requested second when the video is longer', () => {
@@ -261,5 +309,111 @@ describe('captureVideoFrame', () => {
     expect(video.getAttribute('src')).toBe('viewfile://localhost/%2Ftmp%2Fclip.mp4');
     expect(video.paused).toBe(true);
     expect(video.currentTime).toBe(10);
+  });
+
+  it('draws only after requestVideoFrameCallback reports a presented frame', async () => {
+    const video = makeVideo();
+    const frames = stubPresentedFrame(video);
+    const fake = makeCanvas();
+    const pending = captureVideoFrame(video, 10, { canvasFactory: () => fake.canvas });
+    video.dispatchEvent(new Event('seeked'));
+    await flushMicrotasks();
+
+    // The wait is registered, but the canvas stays untouched until the frame
+    // is actually presented: drawing here would read an undecoded buffer.
+    expect(frames.handles).toEqual([1]);
+    expect(fake.drawImage).not.toHaveBeenCalled();
+
+    frames.present();
+    const result = await pending;
+    expect(result).toEqual({ ok: true, dataUrl: 'data:image/jpeg;base64,FRAME' });
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+  });
+
+  it('falls back to two animation frames when requestVideoFrameCallback is unavailable', async () => {
+    const ticks: FrameRequestCallback[] = [];
+    const raf = vi.fn((callback: FrameRequestCallback) => {
+      ticks.push(callback);
+      return ticks.length;
+    });
+    vi.stubGlobal('requestAnimationFrame', raf);
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    const video = makeVideo();
+    const fake = makeCanvas();
+    const pending = captureVideoFrame(video, 10, { canvasFactory: () => fake.canvas });
+    video.dispatchEvent(new Event('seeked'));
+    await flushMicrotasks();
+    expect(fake.drawImage).not.toHaveBeenCalled();
+    expect(raf).toHaveBeenCalledTimes(1);
+
+    ticks[0](0);
+    // The first tick runs before the paint, the second only after one.
+    expect(raf).toHaveBeenCalledTimes(2);
+    expect(fake.drawImage).not.toHaveBeenCalled();
+
+    ticks[1](16);
+    const result = await pending;
+    expect(result.ok).toBe(true);
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+  });
+
+  it('aborts the presented-frame wait and cancels the registered callback', async () => {
+    const video = makeVideo();
+    const frames = stubPresentedFrame(video);
+    const controller = new AbortController();
+    const fake = makeCanvas();
+    const pending = captureVideoFrame(video, 10, {
+      canvasFactory: () => fake.canvas,
+      signal: controller.signal,
+    });
+    video.dispatchEvent(new Event('seeked'));
+    await flushMicrotasks();
+    expect(frames.handles).toEqual([1]);
+
+    controller.abort();
+    const result = await pending;
+    expect(result).toEqual({ ok: false, aborted: true, error: null });
+    expect(fake.drawImage).not.toHaveBeenCalled();
+    expect(frames.cancelled).toEqual([1]);
+  });
+
+  it('times out when the presented frame never arrives', async () => {
+    vi.useFakeTimers();
+    const video = makeVideo();
+    stubPresentedFrame(video);
+    const pending = captureVideoFrame(video, 10, {
+      canvasFactory: () => makeCanvas().canvas,
+      timeoutMs: 50,
+    });
+    video.dispatchEvent(new Event('seeked'));
+    await vi.advanceTimersByTimeAsync(60);
+    const result = await pending;
+    expect(result).toEqual({ ok: false, aborted: false, error: FRAME_ERRORS.timeout });
+  });
+
+  it('resolves at once when no animation frames are available', async () => {
+    vi.stubGlobal('requestAnimationFrame', undefined);
+    const video = makeVideo();
+    const fake = makeCanvas();
+    const pending = captureVideoFrame(video, 10, { canvasFactory: () => fake.canvas });
+    video.dispatchEvent(new Event('seeked'));
+    const result = await pending;
+    expect(result.ok).toBe(true);
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+  });
+
+  it('skips the animation-frame wait while the document is hidden', async () => {
+    const video = makeVideo();
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    try {
+      const fake = makeCanvas();
+      const pending = captureVideoFrame(video, 10, { canvasFactory: () => fake.canvas });
+      video.dispatchEvent(new Event('seeked'));
+      const result = await pending;
+      expect(result.ok).toBe(true);
+      expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+    } finally {
+      delete (document as { hidden?: unknown }).hidden;
+    }
   });
 });

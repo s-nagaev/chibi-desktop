@@ -23,6 +23,7 @@
   import type { AttachmentView } from './media';
   import { lightbox } from './lightbox.svelte';
   import { captureVideoFrame, DEFAULT_FRAME_TIME } from './videoFrame';
+  import { viewfileUrl } from './fileViewers';
 
   let {
     view,
@@ -208,6 +209,15 @@
    * error UI.
    */
   let posterFrame = $state<string | null>(null);
+  /**
+   * URI of the poster `<video>` element itself: the `viewfile://` protocol,
+   * not `asset://`. Both serve the same bytes, but only the custom protocol
+   * answers every response with `Access-Control-Allow-Origin: *`, and the
+   * frame capture needs a canvas `toDataURL` over the loaded media in
+   * WKWebView. `null` while the approval round trip is in flight, `undefined`
+   * when it failed (the poster falls back to the asset URI).
+   */
+  let posterSrc = $state<string | null | undefined>(null);
   /** Sequence guard: only the latest capture may update the frame state. */
   let captureSeq = 0;
   /** Aborts the in-flight seek when the capture is superseded or torn down. */
@@ -231,6 +241,23 @@
     };
   });
 
+  // The poster element loads through `viewfile://` (see `posterSrc`): the
+  // payload path is approved once per payload, shared by every bubble that
+  // mounts the same attachment (same cache pattern as the asset URI above).
+  $effect(() => {
+    if (view.kind !== 'video' || view.source !== 'file') return;
+    const payload = view.payload;
+    let stale = false;
+    posterSrc = null;
+    resolveVideoUri(payload).then((uri) => {
+      if (stale || view.payload !== payload) return;
+      posterSrc = uri ?? undefined;
+    });
+    return () => {
+      stale = true;
+    };
+  });
+
   /**
    * Captures one frame at DEFAULT_FRAME_TIME (half the duration when the
    * video is shorter) as soon as the metadata is loaded. `captureVideoFrame`
@@ -247,7 +274,13 @@
       (result) => {
         if (seq !== captureSeq) return;
         captureController = null;
-        if (result.ok) posterFrame = result.dataUrl;
+        if (result.ok) {
+          posterFrame = result.dataUrl;
+        } else if (!result.aborted) {
+          // Observable in tests and in dev only: the UI keeps the silent
+          // fallback to the plain first frame, no error state on purpose.
+          console.warn('frame capture failed', result.error);
+        }
       },
     );
   }
@@ -357,31 +390,34 @@
         data-testid="att-video-open"
       >
         {#if stageVisible}
-          <!-- crossorigin: the asset:// protocol answers with
-               Access-Control-Allow-Origin, without it the canvas would be
-               tainted and toDataURL would throw. -->
-          <video
-            class="att-poster"
-            {src}
-            preload="metadata"
-            crossorigin="anonymous"
-            poster={posterFrame ?? undefined}
-            muted
-            playsinline
-            aria-hidden="true"
-            tabindex="-1"
-            onplay={() => playback.noteVideoStart()}
-            onloadedmetadata={onPosterMetadata}
-            data-testid="att-video-poster"
-          ></video>
-          {#if posterFrame}
-            <img
-              class="att-poster att-frame"
-              src={posterFrame}
-              alt=""
+          {#if posterSrc !== null}
+            <!-- crossorigin: the viewfile:// protocol answers with
+                 Access-Control-Allow-Origin, without it the canvas would be
+                 tainted and toDataURL would throw. The poster element holds
+                 the frame the capture reads, so it must be CORS-readable. -->
+            <video
+              class="att-poster"
+              src={posterSrc ?? src}
+              preload="metadata"
+              crossorigin="anonymous"
+              poster={posterFrame ?? undefined}
+              muted
+              playsinline
               aria-hidden="true"
-              data-testid="att-video-frame"
-            />
+              tabindex="-1"
+              onplay={() => playback.noteVideoStart()}
+              onloadedmetadata={onPosterMetadata}
+              data-testid="att-video-poster"
+            ></video>
+            {#if posterFrame}
+              <img
+                class="att-poster att-frame"
+                src={posterFrame}
+                alt=""
+                aria-hidden="true"
+                data-testid="att-video-frame"
+              />
+            {/if}
           {/if}
         {:else}
           <span class="att-poster att-poster-idle" aria-hidden="true"></span>
@@ -980,6 +1016,27 @@
         .then((uri) => uri)
         .catch(() => null);
       assetUriCache.set(payload, pending);
+    }
+    return pending;
+  }
+
+  /**
+   * Poster-URI cache shared by every bubble instance, same shape as the asset
+   * cache: one `approve_view_file` round trip per video payload path per
+   * session. The cached promise resolves to the `viewfile://` URL of the
+   * canonical path the shell approved, or to `null` when the approval failed
+   * (the poster then falls back to the asset URI, capture stays silent).
+   */
+  const videoUriCache = new Map<string, Promise<string | null>>();
+
+  function resolveVideoUri(payload: string): Promise<string | null> {
+    let pending = videoUriCache.get(payload);
+    if (pending === undefined) {
+      pending = transport
+        .invoke('approve_view_file', { path: payload })
+        .then((canonical) => viewfileUrl(canonical))
+        .catch(() => null);
+      videoUriCache.set(payload, pending);
     }
     return pending;
   }

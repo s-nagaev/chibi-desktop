@@ -177,6 +177,93 @@ function waitForFrameData(
   });
 }
 
+/**
+ * Waits until the browser has presented a decoded frame to the renderer
+ * before the canvas reads it. `readyState >= HAVE_CURRENT_DATA` only promises
+ * that frame data exists: WebKit (AVFoundation) decodes and presents the
+ * frame asynchronously after a seek, so a canvas drawn right after `seeked`
+ * reads an empty buffer and encodes a black image.
+ *
+ * `requestVideoFrameCallback` (WKWebView 15.4+) resolves exactly when a new
+ * frame is presented. Without it the fallback waits two animation frames, so
+ * a paint has happened between them. The same timeout bounds the wait, the
+ * abort signal tears it down early, and an environment with neither mechanism
+ * (or a hidden document, where animation frames never fire) resolves at once
+ * so a capture in tests or in a hidden window cannot stall.
+ */
+function waitForPresentedFrame(
+  video: HTMLVideoElement,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const requestFrame =
+      typeof video.requestVideoFrameCallback === 'function'
+        ? video.requestVideoFrameCallback.bind(video)
+        : null;
+    const cancelFrame =
+      typeof video.cancelVideoFrameCallback === 'function'
+        ? video.cancelVideoFrameCallback.bind(video)
+        : null;
+    const requestAnimation =
+      typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null;
+    // Two ticks: the first callback runs before the frame is painted, the
+    // second only after a paint has latched the decoded frame.
+    const useAnimation = requestFrame === null && requestAnimation !== null && !document.hidden;
+    if (requestFrame === null && !useAnimation) {
+      resolve();
+      return;
+    }
+    if (signal?.aborted) {
+      reject(new DOMException('Capture aborted', 'AbortError'));
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let frameHandle: number | null = null;
+    let animationHandle = 0;
+    let ticks = 0;
+    const cleanup = (): void => {
+      video.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      if (frameHandle !== null && cancelFrame !== null) cancelFrame(frameHandle);
+      if (animationHandle !== 0) cancelAnimationFrame(animationHandle);
+    };
+    const onPresented = (): void => {
+      cleanup();
+      resolve();
+    };
+    const onError = (): void => {
+      cleanup();
+      reject(new Error(FRAME_ERRORS.captureFailed));
+    };
+    const onAbort = (): void => {
+      cleanup();
+      reject(new DOMException('Capture aborted', 'AbortError'));
+    };
+    video.addEventListener('error', onError);
+    signal?.addEventListener('abort', onAbort);
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(FRAME_ERRORS.timeout));
+    }, timeoutMs);
+    if (requestFrame !== null) {
+      frameHandle = requestFrame(() => onPresented());
+      return;
+    }
+    const onTick = (): void => {
+      ticks += 1;
+      if (ticks >= 2) {
+        onPresented();
+        return;
+      }
+      animationHandle = requestAnimation!(onTick);
+    };
+    animationHandle = requestAnimation!(onTick);
+  });
+}
+
 /** Draws the current video frame onto a canvas of the video's natural size. */
 function drawFrame(video: HTMLVideoElement, canvasFactory: FrameCanvasFactory): string {
   const width = video.videoWidth;
@@ -234,6 +321,7 @@ export async function captureVideoFrame(
   try {
     await seekVideo(video, time, timeoutMs, options.signal);
     await waitForFrameData(video, timeoutMs, options.signal);
+    await waitForPresentedFrame(video, timeoutMs, options.signal);
     if (options.signal?.aborted) {
       return { ok: false, aborted: true, error: null };
     }

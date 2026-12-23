@@ -365,4 +365,50 @@ describe('VideoViewer', () => {
     expect(playSpy).toHaveBeenCalledTimes(1);
     expect(byTestId('video-frame-status')?.textContent).toContain('10');
   });
+
+  it('waits for the presented-frame callback before drawing the preview', async () => {
+    mountViewer();
+    const video = byTestId('video-el') as HTMLVideoElement;
+    fakeVideoMetrics(video, { duration: 60, width: 640, height: 360 });
+
+    let present: (() => void) | null = null;
+    Object.defineProperty(video, 'requestVideoFrameCallback', {
+      value: (callback: VideoFrameRequestCallback): number => {
+        present = () => callback(0, {} as unknown as VideoFrameCallbackMetadata);
+        return 1;
+      },
+      configurable: true,
+    });
+    Object.defineProperty(video, 'cancelVideoFrameCallback', {
+      value: (): void => {},
+      configurable: true,
+    });
+
+    dispatch(video, 'loadedmetadata');
+    dispatch(video, 'seeked');
+    await vi.waitFor(() => expect(present).not.toBeNull());
+    // No frame is presented yet: nothing to draw, no preview, no poster.
+    expect(byTestId('video-frame-preview')).toBeNull();
+    expect(video.hasAttribute('poster')).toBe(false);
+
+    present!();
+    await vi.waitFor(() => expect(byTestId('video-frame-preview')).not.toBeNull());
+    expect(byTestId('video-frame-preview')?.getAttribute('src')).toBe(FRAME_URL);
+    expect(video.getAttribute('poster')).toBe(FRAME_URL);
+  });
+
+  it('leaves no black preview box behind when the capture fails', async () => {
+    mountViewer();
+    const video = byTestId('video-el') as HTMLVideoElement;
+    fakeVideoMetrics(video, { duration: 60 });
+    canvas.toDataURL = () => 'data:,';
+
+    dispatch(video, 'loadedmetadata');
+    dispatch(video, 'seeked');
+    await vi.waitFor(() => expect(byTestId('video-frame-error')).not.toBeNull());
+
+    expect(byTestId('video-frame-preview')).toBeNull();
+    expect(video.hasAttribute('poster')).toBe(false);
+    expect(video.getAttribute('src')).toBe(URL_A);
+  });
 });

@@ -32,7 +32,7 @@ function target(): HTMLElement {
   return div;
 }
 
-function videoView(): AttachmentView {
+function videoView(payload: string = '/data/media/crash-clip.mov'): AttachmentView {
   return {
     id: 'att-v',
     kind: 'video',
@@ -40,7 +40,7 @@ function videoView(): AttachmentView {
     filename: 'crash-clip.mov',
     size: 20 * 1024 * 1024,
     source: 'file',
-    payload: '/data/media/crash-clip.mov',
+    payload,
     caption: null,
   };
 }
@@ -52,10 +52,10 @@ async function settle(): Promise<void> {
   }
 }
 
-async function mountVideo(): Promise<void> {
+async function mountVideo(payload?: string): Promise<void> {
   instance = mount(AttachmentMedia, {
     target: target(),
-    props: { view: videoView(), role: 'assistant' },
+    props: { view: videoView(payload), role: 'assistant' },
   });
   await settle();
 }
@@ -153,5 +153,60 @@ describe('chat video attachment preview frame', () => {
     finish({ ok: true, dataUrl: FRAME_URL });
     await settle();
     expect(document.body.querySelector('[data-testid="att-video-frame"]')).toBeNull();
+  });
+});
+
+describe('chat video poster URI and capture failure logging', () => {
+  it('loads the poster video through the approved viewfile:// URL', async () => {
+    mock().respond('approve_view_file', '/data/media/viewfile-clip.mov');
+    await mountVideo('/data/media/viewfile-clip.mov');
+
+    expect(mock().invocations).toContainEqual({
+      cmd: 'approve_view_file',
+      args: { path: '/data/media/viewfile-clip.mov' },
+    });
+    expect(posterVideo().getAttribute('src')).toBe(
+      'viewfile://localhost/%2Fdata%2Fmedia%2Fviewfile-clip.mov',
+    );
+  });
+
+  it('falls back to the asset URI when the poster approval fails', async () => {
+    mock().respond('approve_view_file', new Error('invalid_value'));
+    await mountVideo('/data/media/fallback-clip.mov');
+
+    expect(posterVideo().getAttribute('src')).toBe('asset://localhost/clip');
+    // No error UI for the failed approval either.
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('warns on a failed capture and keeps the silent no-error fallback', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    videoFrame.captureVideoFrame.mockResolvedValue({
+      ok: false,
+      aborted: false,
+      error: 'Could not capture the frame.',
+    });
+    await mountVideo();
+
+    posterVideo().dispatchEvent(new Event('loadedmetadata'));
+    await settle();
+
+    expect(warn).toHaveBeenCalledWith('frame capture failed', 'Could not capture the frame.');
+    expect(document.body.querySelector('[data-testid="att-video-frame"]')).toBeNull();
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
+    expect(document.body.querySelector('video')).not.toBeNull();
+    warn.mockRestore();
+  });
+
+  it('does not warn when a superseded capture is aborted', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    videoFrame.captureVideoFrame.mockResolvedValue({ ok: false, aborted: true, error: null });
+    await mountVideo();
+
+    posterVideo().dispatchEvent(new Event('loadedmetadata'));
+    await settle();
+
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });

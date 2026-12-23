@@ -383,7 +383,6 @@
     object-fit: contain;
     border-radius: var(--r-sm);
     border: 1px solid var(--border);
-    background: #000;
   }
 
   .media-overlay {
