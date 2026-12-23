@@ -660,7 +660,9 @@ impl AppState {
     /// The destination check behind `save_view_file`: refuse a copy whose
     /// destination resolves to the same file as the approved source (a save
     /// over itself is a no-op at best and truncates the file at worst) or
-    /// onto a directory.
+    /// onto a directory. Same-file detection covers the canonical path, a
+    /// not-yet-existing name inside a symlinked parent, and a hard link to
+    /// the source at a different path (same device and inode).
     pub(crate) fn resolve_save_destination(
         source: &Path,
         destination: &Path,
@@ -686,7 +688,7 @@ impl AppState {
                     .unwrap_or(false),
                 _ => false,
             },
-        };
+        } || same_inode(&canonical_source, destination);
         if same {
             return Err(CmdError::new(
                 codes::INVALID_VALUE,
@@ -1321,6 +1323,31 @@ pub(crate) async fn copy_attachment(
     Ok(DownloadedAttachment {
         saved_path: saved.display().to_string(),
     })
+}
+
+/// Whether two paths resolve to the same file through the filesystem's own
+/// identity (device and inode): a hard link to the source canonicalizes to
+/// its own path, so the path comparisons never catch it, and copying over it
+/// would truncate the shared inode before the source is read. Non-Unix
+/// filesystems answer false (the canonical comparisons cover the same-path
+/// cases there).
+#[allow(unused_variables)]
+fn same_inode(source: &Path, destination: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(source), std::fs::metadata(destination)) {
+            (Ok(source_meta), Ok(destination_meta)) => {
+                source_meta.dev() == destination_meta.dev()
+                    && source_meta.ino() == destination_meta.ino()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// Copy one regular file to a destination path, creating its parent
@@ -3408,6 +3435,28 @@ mod tests {
             assert!(err.message.contains("same file"), "{}", err.message);
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A hard link to the source at a different path resolves to the same
+    /// device and inode: saving over it is refused with `invalid_value` and
+    /// the source keeps its content (a plain copy would truncate the shared
+    /// inode to zero before reading it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_view_file_rejects_a_hard_link_to_the_source() {
+        let (state, root) = test_state("save-hardlink").await;
+        let file = root.join("notes.md");
+        std::fs::write(&file, "precious content").unwrap();
+        let link = root.join("link.md");
+        std::fs::hard_link(&file, &link).unwrap();
+        state.approve_view_file(&file).expect("approved");
+
+        let err = state.save_view_file(&file, &link).await.unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(err.message.contains("same file"), "{}", err.message);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "precious content");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "precious content");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
