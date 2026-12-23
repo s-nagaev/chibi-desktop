@@ -103,6 +103,7 @@ async function mountChat(): Promise<ReturnType<typeof mount>> {
 
 afterEach(() => {
   collections.close();
+  collections.resetRevisions();
   resetPaneOwnership();
   vi.restoreAllMocks();
 });
@@ -467,8 +468,12 @@ describe('delete a collection entry from the read-only view', () => {
     const save = mock().invocations.filter((i) => i.cmd === 'collection_save').pop();
     const saved = (save?.args as { collection: StoredCollection }).collection;
     expect(saved.messages).toHaveLength(0);
-    // The removal is a load-mutate-save on top of the open (no full reload).
-    expect(mock().invocations.filter((i) => i.cmd === 'collection_load').length).toBe(loadsBefore + 1);
+    // The removal is a load-mutate-save, and the store's mutation revision
+    // then makes the pane reload the persisted snapshot (13 = the open load,
+    // the removal's load-mutate-save load, and the reactive reload).
+    expect(mock().invocations.filter((i) => i.cmd === 'collection_load').length).toBe(
+      loadsBefore + 2,
+    );
 
     unmount(instance);
   });
@@ -715,6 +720,95 @@ describe('collection panes in the split view', () => {
     // The chat pane survived and the pane has a Retry.
     expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
     expect(document.body.querySelector('[data-testid="collection-retry"]')).not.toBeNull();
+
+    unmount(instance);
+  });
+
+  it('reloads the pane snapshot when a forward lands in the shown collection', async () => {
+    seedCollections();
+    let stored = STORED;
+    mock()
+      .respondWith('collection_load', () => stored)
+      .respondWith('collection_save', (raw) => {
+        const args = raw as { collection: StoredCollection };
+        stored = args.collection;
+        return { ...META, entryCount: stored.messages.length };
+      });
+    const instance = await mountChat();
+
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => expect(collectionPanes()).toHaveLength(1));
+    await vi.waitFor(() =>
+      expect(
+        collectionPanes()[0].querySelectorAll('[data-testid="collection-entry"]'),
+      ).toHaveLength(1),
+    );
+
+    await collections.addEntry('col-1', {
+      ...STORED.messages[0],
+      id: 'e2',
+      message: { ...STORED.messages[0].message, id: 'm2', content: 'Fresh forward' },
+    });
+    flushSync();
+
+    await vi.waitFor(() =>
+      expect(
+        collectionPanes()[0].querySelectorAll('[data-testid="collection-entry"]'),
+      ).toHaveLength(2),
+    );
+    expect(collectionPanes()[0].textContent).toContain('Fresh forward');
+    expect(splitView.panes).toHaveLength(2);
+
+    unmount(instance);
+  });
+
+  it('updates the pane title when the collection is renamed', async () => {
+    let stored = STORED;
+    seedCollections();
+    mock()
+      .respondWith('collection_load', () => stored)
+      .respondWith('collection_save', (raw) => {
+        const args = raw as { collection: StoredCollection };
+        stored = args.collection;
+        return { ...META, title: stored.title };
+      });
+    const instance = await mountChat();
+
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(collectionPanes()).toHaveLength(1);
+      expect(collectionPanes()[0].querySelector('[data-testid="collection-entry"]')).not.toBeNull();
+    });
+    expect(collectionTitles()).toEqual(['Reads']);
+
+    await collections.rename('col-1', 'Renamed');
+    flushSync();
+
+    await vi.waitFor(() => expect(collectionTitles()).toEqual(['Renamed']));
+    expect(splitView.panes).toHaveLength(2);
+
+    unmount(instance);
+  });
+
+  it('closes the pane when the shown collection is deleted from the sidebar', async () => {
+    seedCollections();
+    const instance = await mountChat();
+
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => expect(collectionPanes()).toHaveLength(1));
+    expect(splitView.panes).toHaveLength(2);
+
+    mock().respond('collection_delete', null);
+    await collections.remove('col-1');
+    flushSync();
+
+    expect(collectionPanes()).toHaveLength(0);
+    expect(splitView.paneOfCollection('col-1')).toBeNull();
+    // The chat pane survives the close.
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
 
     unmount(instance);
   });

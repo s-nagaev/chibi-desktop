@@ -30,6 +30,33 @@ class CollectionsStore {
   /** The open read-only collection, or null when the chat view is active. */
   selected = $state<StoredCollection | null>(null);
   loading = $state(false);
+  /**
+   * Mutation revision per collection id, bumped by every successful save.
+   * Panes showing a collection read their revision through `revisionOf` so a
+   * forward, an entry delete or a rename anywhere reloads their snapshot.
+   */
+  private revisions = $state<Record<string, number>>({});
+  /**
+   * Deletion revision per collection id, bumped by a successful `remove`.
+   * A pane whose collection is deleted from the sidebar watches this to
+   * close itself instead of showing a ghost of the deleted collection.
+   */
+  removedRevisions = $state<Record<string, number>>({});
+
+  /** Current mutation revision of a collection (0 before the first mutation). */
+  revisionOf(collectionId: string): number {
+    return this.revisions[collectionId] ?? 0;
+  }
+
+  /**
+   * Clear the mutation and deletion revisions. A fresh session starts with
+   * none; the test suite calls this between mounts so the singleton does not
+   * leak a deletion revision into the next test's pane.
+   */
+  resetRevisions(): void {
+    this.revisions = {};
+    this.removedRevisions = {};
+  }
 
   async refresh(): Promise<void> {
     this.loading = true;
@@ -46,6 +73,7 @@ class CollectionsStore {
 
   async save(collection: StoredCollection): Promise<CollectionMeta> {
     const meta = await transport.invoke('collection_save', { collection });
+    this.revisions = { ...this.revisions, [collection.id]: (this.revisions[collection.id] ?? 0) + 1 };
     await this.refresh();
     return meta;
   }
@@ -92,6 +120,10 @@ class CollectionsStore {
   /** Delete a collection (strict confirmation is the caller's job). */
   async remove(collectionId: string): Promise<void> {
     await transport.invoke('collection_delete', { collectionId });
+    this.removedRevisions = {
+      ...this.removedRevisions,
+      [collectionId]: (this.removedRevisions[collectionId] ?? 0) + 1,
+    };
     if (this.selected?.id === collectionId) this.selected = null;
     await this.refresh();
   }

@@ -86,18 +86,30 @@
     }
   }
 
-  // Load on mount and on every collection change; the cleanup bumps the
-  // sequence so a continuation that arrives after the effect re-runs (or
-  // after unmount) never writes the state of a collection this pane no
-  // longer shows.
+  // Load on mount, on every collection change and on every store mutation of
+  // this collection (a forward into it, an entry delete, a rename), so the
+  // pane never shows a stale snapshot. The cleanup bumps the sequence so a
+  // continuation that arrives after the effect re-runs (or after unmount)
+  // never writes the state of a collection this pane no longer shows.
   $effect(() => {
     const collectionId = pane.collectionId;
+    void collections.revisionOf(collectionId);
     forwardEntry = null;
     deleteEntry = null;
     void load(collectionId);
     return () => {
       requestSeq++;
     };
+  });
+
+  // A collection deleted from the sidebar closes its pane: a ghost pane would
+  // keep offering actions on a collection that no longer exists. Only an
+  // explicit deletion (the store's removal revision) closes the pane; a
+  // vanished snapshot keeps the pane's own error state.
+  $effect(() => {
+    const collectionId = pane.collectionId;
+    if (collections.removedRevisions[collectionId] === undefined) return;
+    splitView.closePane(pane.id);
   });
 
   const collection = $derived(loadState.status === 'loaded' ? loadState.collection : null);
