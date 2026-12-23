@@ -10,9 +10,11 @@
    * markdown source for both roles (user input goes through the same
    * pipeline, see MessageBubble), so today the two copy actions copy the same
    * text; the split keeps the menu shape for a future plain-text extraction
-   * of the assistant role. The third roadmap action, Pin, is a separate design
-   * track and intentionally absent here. Delete and forward stay off a
-   * streaming message.
+   * of the assistant role. When the menu was opened on a text highlight
+   * inside the bubble, both copy actions take the fragment (with its own
+   * line breaks) instead of the whole message. The third roadmap action,
+   * Pin, is a separate design track and intentionally absent here. Delete
+   * and forward stay off a streaming message.
    */
   import type { ChatMessage } from './state.svelte';
   import { copyText } from '../../lib/clipboard';
@@ -29,6 +31,7 @@
     onforwardfile,
     onreadaloud,
     selection = '',
+    rawselection = '',
   }: {
     x: number;
     y: number;
@@ -50,6 +53,13 @@
      */
     onreadaloud?: () => void;
     selection?: string;
+    /**
+     * The highlighted text as the user saw it, newlines intact: Copy and
+     * Copy as Markdown copy this instead of the whole message when the menu
+     * was opened on a highlight inside the bubble. Empty (no highlight, or
+     * one outside the bubble) keeps the whole-message copy.
+     */
+    rawselection?: string;
   } = $props();
 
   let menu: HTMLDivElement | null = $state(null);
@@ -81,7 +91,11 @@
 
   async function copyAs(markdown: boolean): Promise<void> {
     try {
-      const ok = await copyText(message.content);
+      // A highlight captured when the menu opened wins over the whole
+      // message: the user asked for the fragment, and both roles store the
+      // markdown source, so the fragment is copied as-is either way.
+      const text = rawselection !== '' ? rawselection : message.content;
+      const ok = await copyText(text);
       if (!ok) throw new Error('clipboard write rejected');
       copied = markdown ? 'markdown' : 'copy';
       setTimeout(onclose, 900);

@@ -149,6 +149,42 @@ describe('per-message action row', () => {
 
     unmount(instance);
   });
+
+  it('copy writes the highlighted fragment instead of the whole message when a selection is live', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+      writable: true,
+    });
+    await runTurn('say hi', 'Hi there.');
+
+    const rows = [...document.body.querySelectorAll('[data-testid="msg-actions"]')];
+    const assistantRow = rows.pop() as HTMLElement;
+    // A live highlight inside the assistant bubble (same capture the context
+    // menu uses): the fragment wins over the whole message.
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    const range = document.createRange();
+    range.selectNodeContents(bubble);
+    vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => range,
+      toString: () => 'there',
+    } as unknown as Selection);
+
+    (assistantRow.querySelector('[data-testid="msg-action-copy"]') as HTMLButtonElement).click();
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith('there');
+    });
+    expect(writeText).not.toHaveBeenCalledWith('Hi there.');
+
+    unmount(instance);
+  });
 });
 
 describe('delete (UI-only hide) with strict confirmation', () => {

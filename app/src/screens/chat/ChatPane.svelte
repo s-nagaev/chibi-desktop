@@ -24,7 +24,7 @@
   import type { ChatMessage, ChatState } from './state.svelte';
   import { formatToolArgs } from './toolArgs';
   import { audioTracksInMessageOrder } from './audioQueue';
-  import { selectedTextIn } from './selection';
+  import { selectedTextIn, selectedRawTextIn } from './selection';
   import { speech } from '../../lib/speech.svelte';
   import { appSettings } from '../../stores/settings.svelte';
   import { splitView } from './splitView.svelte';
@@ -226,6 +226,12 @@
    * aloud" context item; an empty string hides it.
    */
   let menuSelection = $state('');
+  /**
+   * The same highlight with its line structure intact: Copy and Copy as
+   * Markdown copy the fragment instead of the whole message while it is
+   * non-empty (bug: right-click Copy took the whole message).
+   */
+  let menuSelectionRaw = $state('');
 
   // Delegated on the transcript (a JS listener, like the scroll probe): any
   // right-click inside a bubble opens the menu at the cursor; right-clicks
@@ -255,12 +261,17 @@
       typeof window !== 'undefined'
         ? selectedTextIn(window.getSelection(), bubble)
         : '';
+    menuSelectionRaw =
+      typeof window !== 'undefined'
+        ? selectedRawTextIn(window.getSelection(), bubble)
+        : '';
   }
 
   function closeMessageMenu(): void {
     menuMessage = null;
     menuAttachment = null;
     menuSelection = '';
+    menuSelectionRaw = '';
   }
 
   /** Speak the selection captured with the open menu (voice/rate from the app settings). */
@@ -527,6 +538,7 @@
     onforwardfile={menuAttachment !== null ? forwardAttachment : undefined}
     onreadaloud={speakSelection}
     selection={menuSelection}
+    rawselection={menuSelectionRaw}
   />
 {/if}
 

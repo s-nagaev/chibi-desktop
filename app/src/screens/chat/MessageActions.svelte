@@ -5,13 +5,17 @@
    * Rendered by ChatScreen next to each settled bubble; a still-streaming
    * message keeps copy only, since delete and forward are meaningless
    * mid-turn. Copy reuses the context menu's clipboard path including its
-   * error banner; delete and forward delegate to ChatScreen callbacks,
-   * whose forward opens the shared ForwardDialog (existing collection or a
-   * new one inline). The speaker button toggles the speech service and is
-   * hidden entirely when read-aloud is disabled in the app settings.
+   * error banner, and like the menu it copies the text highlighted inside
+   * this message's bubble (newlines intact) instead of the whole message
+   * when a highlight is live at click time; delete and forward delegate to
+   * ChatScreen callbacks, whose forward opens the shared ForwardDialog
+   * (existing collection or a new one inline). The speaker button toggles
+   * the speech service and is hidden entirely when read-aloud is disabled
+   * in the app settings.
    */
   import type { ChatMessage } from './state.svelte';
   import { copyText } from '../../lib/clipboard';
+  import { selectedRawTextIn } from './selection';
   import { speech } from '../../lib/speech.svelte';
   import { appSettings } from '../../stores/settings.svelte';
   import { errors } from '../../stores/errors.svelte';
@@ -34,7 +38,14 @@
 
   async function copy(): Promise<void> {
     try {
-      const ok = await copyText(message.content);
+      // Same selection rule as the context menu: a live highlight inside
+      // this message's bubble wins over the whole message.
+      const bubble = document.querySelector(`[data-msg-id="${message.id}"]`);
+      const highlighted =
+        typeof window !== 'undefined'
+          ? selectedRawTextIn(window.getSelection(), bubble)
+          : '';
+      const ok = await copyText(highlighted !== '' ? highlighted : message.content);
       if (!ok) throw new Error('clipboard write rejected');
       copied = true;
       setTimeout(() => (copied = false), 900);

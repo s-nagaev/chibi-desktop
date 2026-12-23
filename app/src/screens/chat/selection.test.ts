@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { selectedTextIn, type SelectionLike } from './selection';
+import { selectedTextIn, selectedRawTextIn, type SelectionLike } from './selection';
 
 /** Minimal DOM scaffold: a bubble with two paragraphs of prose. */
 function makeBubble(): { bubble: HTMLDivElement; p1: HTMLElement; p2: HTMLElement } {
@@ -74,5 +74,45 @@ describe('selectedTextIn (context-menu read-aloud capture)', () => {
     const { bubble } = makeBubble();
     expect(selectedTextIn(null, bubble)).toBe('');
     expect(selectedTextIn(fakeSelection([rangeOver(bubble)]), null)).toBe('');
+  });
+});
+
+describe('selectedRawTextIn (copy actions capture)', () => {
+  it('returns the selected text with its own line structure intact', () => {
+    const { bubble, p1 } = makeBubble();
+    p1.textContent = 'First line of the fragment.\nSecond line follows.';
+    const text = selectedRawTextIn(fakeSelection([rangeOver(p1)]), bubble);
+    expect(text).toBe('First line of the fragment.\nSecond line follows.');
+    // The collapsed capture the read-aloud path uses flattens the break.
+    expect(selectedTextIn(fakeSelection([rangeOver(p1)]), bubble)).toBe(
+      'First line of the fragment. Second line follows.',
+    );
+  });
+
+  it('trims only the outer whitespace, keeping interior runs as-is', () => {
+    const { bubble, p1 } = makeBubble();
+    p1.textContent = '\n  kept   spaces and\n\nbreaks  \n';
+    expect(selectedRawTextIn(fakeSelection([rangeOver(p1)]), bubble)).toBe(
+      'kept   spaces and\n\nbreaks',
+    );
+  });
+
+  it('returns empty under the same empty conditions as the collapsed capture', () => {
+    const { bubble, p1 } = makeBubble();
+    const range = document.createRange();
+    range.setStart(p1.firstChild!, 0);
+    range.collapse(true);
+    expect(selectedRawTextIn(fakeSelection([range]), bubble)).toBe('');
+    expect(selectedRawTextIn(fakeSelection([]), bubble)).toBe('');
+    expect(selectedRawTextIn(null, bubble)).toBe('');
+    expect(selectedRawTextIn(fakeSelection([rangeOver(bubble)]), null)).toBe('');
+
+    const outside = document.createElement('p');
+    outside.textContent = 'Composer text outside the bubble.';
+    document.body.append(bubble, outside);
+    const crossing = document.createRange();
+    crossing.setStart(p1.firstChild!, 0);
+    crossing.setEnd(outside.firstChild!, 7);
+    expect(selectedRawTextIn(fakeSelection([crossing]), bubble)).toBe('');
   });
 });

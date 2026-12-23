@@ -239,6 +239,54 @@ describe('message copy context menu (roadmap item 6)', () => {
   });
 });
 
+describe('copy the selection, not the whole message', () => {
+  it('Copy writes only the highlighted fragment when one is live in the bubble', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const { writeText } = stubClipboard();
+    const answer = 'A closure captures its free variables.';
+    await runTurn('what is a closure?', answer);
+
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    stubSelection('captures its free variables', bubble);
+    openMenuOn(bubble);
+    (document.body.querySelector('[data-testid="msg-copy-action"]') as HTMLButtonElement).click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith('captures its free variables');
+    });
+    // The full message never reached the clipboard for this click.
+    expect(writeText).not.toHaveBeenCalledWith(answer);
+
+    unmount(instance);
+  });
+
+  it('Copy as Markdown writes the highlighted fragment with its line breaks intact', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const { writeText } = stubClipboard();
+    await runTurn('markdown please', 'Line one.\nLine two.');
+
+    const bubble = document.body.querySelector('[data-testid="msg-assistant"]') as HTMLElement;
+    // The collapsed read-aloud capture would flatten the break to a space;
+    // the copy path must keep it.
+    stubSelection('Line one.\nLine two.', bubble);
+    openMenuOn(bubble);
+    (document.body.querySelector('[data-testid="msg-copy-md-action"]') as HTMLButtonElement).click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith('Line one.\nLine two.');
+    });
+    expect(writeText).not.toHaveBeenCalledWith('Line one. Line two.');
+
+    unmount(instance);
+  });
+});
+
 /** Selection stand-in: a real range inside `container`, `toString` stubbed so
  * the captured text does not depend on jsdom's Selection implementation. */
 function stubSelection(text: string, container: Node): void {
