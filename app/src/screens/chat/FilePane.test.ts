@@ -660,6 +660,33 @@ describe('FilePane file context menu (Save...)', () => {
     expect(saveAction()).not.toBeNull();
   });
 
+  it('yields to a text selection inside the body so the native menu can show', async () => {
+    await mountTextPane();
+    const body = byId('file-pane-body')!;
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.selectNodeContents(textViewer()!);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    // No preventDefault: the webview's own Copy menu stays available.
+    const delivered = body.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }),
+    );
+    flushSync();
+    expect(delivered).toBe(true);
+    expect(byId('file-context-menu')).toBeNull();
+
+    selection.removeAllRanges();
+  });
+
+  it('still opens the Save menu on a right-click with no selection', async () => {
+    await mountTextPane();
+    window.getSelection()?.removeAllRanges();
+    openMenu(byId('file-pane-body')!);
+    expect(saveAction()).not.toBeNull();
+  });
+
   it('offers the save action on a media (image) pane body too', async () => {
     mountPane('/tmp/work/photo.png');
     await vi.waitFor(() => expect(byId('image-viewer')).not.toBeNull());

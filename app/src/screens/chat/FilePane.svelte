@@ -210,7 +210,20 @@
         : menuRequestY;
   });
 
+  /**
+   * A non-collapsed text selection inside the pane body keeps the native
+   * context menu: Copy is the expected action on selected text in the text,
+   * code and markdown viewers, so the custom Save menu yields to it.
+   */
+  function hasSelectionInsideBody(): boolean {
+    const selection = window.getSelection();
+    if (selection === null || selection.isCollapsed) return false;
+    const node = selection.anchorNode;
+    return node !== null && bodyEl !== null && bodyEl.contains(node);
+  }
+
   function openMenu(event: MouseEvent): void {
+    if (hasSelectionInsideBody()) return;
     event.preventDefault();
     menuRequestX = event.clientX;
     menuRequestY = event.clientY;
