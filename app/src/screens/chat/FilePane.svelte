@@ -189,6 +189,11 @@
   let menuTop = $state(0);
 
   function openMenu(event: MouseEvent): void {
+    // A right-click on an existing text selection keeps the native menu:
+    // the text, code and markdown viewers rely on it for Copy, and the pane
+    // must not swallow it. The Save menu is for right-clicks on the file.
+    const selection = window.getSelection();
+    if (selection !== null && !selection.isCollapsed) return;
     event.preventDefault();
     menuX = event.clientX;
     menuY = event.clientY;
