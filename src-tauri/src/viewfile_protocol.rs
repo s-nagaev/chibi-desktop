@@ -192,7 +192,7 @@ const CODE_EXTENSIONS: &[&str] = &[
     "fs", "rb", "php", "swift", "m", "mm", "dart", "lua", "pl", "r", "ex", "exs", "erl", "hs",
     "clj", "zig", "nim", "groovy", // Shell and scripts
     "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", // Data and markup
-    "sql", "ini", "cfg", "conf",
+    "sql", "toml", "ini", "cfg", "conf",
 ];
 
 /// The `Content-Type` for a file path, by extension (case-insensitive):
@@ -580,6 +580,7 @@ mod tests {
             ("index.html", "text/html"),
             ("style.css", "text/css"),
             ("data.yaml", "application/yaml"),
+            ("Cargo.toml", "text/plain"),
             ("readme.txt", "text/plain"),
             ("archive.bin", "application/octet-stream"),
             ("no-extension", "application/octet-stream"),
