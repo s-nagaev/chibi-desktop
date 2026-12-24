@@ -24,7 +24,6 @@ export class MockTransport implements ChibiTransport {
    * throw when such a command is invoked without a scripted responder.
    */
   private commandDefaults = new Map<BackendCommand, ScriptedCommand>([
-    ['pick_view_files', () => []],
     ['approve_view_file', (args) => (args as { path?: string } | undefined)?.path ?? ''],
     [
       'read_text_file',

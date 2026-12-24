@@ -248,14 +248,12 @@ describe('media attachment surfaces', () => {
 });
 
 describe('file pane view command types', () => {
-  it('carries the three view-file commands and the tagged ViewFileRead answer', () => {
-    const pickArgs: CommandMap['pick_view_files'][0] = { title: 'Open file' };
+  it('carries the view-file read commands and the tagged ViewFileRead answer', () => {
     const approveArgs: CommandMap['approve_view_file'][0] = { path: '/tmp/notes.md' };
     const readArgs: CommandMap['read_text_file'][0] = {
       path: '/tmp/notes.md',
       maxBytes: null,
     };
-    expect(pickArgs.title).toBe('Open file');
     expect(approveArgs.path).toBe('/tmp/notes.md');
     expect(readArgs.maxBytes).toBeNull();
 

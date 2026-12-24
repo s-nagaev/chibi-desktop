@@ -188,7 +188,6 @@ pub fn run() {
             commands::voice_transcribe,
             commands::voice_model_status,
             commands::voice_download_model,
-            commands::pick_view_files,
             commands::approve_view_file,
             commands::read_text_file,
             commands::pick_save_view_file_path,

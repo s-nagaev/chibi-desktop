@@ -1,12 +1,12 @@
 /**
- * File-pane entry points: turn a batch of canonical paths (from the native
- * picker now, from a drop later) into file panes through the split view
- * store. The store owns dedupe and the pane cap; this module only reports
- * what happened to the batch so the caller can pick the right toast.
+ * File-pane entry point: turn a batch of canonical paths (dropped from
+ * Finder) into file panes through the split view store. The store owns dedupe
+ * and the pane cap; this module only reports what happened to the batch so
+ * the caller can pick the right toast.
  *
- * Paths are already approved by the backend when they get here (the picker
- * command canonicalizes and allows them), so opening never loads a file and
- * never fails with a load error.
+ * Paths are already approved by the backend when they get here (the backend
+ * canonicalizes and allows them before answering), so opening never loads a
+ * file and never fails with a load error.
  */
 import { splitView } from './splitView.svelte';
 

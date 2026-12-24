@@ -69,10 +69,10 @@ pub struct AppState {
     /// cache (hot-swapped on `stt_model` change) and the download slot.
     pub whisper: std::sync::Arc<voice_transcribe::ModelCache>,
     /// Canonical paths the user approved for viewing in a file pane
-    /// (`pick_view_files` / `approve_view_file`). The only gate between the
-    /// webview and an arbitrary file: `read_text_file` re-canonicalizes the
-    /// requested path and requires membership here, so a swapped symlink
-    /// resolves to an unapproved target and is refused.
+    /// (`approve_view_file`). The only gate between the webview and an
+    /// arbitrary file: `read_text_file` re-canonicalizes the requested path
+    /// and requires membership here, so a swapped symlink resolves to an
+    /// unapproved target and is refused.
     view_files: std::sync::Mutex<HashSet<PathBuf>>,
 }
 
@@ -1775,19 +1775,6 @@ fn allow_view_path(allowlist: &mut HashSet<PathBuf>, path: &Path) -> Result<Path
     Ok(canonical)
 }
 
-/// Approve every path a picker returned: a path that fails to canonicalize
-/// (disappeared, unreadable) is skipped rather than failing the whole pick.
-fn approve_picked_paths<I>(allowlist: &mut HashSet<PathBuf>, picked: I) -> Vec<String>
-where
-    I: IntoIterator<Item = PathBuf>,
-{
-    picked
-        .into_iter()
-        .filter_map(|path| allow_view_path(allowlist, &path).ok())
-        .map(|canonical| canonical.to_string_lossy().into_owned())
-        .collect()
-}
-
 /// The read-time allowlist gate: re-canonicalize the incoming path and require
 /// membership in the allowlist. A path that vanished is `not_found`; a path
 /// that now resolves elsewhere (a swapped symlink) or was never approved is
@@ -1907,43 +1894,6 @@ pub(crate) fn read_canonical_view_file(
         size,
         mtime,
     })
-}
-
-/// Native multi-file picker for file panes: `invoke("pick_view_files", {
-/// title? })` opens the platform multi-select dialog, canonicalizes every
-/// picked path, registers it in the view allowlist and answers the canonical
-/// paths. Cancel answers an empty list, never an error; a picked path that
-/// fails to canonicalize is skipped.
-#[tauri::command(rename_all = "camelCase")]
-pub async fn pick_view_files(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    title: Option<String>,
-) -> Result<Vec<String>, CmdError> {
-    use tauri_plugin_dialog::DialogExt;
-
-    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<String>>();
-    let mut builder = app.dialog().file();
-    if let Some(title) = title {
-        builder = builder.set_title(title);
-    }
-    builder.pick_files(move |files| {
-        let paths = files
-            .map(|picked| picked.iter().map(|file| file.to_string()).collect())
-            .unwrap_or_default();
-        let _ = tx.send(paths);
-    });
-    let picked = rx
-        .await
-        .map_err(|_| CmdError::new(codes::FAILED, "file picker was dropped"))?;
-    let mut allowlist = state
-        .view_files
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Ok(approve_picked_paths(
-        &mut allowlist,
-        picked.into_iter().map(PathBuf::from),
-    ))
 }
 
 /// Approve one persisted file-pane path for viewing (store restore): the path
@@ -3559,24 +3509,6 @@ mod tests {
         let err = allow_view_path(&mut allowlist, &root.join("nope.txt")).unwrap_err();
         assert_eq!(err.code, codes::NOT_FOUND);
         assert!(allowlist.is_empty());
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// `approve_picked_paths` approves the canonical paths that resolve and
-    /// silently skips any path that failed to canonicalize.
-    #[test]
-    fn picked_paths_approve_and_skip_unresolvable_ones() {
-        let root = temp_root("picked");
-        let good = root.join("a.txt");
-        std::fs::write(&good, "a").unwrap();
-        let mut allowlist = HashSet::new();
-        let answered =
-            approve_picked_paths(&mut allowlist, vec![good.clone(), root.join("gone.txt")]);
-        assert_eq!(
-            answered,
-            vec![good.canonicalize().unwrap().to_string_lossy().into_owned()]
-        );
-        assert!(allowlist.contains(&good.canonicalize().unwrap()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

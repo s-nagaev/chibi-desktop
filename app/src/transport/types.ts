@@ -840,12 +840,6 @@ export interface CommandMap {
    */
   attachment_asset_uri: [{ path: string }, string];
   /**
-   * Native multi-select file picker for file panes. Every picked path is
-   * canonicalized, approved for viewing and answered as a canonical path;
-   * cancel answers an empty list, never an error.
-   */
-  pick_view_files: [{ title?: string | null }, string[]];
-  /**
    * Approve one persisted file-pane path for viewing (store restore): the
    * path must exist (`not_found` otherwise); the answer is its canonical
    * form.

@@ -11,8 +11,7 @@
 //!   percent-decode, mirroring Tauri's asset protocol).
 //! * Access gate: every request goes through [`AppState::resolve_view_file`],
 //!   which re-canonicalizes the path and checks the runtime allowlist filled
-//!   by `pick_view_files` / `approve_view_file`. The raw mutex never leaves
-//!   `commands.rs`.
+//!   by `approve_view_file`. The raw mutex never leaves `commands.rs`.
 //! * Handler order: `OPTIONS` → 204 with CORS headers (no allowlist check);
 //!   anything but `GET`/`HEAD` → 405; canonicalization failure / missing
 //!   file → 404; not allowlisted → 403; then the body range logic. Every
