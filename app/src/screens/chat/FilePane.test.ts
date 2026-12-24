@@ -806,4 +806,48 @@ describe('FilePane file context menu (Save...)', () => {
       vi.useRealTimers();
     }
   });
+
+  it('resolves an extension-less pane path from the file bytes before the save dialog', async () => {
+    const hash = 'b4c3a2e1d0f9a8b7c6d5e4f3a2b1c0d9';
+    const path = `/tmp/work/${hash}`;
+    mock().respond('pick_save_view_file_path', `/Users/me/Downloads/${hash}.jpg`);
+    mock().respond('save_view_file', { savedPath: `/Users/me/Downloads/${hash}.jpg` });
+    mock().respond('resolve_attachment_filename', `${hash}.jpg`);
+    await mountTextPane(path);
+
+    openMenu(byId('file-pane-body')!);
+    mock().invocations.length = 0;
+    saveAction()!.click();
+    flushSync();
+
+    await vi.waitFor(() => expect(saveToast()).not.toBeNull());
+    expect(mock().invocations).toContainEqual({
+      cmd: 'resolve_attachment_filename',
+      args: { sourcePath: path, filename: hash },
+    });
+    expect(mock().invocations.filter((i) => i.cmd === 'pick_save_view_file_path')).toEqual([
+      { cmd: 'pick_save_view_file_path', args: { name: `${hash}.jpg` } },
+    ]);
+  });
+
+  it('keeps the pane title as the proposed name when the resolution fails', async () => {
+    const hash = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const path = `/tmp/work/${hash}`;
+    mock().respond('pick_save_view_file_path', `/Users/me/Downloads/${hash}`);
+    mock().respond('save_view_file', { savedPath: `/Users/me/Downloads/${hash}` });
+    mock().respondWith('resolve_attachment_filename', () => {
+      throw { code: 'not_found', message: 'file not found' };
+    });
+    await mountTextPane(path);
+
+    openMenu(byId('file-pane-body')!);
+    mock().invocations.length = 0;
+    saveAction()!.click();
+    flushSync();
+
+    await vi.waitFor(() => expect(saveToast()).not.toBeNull());
+    expect(mock().invocations.filter((i) => i.cmd === 'pick_save_view_file_path')).toEqual([
+      { cmd: 'pick_save_view_file_path', args: { name: hash } },
+    ]);
+  });
 });

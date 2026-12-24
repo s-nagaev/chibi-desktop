@@ -210,3 +210,91 @@ describe('chat video poster URI and capture failure logging', () => {
     warn.mockRestore();
   });
 });
+
+describe('extension-less attachment names', () => {
+  const HASH = 'c5a4a49145b54c9a94942b103345ffa3';
+  const PAYLOAD = `/Users/dev/chibi-bot/data/media/-100/9003/${HASH}`;
+
+  function hashView(): AttachmentView {
+    return {
+      id: `att-${HASH}`,
+      kind: 'image',
+      mimeType: 'image/png',
+      filename: HASH,
+      size: 9_088_218,
+      source: 'file',
+      payload: PAYLOAD,
+      caption: null,
+    };
+  }
+
+  it('shows the resolved name with its extension while data-att-filename stays the hash', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/hash');
+    mock().respond('resolve_attachment_filename', `${HASH}.jpg`);
+    instance = mount(AttachmentMedia, {
+      target: target(),
+      props: { view: hashView(), role: 'assistant' },
+    });
+    await settle();
+
+    const figure = document.body.querySelector('[data-testid="att-image"]') as HTMLElement | null;
+    expect(figure).not.toBeNull();
+    expect(figure!.textContent).toContain(`${HASH}.jpg`);
+    expect(figure!.textContent).not.toContain(`${HASH} ·`);
+    expect(hashView().filename).toBe(HASH);
+    expect(mock().invocations).toContainEqual({
+      cmd: 'resolve_attachment_filename',
+      args: { sourcePath: PAYLOAD, filename: HASH },
+    });
+  });
+
+  it('proposes the resolved name in the save dialog of an extension-less file row', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/hash');
+    mock().respond('resolve_attachment_filename', `${HASH}.jpg`);
+    mock().respond('pick_save_path', `/Users/me/Downloads/${HASH}.jpg`);
+    mock().respond('download_attachment', { savedPath: `/Users/me/Downloads/${HASH}.jpg` });
+    instance = mount(AttachmentMedia, {
+      target: target(),
+      props: {
+        view: { ...hashView(), kind: 'file', mimeType: 'application/octet-stream' },
+        role: 'assistant',
+      },
+    });
+    await settle();
+
+    const button = document.body.querySelector('[data-testid="att-download"]') as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    button.click();
+    await settle();
+
+    expect(mock().invocations).toContainEqual({
+      cmd: 'pick_save_path',
+      args: { title: 'Save attachment', defaultName: `${HASH}.jpg` },
+    });
+    expect(mock().invocations).toContainEqual({
+      cmd: 'download_attachment',
+      args: {
+        sourcePath: PAYLOAD,
+        destinationPath: `/Users/me/Downloads/${HASH}.jpg`,
+      },
+    });
+  });
+
+  it('keeps the original name when the command fails without an unhandled rejection', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/hash');
+    mock().respondWith('resolve_attachment_filename', () => {
+      throw { code: 'not_found', message: 'attachment not found' };
+    });
+    instance = mount(AttachmentMedia, {
+      target: target(),
+      props: {
+        view: { ...hashView(), kind: 'file', filename: 'failing-hash-123', payload: PAYLOAD },
+        role: 'assistant',
+      },
+    });
+    await settle();
+
+    expect(document.body.textContent).toContain('failing-hash-123');
+    expect(document.body.querySelectorAll('[role="alert"]')).toHaveLength(0);
+  });
+});

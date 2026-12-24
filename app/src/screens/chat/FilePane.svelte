@@ -35,6 +35,7 @@
   import TextViewer from './TextViewer.svelte';
   import VideoViewer from './VideoViewer.svelte';
   import { fileNameOf, parentDirectoryOf, viewerForPath, viewfileUrl } from './fileViewers';
+  import { hasExtension, resolveAttachmentFilename } from './attachmentNames';
   import { splitView } from './splitView.svelte';
   import type { FilePaneView } from './splitView.svelte';
 
@@ -288,7 +289,17 @@
     if (saving) return;
     saving = true;
     try {
-      const destination = await transport.invoke('pick_save_view_file_path', { name: title });
+      // An extension-less path (a backend media file stored as a bare hash)
+      // would otherwise propose a nameless save; the shell sniffs the
+      // extension from the bytes. Any failure keeps the current title.
+      const name = hasExtension(title)
+        ? title
+        : await resolveAttachmentFilename({
+            filename: title,
+            payload: pane.path,
+            source: 'file',
+          });
+      const destination = await transport.invoke('pick_save_view_file_path', { name });
       if (destination === null || destination === undefined || destination === '') return;
       await transport.invoke('save_view_file', {
         sourcePath: pane.path,

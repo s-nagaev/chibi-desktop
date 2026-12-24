@@ -9,6 +9,7 @@
  */
 import { transport } from '../../transport';
 import { asCmdError } from '../../transport/types';
+import { resolveAttachmentFilename } from './attachmentNames';
 import type { AttachmentView } from './media';
 
 /** The terminal states of one save attempt, for the caller's toast. */
@@ -24,9 +25,10 @@ export type AttachmentSaveOutcome =
  */
 export async function saveAttachmentFile(view: AttachmentView): Promise<AttachmentSaveOutcome> {
   try {
+    const defaultName = await resolveAttachmentFilename(view);
     const destination = await transport.invoke('pick_save_path', {
       title: 'Save attachment',
-      defaultName: view.filename,
+      defaultName,
     });
     if (destination === null || destination === undefined || destination === '') {
       return { status: 'cancelled' };

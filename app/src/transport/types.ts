@@ -790,6 +790,17 @@ export interface CommandMap {
     { savedPath: string },
   ];
   /**
+   * Display/save name for one stored attachment: returns `filename` with an
+   * extension sniffed from the file bytes when it has none. The source must
+   * be under the backend attachment storage or an approved file-pane path;
+   * names that already have an extension come back unchanged without disk
+   * access.
+   */
+  resolve_attachment_filename: [
+    { sourcePath: string; filename: string },
+    string,
+  ];
+  /**
    * Native multi-select file picker for the composer's upload affordance.
    * Cancel answers an empty list, never an error.
    */

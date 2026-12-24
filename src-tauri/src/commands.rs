@@ -1325,6 +1325,119 @@ pub(crate) async fn copy_attachment(
     })
 }
 
+/// How many leading bytes [`extension_for_bytes`] sniffs: enough for every
+/// magic signature the `infer` matcher knows.
+const SNIFF_BYTES: usize = 8 * 1024;
+
+/// Guessed file extension (without the dot) for a byte prefix, backed by
+/// `infer`. `None` when no signature matches.
+pub(crate) fn extension_for_bytes(bytes: &[u8]) -> Option<String> {
+    infer::get(bytes).map(|kind| kind.extension().to_owned())
+}
+
+/// Whether a file name already carries an extension (`name.png`). A lone
+/// leading dot (`.bashrc`) is a hidden name, not an extension, matching
+/// `Path::extension`.
+pub(crate) fn has_extension(filename: &str) -> bool {
+    Path::new(filename).extension().is_some()
+}
+
+/// Compose the resolved attachment name: a name that already has an
+/// extension is left untouched; otherwise the sniffed extension is appended
+/// to the requested base (the source file name when the base is empty). With
+/// nothing sniffed, the source path's own extension is the fallback, and with
+/// none there the name stays as given.
+pub(crate) fn compose_attachment_filename(
+    filename: &str,
+    source: &Path,
+    extension: Option<&str>,
+) -> String {
+    if has_extension(filename) {
+        return filename.to_owned();
+    }
+    let source_name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let source_stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(ext) = extension {
+        let base = if filename.is_empty() {
+            source_stem
+        } else {
+            filename.to_owned()
+        };
+        return format!("{base}.{ext}");
+    }
+    if let Some(ext) = source.extension().and_then(|ext| ext.to_str()) {
+        if filename.is_empty() {
+            return source_name;
+        }
+        return format!("{filename}.{ext}");
+    }
+    filename.to_owned()
+}
+
+/// The `resolve_attachment_filename` answer: fill in the missing extension
+/// of a stored attachment name by sniffing the first bytes of the file. A
+/// name that already has an extension is returned untouched without reading
+/// the disk. The source must be either under the backend attachment storage
+/// or an approved file-pane path (the same allowlist gate as
+/// `save_view_file`); arbitrary paths are refused.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn resolve_attachment_filename(
+    state: State<'_, AppState>,
+    source_path: String,
+    filename: String,
+) -> Result<String, CmdError> {
+    state
+        .resolve_attachment_filename(Path::new(&source_path), filename)
+        .await
+}
+
+impl AppState {
+    /// The logic behind `resolve_attachment_filename`, separated so tests can
+    /// drive it without a Tauri runtime.
+    pub async fn resolve_attachment_filename(
+        &self,
+        source: &Path,
+        filename: String,
+    ) -> Result<String, CmdError> {
+        if has_extension(&filename) {
+            return Ok(filename);
+        }
+        let canonical = match validate_attachment_path(source) {
+            Ok(path) => path,
+            Err(_) => self.resolve_view_file(source)?,
+        };
+        let bytes = sniff_file_head(&canonical).await?;
+        let extension = extension_for_bytes(&bytes);
+        Ok(compose_attachment_filename(
+            &filename,
+            &canonical,
+            extension.as_deref(),
+        ))
+    }
+}
+
+/// Read the first [`SNIFF_BYTES`] bytes of a validated file, off the async
+/// executor.
+async fn sniff_file_head(path: &Path) -> Result<Vec<u8>, CmdError> {
+    let path = path.to_path_buf();
+    let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let file = std::fs::File::open(&path)?;
+        let mut buf = Vec::with_capacity(SNIFF_BYTES);
+        file.take(SNIFF_BYTES as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    })
+    .await
+    .map_err(|e| CmdError::new(codes::FAILED, format!("sniff task failed: {e}")))?;
+    bytes.map_err(|e| CmdError::new(codes::IO, format!("could not read attachment: {e}")))
+}
+
 /// Whether two paths resolve to the same file through the filesystem's own
 /// identity (device and inode): a hard link to the source canonicalizes to
 /// its own path, so the path comparisons never catch it, and copying over it
@@ -2813,6 +2926,116 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, codes::INVALID_VALUE);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The byte sniffing behind `resolve_attachment_filename`: the extension
+    /// comes from the file bytes (not from a mime hint), and unknown bytes
+    /// answer `None`.
+    #[test]
+    fn extension_for_bytes_detects_common_media_types() {
+        let jpeg = [
+            0xff_u8, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46,
+        ];
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        let pdf = b"%PDF-1.7\n";
+        let mp3 = b"ID3\x04\x00\x00\x00\x00\x00\x00";
+
+        assert_eq!(extension_for_bytes(&jpeg), Some("jpg".to_owned()));
+        assert_eq!(extension_for_bytes(png), Some("png".to_owned()));
+        assert_eq!(extension_for_bytes(webp), Some("webp".to_owned()));
+        assert_eq!(extension_for_bytes(mp4), Some("mp4".to_owned()));
+        assert_eq!(extension_for_bytes(gif), Some("gif".to_owned()));
+        assert_eq!(extension_for_bytes(pdf), Some("pdf".to_owned()));
+        assert_eq!(extension_for_bytes(mp3), Some("mp3".to_owned()));
+        assert_eq!(extension_for_bytes(b"plain text, no signature"), None);
+        assert_eq!(extension_for_bytes(b""), None);
+    }
+
+    /// `has_extension` follows `Path::extension`: a dotted name has one, a
+    /// bare hash (and a hidden dotfile) does not.
+    #[test]
+    fn has_extension_matches_path_extension() {
+        assert!(has_extension("photo.png"));
+        assert!(has_extension("archive.tar.gz"));
+        assert!(!has_extension("c5a4a49145b54c9a94942b103345ffa3"));
+        assert!(!has_extension(".bashrc"));
+        assert!(!has_extension(""));
+    }
+
+    /// Name composition: a name with an existing extension is untouched, an
+    /// empty base falls back to the source file name stem, and an unknown
+    /// byte signature falls back to the source path's own extension.
+    #[test]
+    fn compose_attachment_filename_fills_only_the_missing_extension() {
+        let source = Path::new("/storage/media/1/42/abc");
+        assert_eq!(
+            compose_attachment_filename("report.pdf", source, Some("png")),
+            "report.pdf"
+        );
+        assert_eq!(
+            compose_attachment_filename("c5a4a491", source, Some("jpg")),
+            "c5a4a491.jpg"
+        );
+        assert_eq!(
+            compose_attachment_filename("", Path::new("/storage/media/1/42/cover"), Some("png")),
+            "cover.png"
+        );
+        assert_eq!(
+            compose_attachment_filename("c5a4a491", Path::new("/storage/media/1/42/abc.png"), None),
+            "c5a4a491.png"
+        );
+        assert_eq!(
+            compose_attachment_filename("c5a4a491", source, None),
+            "c5a4a491"
+        );
+        assert_eq!(compose_attachment_filename("", source, None), "");
+    }
+
+    /// The command's state logic: an allowlisted extension-less file gets the
+    /// sniffed extension, a name with an extension is returned without
+    /// touching the disk (even a nonexistent path), and an unapproved path is
+    /// refused.
+    #[tokio::test]
+    async fn resolve_attachment_filename_uses_the_view_allowlist_and_sniffs_bytes() {
+        let (state, root) = test_state("resolve-name").await;
+        let stored = root.join("stored-hash");
+        std::fs::write(&stored, [0xff_u8, 0xd8, 0xff, 0xe0, 0x00, 0x10]).unwrap();
+
+        // Not approved yet: the path is refused as not approved for viewing.
+        let err = state
+            .resolve_attachment_filename(&stored, "c5a4a49145b54c9a94942b103345ffa3".to_owned())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+
+        state.approve_view_file(&stored).unwrap();
+        let resolved = state
+            .resolve_attachment_filename(&stored, "c5a4a49145b54c9a94942b103345ffa3".to_owned())
+            .await
+            .expect("allowlisted file resolves");
+        assert_eq!(resolved, "c5a4a49145b54c9a94942b103345ffa3.jpg");
+
+        // An existing extension short-circuits before any disk access.
+        let resolved = state
+            .resolve_attachment_filename(
+                Path::new("/nonexistent/never/read.png"),
+                "already.png".to_owned(),
+            )
+            .await
+            .expect("existing extension is returned as-is");
+        assert_eq!(resolved, "already.png");
+
+        // An empty base uses the source file name.
+        let resolved = state
+            .resolve_attachment_filename(&stored, String::new())
+            .await
+            .expect("empty base resolves");
+        assert_eq!(resolved, "stored-hash.jpg");
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The asset URI is the webview's `convertFileSrc` shape: percent-encoded

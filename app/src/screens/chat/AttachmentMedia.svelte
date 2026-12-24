@@ -24,6 +24,7 @@
   import { lightbox } from './lightbox.svelte';
   import { captureVideoFrame, DEFAULT_FRAME_TIME } from './videoFrame';
   import { viewfileUrl } from './fileViewers';
+  import { resolveAttachmentFilename } from './attachmentNames';
 
   let {
     view,
@@ -40,6 +41,28 @@
 
   /** Failed image load (broken media): the placeholder renders instead. */
   let imageBroken = $state(false);
+
+  /**
+   * Name shown in the card and proposed when saving. A stored attachment
+   * may arrive without an extension; the shell resolves it from the file
+   * bytes. `view.filename` itself is never mutated: it is the identity key
+   * used by `data-att-filename` matching and the stored snapshots.
+   */
+  let resolvedName = $state<string | null>(null);
+  const displayName = $derived(resolvedName ?? view.filename);
+
+  $effect(() => {
+    const current = view;
+    let stale = false;
+    resolvedName = null;
+    resolveAttachmentFilename(current).then((name) => {
+      if (stale) return;
+      resolvedName = name;
+    });
+    return () => {
+      stale = true;
+    };
+  });
 
   const payloadNow = $derived(view.payload);
 
@@ -84,7 +107,7 @@
       playback.togglePause();
       return;
     }
-    playback.play(src, { kind: 'audio', label: view.filename, ownerChatId });
+    playback.play(src, { kind: 'audio', label: displayName, ownerChatId });
   }
 
   /** Seek from this row's bar: the store clamps and the channel follows. */
@@ -128,7 +151,7 @@
     try {
       const destination = await transport.invoke('pick_save_path', {
         title: 'Save attachment',
-        defaultName: view.filename,
+        defaultName: await resolveAttachmentFilename(view),
       });
       if (destination === null) return;
       await transport.invoke('download_attachment', {
@@ -287,12 +310,12 @@
 </script>
 
 {#if broken}
-  <div class="att-broken" data-testid="att-broken" role="img" aria-label="{view.filename} unavailable">
+  <div class="att-broken" data-testid="att-broken" role="img" aria-label="{displayName} unavailable">
     <span class="att-ico" aria-hidden="true">
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M4 1.5h5l3 3v10H4v-13z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9 1.5v3h3" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
     </span>
     <span class="att-fileinfo">
-      <span class="att-name">{view.filename}</span>
+      <span class="att-name">{displayName}</span>
       <span class="att-size">unavailable</span>
     </span>
   </div>
@@ -301,14 +324,14 @@
     <button
       type="button"
       class="att-thumb"
-      title="{view.filename}{sizeLabel ? ` · ${sizeLabel}` : ''}"
-      aria-label="Open image {view.filename}"
+      title="{displayName}{sizeLabel ? ` · ${sizeLabel}` : ''}"
+      aria-label="Open image {displayName}"
       onclick={openLightbox}
       data-testid="att-user-thumb"
     >
       <img
         {src}
-        alt={view.filename}
+        alt={displayName}
         loading="lazy"
         onerror={() => (imageBroken = true)}
       />
@@ -317,8 +340,8 @@
     <button
       type="button"
       class="att-thumb"
-      title="{view.filename}{sizeLabel ? ` · ${sizeLabel}` : ''}"
-      aria-label="Open video {view.filename}"
+      title="{displayName}{sizeLabel ? ` · ${sizeLabel}` : ''}"
+      aria-label="Open video {displayName}"
       onclick={openLightbox}
       data-testid="att-user-video"
     >
@@ -329,7 +352,7 @@
     <span class="att-chip" data-testid="att-user-audio">
       <span class="att-playbtn" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M3.2 1.8v6.4l5-3.2-5-3.2z" fill="currentColor"/></svg></span>
       <span class="att-fileinfo">
-        <span class="att-name">{view.filename}</span>
+        <span class="att-name">{displayName}</span>
         {#if sizeLabel}<span class="att-size">{sizeLabel}</span>{/if}
       </span>
     </span>
@@ -339,7 +362,7 @@
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M4 1.5h5l3 3v10H4v-13z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9 1.5v3h3" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
       </span>
       <span class="att-fileinfo">
-        <span class="att-name">{view.filename}</span>
+        <span class="att-name">{displayName}</span>
         {#if sizeLabel}<span class="att-size">{sizeLabel}</span>{/if}
       </span>
       {#if view.source === 'file'}
@@ -347,7 +370,7 @@
           type="button"
           class="att-act dl"
           title="Download"
-          aria-label="Download {view.filename}"
+          aria-label="Download {displayName}"
           disabled={downloading}
           onclick={() => void download()}
           data-testid="att-download"
@@ -363,17 +386,17 @@
       <button
         type="button"
         class="att-canvas"
-        aria-label="Open full size {view.filename}"
+        aria-label="Open full size {displayName}"
         onclick={openLightbox}
         data-testid="att-image-open"
       >
-        <img {src} alt={view.filename} loading="lazy" onerror={() => (imageBroken = true)} />
+        <img {src} alt={displayName} loading="lazy" onerror={() => (imageBroken = true)} />
         <span class="att-zoom">
           <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M7.5 1.5h3v3M4.5 10.5h-3v-3M10.5 1.5L7 5M1.5 10.5L5 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
           open full size
         </span>
       </button>
-      <figcaption>{view.filename}{sizeLabel ? ` · ${sizeLabel}` : ''}</figcaption>
+      <figcaption>{displayName}{sizeLabel ? ` · ${sizeLabel}` : ''}</figcaption>
     </figure>
   {:else if view.kind === 'video' && src}
     <div class="att-video" data-testid="att-video">
@@ -384,7 +407,7 @@
         type="button"
         class="att-video-stage"
         title="Open in fullscreen"
-        aria-label="Open video {view.filename} in fullscreen"
+        aria-label="Open video {displayName} in fullscreen"
         onclick={openLightbox}
         bind:this={videoStage}
         data-testid="att-video-open"
@@ -431,13 +454,13 @@
         <span class="att-video-fill" style="width: {videoFill}%"></span>
       </div>
       <div class="att-video-foot">
-        <span class="att-name">{view.filename}</span>
+        <span class="att-name">{displayName}</span>
         {#if sizeLabel}<span class="att-size">{sizeLabel}</span>{/if}
         <button
           type="button"
           class="att-expand"
           title="Open in fullscreen"
-          aria-label="Open video {view.filename} in fullscreen"
+          aria-label="Open video {displayName} in fullscreen"
           onclick={openLightbox}
           data-testid="att-video-expand"
         >
@@ -451,7 +474,7 @@
         type="button"
         class="att-playbtn"
         title={activePlaying ? 'Pause' : 'Play'}
-        aria-label="{activePlaying ? 'Pause' : 'Play'} {view.filename}"
+        aria-label="{activePlaying ? 'Pause' : 'Play'} {displayName}"
         onclick={toggleAudio}
         data-testid="att-audio-toggle"
       >
@@ -462,7 +485,7 @@
         {/if}
       </button>
       <span class="att-audio-mid">
-        <span class="att-track">{view.filename}</span>
+        <span class="att-track">{displayName}</span>
         <input
           type="range"
           class="att-progress"
@@ -473,7 +496,7 @@
           value={shownPosition}
           disabled={!active}
           oninput={seekAudio}
-          aria-label="Seek {view.filename}"
+          aria-label="Seek {displayName}"
           data-testid="att-audio-progress"
         />
       </span>
@@ -488,7 +511,7 @@
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4 1.5h5l3 3v10H4v-13z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9 1.5v3h3" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M6 8h4M6 10.5h4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
       </span>
       <span class="att-fileinfo">
-        <span class="att-name">{view.filename}</span>
+        <span class="att-name">{displayName}</span>
         {#if sizeLabel}<span class="att-size">{sizeLabel}</span>{/if}
       </span>
       <button
@@ -508,7 +531,7 @@
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4 1.5h5l3 3v10H4v-13z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9 1.5v3h3" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
       </span>
       <span class="att-fileinfo">
-        <span class="att-name">{view.filename}</span>
+        <span class="att-name">{displayName}</span>
         {#if view.caption}<span class="att-size">{view.caption}</span>{/if}
       </span>
     </div>

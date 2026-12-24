@@ -86,4 +86,48 @@ describe('saveAttachmentFile', () => {
     expect(outcome).toEqual({ status: 'failed', reason: 'save picker was dropped' });
     expect(mock().invocations.map((i) => i.cmd)).toEqual(['pick_save_path']);
   });
+
+  it('resolves an extension-less filename from the file bytes before the save dialog', async () => {
+    const hash = 'c5a4a49145b54c9a94942b103345ffa3';
+    const payload = `/storage/media/-100/9003/${hash}`;
+    mock()
+      .respond('resolve_attachment_filename', `${hash}.jpg`)
+      .respond('pick_save_path', `/Users/me/Downloads/${hash}.jpg`)
+      .respond('download_attachment', { savedPath: `/Users/me/Downloads/${hash}.jpg` });
+    freshInvocations();
+
+    const outcome = await saveAttachmentFile(
+      view({ kind: 'image', mimeType: 'image/png', filename: hash, payload }),
+    );
+
+    expect(outcome).toEqual({
+      status: 'saved',
+      destination: `/Users/me/Downloads/${hash}.jpg`,
+    });
+    expect(mock().invocations.map((i) => ({ cmd: i.cmd, args: i.args }))).toEqual([
+      {
+        cmd: 'resolve_attachment_filename',
+        args: { sourcePath: payload, filename: hash },
+      },
+      {
+        cmd: 'pick_save_path',
+        args: { title: 'Save attachment', defaultName: `${hash}.jpg` },
+      },
+      {
+        cmd: 'download_attachment',
+        args: { sourcePath: payload, destinationPath: `/Users/me/Downloads/${hash}.jpg` },
+      },
+    ]);
+  });
+
+  it('does not invoke resolve_attachment_filename for a name that has an extension', async () => {
+    mock()
+      .respond('pick_save_path', DESTINATION)
+      .respond('download_attachment', { savedPath: DESTINATION });
+    freshInvocations();
+
+    await saveAttachmentFile(view());
+
+    expect(mock().invocations.map((i) => i.cmd)).not.toContain('resolve_attachment_filename');
+  });
 });

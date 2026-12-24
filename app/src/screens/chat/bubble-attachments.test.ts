@@ -439,6 +439,51 @@ describe('user attachment grid (mockup .att-grid)', () => {
   });
 });
 
+describe('extension-less attachment names (backend-stored media hash)', () => {
+  const HASH = 'c5a4a49145b54c9a94942b103345ffa3';
+  const PAYLOAD = `/data/media/-100/9003/${HASH}`;
+
+  it('shows the resolved name with its extension but keeps data-att-filename as the hash', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/encoded');
+    mock().respond('resolve_attachment_filename', `${HASH}.jpg`);
+    const { message } = messageWith(
+      [view({ kind: 'file', mimeType: 'application/octet-stream', filename: HASH, payload: PAYLOAD })],
+      'assistant',
+    );
+    await mountBubble(message);
+
+    const tag = document.body.querySelector('[data-att-payload]') as HTMLElement;
+    expect(tag.getAttribute('data-att-filename')).toBe(HASH);
+    expect(tag.getAttribute('data-att-payload')).toBe(PAYLOAD);
+    const card = document.body.querySelector('[data-testid="att-file"]') as HTMLElement;
+    expect(card.textContent).toContain(`${HASH}.jpg`);
+    expect(mock().invocations).toContainEqual({
+      cmd: 'resolve_attachment_filename',
+      args: { sourcePath: PAYLOAD, filename: HASH },
+    });
+  });
+
+  // An unhandled rejection would fail the vitest run itself: the helper
+  // swallows the command failure, so the bubble stays on the original name.
+  it('keeps the original name when the command fails', async () => {
+    mock().respond('attachment_asset_uri', 'asset://localhost/encoded');
+    mock().respondWith('resolve_attachment_filename', () => {
+      throw { code: 'not_found', message: 'attachment not found' };
+    });
+    const failing = 'failing-hash-0123456789abcdef0123456789abcdef';
+    const payload = `/data/media/-100/9003/${failing}`;
+    const { message } = messageWith(
+      [view({ kind: 'file', mimeType: 'application/octet-stream', filename: failing, payload })],
+      'assistant',
+    );
+    await mountBubble(message);
+
+    const card = document.body.querySelector('[data-testid="att-file"]') as HTMLElement;
+    expect(card.textContent).toContain(failing);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+});
+
 describe('asset URI resolution cache', () => {
   it('keeps a failed resolution failed across a remount with one command round trip', async () => {
     mock().respond('attachment_asset_uri', new Error('invalid_value'));

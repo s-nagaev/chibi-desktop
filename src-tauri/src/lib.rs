@@ -148,6 +148,7 @@ pub fn run() {
             commands::list_models,
             commands::get_attachments,
             commands::download_attachment,
+            commands::resolve_attachment_filename,
             commands::pick_upload_files,
             commands::pick_save_path,
             commands::stage_upload,
