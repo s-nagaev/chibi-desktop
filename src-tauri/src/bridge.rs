@@ -78,6 +78,9 @@ pub const EVENT_TOOL_EVENT: &str = "backend://tool_event";
 pub const EVENT_CWD_UPDATE: &str = "backend://cwd_update";
 /// Agent-initiated thread rename (`thread_renamed` frame, section 8.4).
 pub const EVENT_THREAD_RENAMED: &str = "backend://thread_renamed";
+/// The `show_file` tool asked the client to display an existing file
+/// (`show_file` frame, opt-in via the `file_viewer` capability).
+pub const EVENT_SHOW_FILE: &str = "backend://show_file";
 /// Structured model catalog (answer to a `models` request).
 pub const EVENT_MODELS: &str = "backend://models";
 /// Live-push media attachment (interactive `request_id` or background
@@ -1719,6 +1722,7 @@ fn spawn_live_pumps(
             sink.clone(),
             tables.clone(),
         ),
+        show_file_pump(pipeline.subscribe_show_file(), sink.clone(), tables.clone()),
         models_pump(pipeline.subscribe_models(), sink.clone()),
         attachment_pump(
             pipeline.subscribe_attachments(),
@@ -1975,6 +1979,46 @@ fn thread_renamed_pump(
                             "threadId": thread_id,
                             "name": update.name,
                         }),
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// The `show_file` tool arrives as a `show_file` frame keyed by the backend's
+/// wire thread id, like a rename: there is no request to correlate, and the
+/// payload only tells the client which file to display. The submit-time
+/// reverse table resolves the local thread UUID; an unresolvable wire id gets
+/// a diagnostics trace and the frame is dropped, exactly like a rename: the
+/// event never reaches the webview without a thread to display it on. The
+/// pump only routes: approving the path for the `viewfile://` protocol is the
+/// frontend's job and is not touched here.
+fn show_file_pump(
+    mut rx: broadcast::Receiver<chibi_client::request_pipeline::ShowFileUpdate>,
+    sink: Arc<dyn EventSink>,
+    tables: Arc<Tables>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(update) => {
+                    let Some(thread_id) = tables.thread_by_wire(update.thread_id) else {
+                        chibi_client::diag::append_client_event(format!(
+                            "show_file for unknown wire id {} dropped",
+                            update.thread_id
+                        ));
+                        continue;
+                    };
+                    sink.emit(
+                        EVENT_SHOW_FILE,
+                        no_nulls(json!({
+                            "threadId": thread_id,
+                            "path": update.path,
+                            "requestId": update.request_id,
+                        })),
                     );
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -3012,6 +3056,64 @@ mod tests {
         assert!(
             events[0].get("threadId").is_some(),
             "threadId is always present, never null: {events:?}"
+        );
+    }
+
+    /// The show-file pump routes a `show_file` frame through the submit-time
+    /// reverse wire table and emits the local thread UUID with the path: the
+    /// `requestId` rides along when the frame named one and is stripped by
+    /// `no_nulls` otherwise. An unknown wire id is dropped with a diagnostics
+    /// trace and no event at all: the pump never forwards a path without a
+    /// thread to open it on.
+    #[tokio::test]
+    async fn show_file_pump_resolves_known_ids_and_drops_unknown_ones() {
+        use chibi_client::request_pipeline::ShowFileUpdate;
+
+        let (tx, _rx) = broadcast::channel::<ShowFileUpdate>(8);
+        let sink = RecordingSink::new();
+        let tables = Arc::new(Tables::default());
+        let known = "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071";
+        tables.register("r1", known);
+
+        let handle = show_file_pump(tx.subscribe(), Arc::new(sink.clone()), tables);
+
+        tx.send(ShowFileUpdate {
+            request_id: Some("r1".to_owned()),
+            thread_id: wire_thread_id(known),
+            path: "/Users/dev/notes.md".to_owned(),
+        })
+        .expect("known-id show_file is delivered");
+        tx.send(ShowFileUpdate {
+            request_id: None,
+            thread_id: wire_thread_id(known),
+            path: "/Users/dev/plot.png".to_owned(),
+        })
+        .expect("request-less show_file is delivered");
+        tx.send(ShowFileUpdate {
+            request_id: Some("r1".to_owned()),
+            thread_id: wire_thread_id("thread-the-bridge-never-saw"),
+            path: "/Users/dev/ghost.md".to_owned(),
+        })
+        .expect("unknown-id show_file is delivered");
+        drop(tx);
+        handle
+            .await
+            .expect("the pump exits when the channel closes");
+
+        let events = sink.payloads(EVENT_SHOW_FILE);
+        assert_eq!(
+            events.len(),
+            2,
+            "only the resolvable frames are emitted: {events:?}"
+        );
+        assert_eq!(events[0]["threadId"], json!(known));
+        assert_eq!(events[0]["path"], json!("/Users/dev/notes.md"));
+        assert_eq!(events[0]["requestId"], json!("r1"));
+        assert_eq!(events[1]["threadId"], json!(known));
+        assert_eq!(events[1]["path"], json!("/Users/dev/plot.png"));
+        assert!(
+            events[1].get("requestId").is_none(),
+            "a null requestId stays off the payload: {events:?}"
         );
     }
 

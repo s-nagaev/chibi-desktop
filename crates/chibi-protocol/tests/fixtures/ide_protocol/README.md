@@ -81,6 +81,16 @@ drained before the terminal write of the request it was scheduled during. A sess
 `valid_session_*` scenario — no `thread_renamed` frames are ever emitted to a client that did not
 opt in.
 
+### `valid_show_file_input.jsonl` / `valid_show_file_output.jsonl`
+File display requests (requires the `capabilities.file_viewer` opt-in): `initialize(file_viewer)` -> `ready`
+(identical to the canonical one, the server never advertises `file_viewer` in `ready.capabilities`; the client
+opt-in is the only gate) -> `request` -> `status(running)` -> `show_file` -> `result`.
+
+The `show_file` frame is non-terminal and thread-scoped: it carries `thread_id`, the canonical `path` of an
+existing regular file, and a nullable `request_id` (the owning request when the tool ran inside one, `null`
+otherwise). Emission is gated on the `file_viewer` opt-in; the backend offers the `show_file` tool only to a
+client that declared it.
+
 ### `valid_models_input.jsonl` / `valid_models_output.jsonl`
 Structured model listing for a client that sees `ready.capabilities.models`:
 `initialize` → `ready` → `models` → `models_result`.

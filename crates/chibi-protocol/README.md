@@ -12,7 +12,7 @@ Extracted verbatim from chibi-tui's `src/protocol.rs` (design-doc section 2.1).
 
 - `tests/round_trip.rs` — round-trip for every frame type + compact-JSON
   wire-format exactness (`separators=(",", ":")`, one physical line).
-- `tests/protocol_fixtures.rs` — conformance over the 15-file fixture union
+- `tests/protocol_fixtures.rs` — conformance over the 19-file fixture union
   in `tests/fixtures/ide_protocol/`.
 - `tests/fixture_drift.rs` — byte-compare against the canonical fixtures in
   the chibi repo (ignored by default; needs the chibi checkout).

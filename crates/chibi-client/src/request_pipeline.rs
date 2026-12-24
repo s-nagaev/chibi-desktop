@@ -196,6 +196,20 @@ pub struct ThreadRenamedUpdate {
     pub name: String,
 }
 
+/// A `show_file` frame: the backend's `show_file` tool asked the client to
+/// display an existing file (opt-in via `capabilities.file_viewer` at
+/// handshake). Thread-scoped like [`ThreadRenamedUpdate`]: it carries no
+/// request lifecycle, and `request_id` is the owning request when the tool
+/// ran inside one (`None` for a thread with no request context). `path` is a
+/// canonical absolute path the backend already verified is an existing
+/// regular file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShowFileUpdate {
+    pub request_id: Option<String>,
+    pub thread_id: i64,
+    pub path: String,
+}
+
 /// Answer to one `models` request, delivered from a `models_result` frame.
 /// Request-scoped by correlation only: the models request registers NO
 /// pending entry (nothing about it is terminal for a chat request), so the
@@ -495,6 +509,7 @@ pub struct RequestPipeline {
     background_tx: broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: broadcast::Sender<CwdUpdateUpdate>,
     thread_renamed_tx: broadcast::Sender<ThreadRenamedUpdate>,
+    show_file_tx: broadcast::Sender<ShowFileUpdate>,
     delta_tx: broadcast::Sender<DeltaUpdate>,
     models_tx: broadcast::Sender<ModelsResultUpdate>,
     attachment_tx: broadcast::Sender<AttachmentUpdate>,
@@ -651,6 +666,7 @@ impl RequestPipeline {
         let (background_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (cwd_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (thread_renamed_tx, _) = broadcast::channel(status_channel_capacity.max(1));
+        let (show_file_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (delta_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (models_tx, _) = broadcast::channel(status_channel_capacity.max(1));
         let (attachment_tx, _) = broadcast::channel(status_channel_capacity.max(1));
@@ -667,6 +683,7 @@ impl RequestPipeline {
             background_tx.clone(),
             cwd_tx.clone(),
             thread_renamed_tx.clone(),
+            show_file_tx.clone(),
             delta_tx.clone(),
             models_tx.clone(),
             attachment_tx.clone(),
@@ -689,6 +706,7 @@ impl RequestPipeline {
             background_tx,
             cwd_tx,
             thread_renamed_tx,
+            show_file_tx,
             delta_tx,
             models_tx,
             attachment_tx,
@@ -927,6 +945,15 @@ impl RequestPipeline {
         self.thread_renamed_tx.subscribe()
     }
 
+    /// Subscribe to file display requests (`show_file` frames, emitted only
+    /// for clients that declared `capabilities.file_viewer`). Same broadcast
+    /// semantics as [`RequestPipeline::subscribe_thread_renamed`]: these
+    /// frames carry no request lifecycle and can never consume a request's
+    /// final-outcome receiver.
+    pub fn subscribe_show_file(&self) -> broadcast::Receiver<ShowFileUpdate> {
+        self.show_file_tx.subscribe()
+    }
+
     /// Subscribe to structured model catalogs (`models_result` frames, emitted
     /// only for clients whose backend advertised `capabilities.models`). Same
     /// broadcast semantics as [`RequestPipeline::subscribe_status`]: these
@@ -1069,6 +1096,7 @@ async fn actor_loop(
     background_tx: broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: broadcast::Sender<CwdUpdateUpdate>,
     thread_renamed_tx: broadcast::Sender<ThreadRenamedUpdate>,
+    show_file_tx: broadcast::Sender<ShowFileUpdate>,
     delta_tx: broadcast::Sender<DeltaUpdate>,
     models_tx: broadcast::Sender<ModelsResultUpdate>,
     attachment_tx: broadcast::Sender<AttachmentUpdate>,
@@ -1146,6 +1174,7 @@ async fn actor_loop(
                         &background_tx,
                         &cwd_tx,
                         &thread_renamed_tx,
+                        &show_file_tx,
                         &delta_tx,
                         &models_tx,
                         &attachment_tx,
@@ -1527,6 +1556,7 @@ async fn dispatch_frame(
     background_tx: &broadcast::Sender<BackgroundMessageUpdate>,
     cwd_tx: &broadcast::Sender<CwdUpdateUpdate>,
     thread_renamed_tx: &broadcast::Sender<ThreadRenamedUpdate>,
+    show_file_tx: &broadcast::Sender<ShowFileUpdate>,
     delta_tx: &broadcast::Sender<DeltaUpdate>,
     models_tx: &broadcast::Sender<ModelsResultUpdate>,
     attachment_tx: &broadcast::Sender<AttachmentUpdate>,
@@ -1619,6 +1649,22 @@ async fn dispatch_frame(
         // lifecycle.
         ServerMessage::ThreadRenamed { thread_id, name } => {
             let _ = thread_renamed_tx.send(ThreadRenamedUpdate { thread_id, name });
+        }
+        // The show_file tool asked the client to display an existing file:
+        // fan out to the show-file channel and leave every pending entry
+        // untouched: the frame is NON-terminal and thread-scoped, and its
+        // `request_id` (when present) only labels the owning request, never
+        // the lifecycle.
+        ServerMessage::ShowFile {
+            request_id,
+            thread_id,
+            path,
+        } => {
+            let _ = show_file_tx.send(ShowFileUpdate {
+                request_id,
+                thread_id,
+                path,
+            });
         }
         // Streaming text delta: request-scoped, NON-terminal, pure
         // frontend-state update — like `agent_event`/`cwd_update` it must
@@ -2158,6 +2204,41 @@ mod tests {
         }
     }
 
+    /// `show_file` lines parse through the reader seam into the dedicated
+    /// variant in both wire shapes: the owning `request_id` and the explicit
+    /// `null` the backend writes when no request context exists.
+    #[test]
+    fn show_file_lines_parse_through_reader() {
+        let line =
+            r#"{"type":"show_file","request_id":"r1","thread_id":7,"path":"/Users/dev/notes.md"}"#;
+        match parse_frame(line, &DiagLogSink).expect("show_file frame parses") {
+            ServerMessage::ShowFile {
+                request_id,
+                thread_id,
+                path,
+            } => {
+                assert_eq!(request_id.as_deref(), Some("r1"));
+                assert_eq!(thread_id, 7);
+                assert_eq!(path, "/Users/dev/notes.md");
+            }
+            other => panic!("expected ShowFile, got {other:?}"),
+        }
+
+        let background =
+            r#"{"type":"show_file","request_id":null,"thread_id":7,"path":"/Users/dev/notes.md"}"#;
+        match parse_frame(background, &DiagLogSink).expect("request-less show_file parses") {
+            ServerMessage::ShowFile {
+                request_id,
+                thread_id,
+                ..
+            } => {
+                assert_eq!(request_id, None);
+                assert_eq!(thread_id, 7);
+            }
+            other => panic!("expected ShowFile, got {other:?}"),
+        }
+    }
+
     /// Non-terminal lifecycle: an `agent_event` frame fans out to the
     /// agent-event channel but must NEVER resolve the request's pending
     /// final-outcome receiver — unlike `result`/`error`, the pending entry
@@ -2170,6 +2251,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -2196,6 +2278,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2239,6 +2322,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -2265,6 +2349,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2307,6 +2392,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2345,6 +2431,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -2369,6 +2456,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2395,6 +2483,7 @@ mod tests {
         let (background_tx, mut background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -2421,6 +2510,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2464,6 +2554,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, mut cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -2490,6 +2581,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2528,6 +2620,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, mut thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -2554,6 +2647,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2581,6 +2675,112 @@ mod tests {
         );
     }
 
+    /// Non-terminal lifecycle: a `show_file` frame fans out to the
+    /// show-file channel and must NEVER resolve any request's pending
+    /// final-outcome receiver, whether or not it names an owning request id.
+    #[tokio::test]
+    async fn show_file_dispatch_never_resolves_pending() {
+        let (status_tx, _status_rx) = broadcast::channel(4);
+        let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
+        let (background_tx, _background_rx) = broadcast::channel(4);
+        let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        // Subscribed the way `subscribe_show_file` does: the receiver has to
+        // be attached before the frame is dispatched.
+        let (show_file_tx, _) = broadcast::channel(4);
+        let mut show_file_rx = show_file_tx.subscribe();
+        let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
+        let (global_tx, _global_rx) = broadcast::channel(4);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        let mut state = ActorState {
+            stdin: None,
+            reaper: None,
+            pending: HashMap::new(),
+            broken_reason: None,
+        };
+        state.pending.insert("r1".to_owned(), result_tx);
+
+        let frame: ServerMessage = serde_json::from_str(
+            r#"{"type":"show_file","request_id":"r1","thread_id":42,"path":"/Users/dev/notes.md"}"#,
+        )
+        .expect("show_file frame parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &show_file_tx,
+            &delta_tx,
+            &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
+            &global_tx,
+            frame,
+        )
+        .await;
+
+        assert!(
+            state.pending.contains_key("r1"),
+            "show_file frame must not consume the pending entry"
+        );
+        assert!(
+            result_rx.try_recv().is_err(),
+            "final-outcome receiver must stay unresolved"
+        );
+        let update = show_file_rx.try_recv().expect("show_file fanned out");
+        assert_eq!(
+            update,
+            ShowFileUpdate {
+                request_id: Some("r1".to_owned()),
+                thread_id: 42,
+                path: "/Users/dev/notes.md".to_owned(),
+            }
+        );
+
+        // A frame outside a request context still fans out, with no owner.
+        let frame: ServerMessage = serde_json::from_str(
+            r#"{"type":"show_file","request_id":null,"thread_id":42,"path":"/Users/dev/plot.png"}"#,
+        )
+        .expect("request-less show_file frame parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &show_file_tx,
+            &delta_tx,
+            &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
+            &global_tx,
+            frame,
+        )
+        .await;
+        let update = show_file_rx.try_recv().expect("show_file fanned out");
+        assert_eq!(
+            update,
+            ShowFileUpdate {
+                request_id: None,
+                thread_id: 42,
+                path: "/Users/dev/plot.png".to_owned(),
+            }
+        );
+        assert!(
+            state.pending.contains_key("r1"),
+            "a request-less frame must not consume the pending entry"
+        );
+    }
+
     /// Non-terminal lifecycle: a `delta` frame fans out to the delta
     /// channel and must NEVER resolve the request's pending final-outcome
     /// receiver — the terminal `result` stays authoritative.
@@ -2592,6 +2792,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, mut delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -2618,6 +2819,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2658,6 +2860,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -2684,6 +2887,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2768,6 +2972,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, mut models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -2794,6 +2999,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2838,6 +3044,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, mut models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -2864,6 +3071,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2902,6 +3110,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (attachment_tx, mut attachment_rx) = broadcast::channel(4);
@@ -2928,6 +3137,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2960,6 +3170,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,
@@ -2985,6 +3196,7 @@ mod tests {
         let (background_tx, _background_rx) = broadcast::channel(4);
         let (cwd_tx, _cwd_rx) = broadcast::channel(4);
         let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
         let (delta_tx, _delta_rx) = broadcast::channel(4);
         let (models_tx, _models_rx) = broadcast::channel(4);
         let (attachment_tx, _attachment_rx) = broadcast::channel(4);
@@ -3011,6 +3223,7 @@ mod tests {
             &background_tx,
             &cwd_tx,
             &thread_renamed_tx,
+            &show_file_tx,
             &delta_tx,
             &models_tx,
             &attachment_tx,

@@ -27,6 +27,7 @@ fn client_frames() -> Vec<ClientMessage> {
                 thread_renames: true,
                 tool_events: true,
                 media: true,
+                file_viewer: true,
             }),
         },
         ClientMessage::Request {
@@ -158,6 +159,20 @@ fn server_frames() -> Vec<ServerMessage> {
         ServerMessage::ThreadRenamed {
             thread_id: 42,
             name: "Refactor auth module".into(),
+        },
+        // The `show_file` frame: a canonical signature of the tool's request,
+        // carrying the owning request id when the tool ran inside one.
+        ServerMessage::ShowFile {
+            request_id: Some("01HXY9KSHOWFILE".into()),
+            thread_id: 42,
+            path: "/Users/dev/notes.md".into(),
+        },
+        // The same frame outside a request context: the backend spells the
+        // `request_id` out as null instead of omitting the key.
+        ServerMessage::ShowFile {
+            request_id: None,
+            thread_id: 42,
+            path: "/Users/dev/notes.md".into(),
         },
         ServerMessage::ModelsResult {
             request_id: "01HXY9K5MODELS0".into(),
