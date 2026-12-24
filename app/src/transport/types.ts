@@ -957,6 +957,12 @@ export interface CommandMap {
    */
   voice_download_model: [{ model?: string }, DownloadStart];
   app_version: [undefined, string];
+  /**
+   * Open one web URL (`http` or `https` only; anything else fails with
+   * `invalid_value`) in the system browser. The shell hands the URL to the
+   * platform opener as a single argument, so the webview never navigates.
+   */
+  open_external: [{ url: string }, void];
 }
 
 export type BackendCommand = keyof CommandMap;

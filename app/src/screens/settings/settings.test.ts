@@ -1082,6 +1082,30 @@ describe('SettingsScreen voice block (app-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('opens the About card project links in the system browser', async () => {
+    mock().respond('open_external', undefined);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    const expected = [
+      ['settings-link-repository', 'https://github.com/sergio/chibi-desktop'],
+      ['settings-link-documentation', 'https://github.com/sergio/chibi-desktop#readme'],
+      ['settings-link-issues', 'https://github.com/sergio/chibi-desktop/issues'],
+    ] as const;
+    for (const [testid, url] of expected) {
+      const link = q(el, `[data-testid="${testid}"]`) as HTMLAnchorElement;
+      expect(link).not.toBeNull();
+      const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+      link.dispatchEvent(event);
+      flushSync();
+
+      expect(event.defaultPrevented).toBe(true);
+      expect(mock().invocations.at(-1)).toEqual({ cmd: 'open_external', args: { url } });
+    }
+
+    unmount(instance);
+  });
+
   it('shows no download hint when the model status is unavailable', async () => {
     mock().respond('voice_model_status', new Error('voice_model_status failed'));
     const { instance, el } = mountScreen();

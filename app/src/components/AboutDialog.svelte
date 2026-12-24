@@ -8,6 +8,7 @@
    */
   import { onMount } from 'svelte';
 
+  import { openExternalLink } from '../lib/openExternal';
   import { connection } from '../stores/connection.svelte';
   import { transport } from '../transport';
   import type { BackendInfo } from '../transport/types';
@@ -28,9 +29,9 @@
   );
 
   const LINKS = [
-    { href: 'https://github.com/sergio/chibi-desktop', label: 'Repository' },
-    { href: 'https://github.com/sergio/chibi-desktop#readme', label: 'Documentation' },
-    { href: 'https://github.com/sergio/chibi-desktop/issues', label: 'Report an issue' },
+    { id: 'repository', href: 'https://github.com/sergio/chibi-desktop', label: 'Repository' },
+    { id: 'documentation', href: 'https://github.com/sergio/chibi-desktop#readme', label: 'Documentation' },
+    { id: 'issues', href: 'https://github.com/sergio/chibi-desktop/issues', label: 'Report an issue' },
   ] as const;
 
   onMount(() => {
@@ -118,7 +119,14 @@
     </dl>
     <div class="links">
       {#each LINKS as link (link.href)}
-        <a href={link.href} title={link.label}>{link.label}</a>
+        <a
+          href={link.href}
+          title={link.label}
+          data-testid={`about-link-${link.id}`}
+          onclick={(event) => openExternalLink(event, link.href)}
+        >
+          {link.label}
+        </a>
       {/each}
     </div>
   </div>

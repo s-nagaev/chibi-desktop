@@ -11,6 +11,7 @@
   import { onMount, tick } from 'svelte';
 
   import { router } from '../lib/router.svelte';
+  import { openExternalLink } from '../lib/openExternal';
   import { groupVoicesByLanguage } from '../lib/speech';
   import { connection } from '../stores/connection.svelte';
   import { appSettings } from '../stores/settings.svelte';
@@ -1248,9 +1249,30 @@
               <p>Project links.</p>
             </div>
             <div class="control links-row">
-              <a href="https://github.com/sergio/chibi-desktop" title="Repository">Repository</a>
-              <a href="https://github.com/sergio/chibi-desktop#readme" title="Documentation">Documentation</a>
-              <a href="https://github.com/sergio/chibi-desktop/issues" title="Report an issue">Report an issue</a>
+              <a
+                href="https://github.com/sergio/chibi-desktop"
+                title="Repository"
+                data-testid="settings-link-repository"
+                onclick={(event) => openExternalLink(event, 'https://github.com/sergio/chibi-desktop')}
+              >
+                Repository
+              </a>
+              <a
+                href="https://github.com/sergio/chibi-desktop#readme"
+                title="Documentation"
+                data-testid="settings-link-documentation"
+                onclick={(event) => openExternalLink(event, 'https://github.com/sergio/chibi-desktop#readme')}
+              >
+                Documentation
+              </a>
+              <a
+                href="https://github.com/sergio/chibi-desktop/issues"
+                title="Report an issue"
+                data-testid="settings-link-issues"
+                onclick={(event) => openExternalLink(event, 'https://github.com/sergio/chibi-desktop/issues')}
+              >
+                Report an issue
+              </a>
             </div>
           </div>
         </div>

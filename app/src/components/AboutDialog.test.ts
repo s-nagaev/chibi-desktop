@@ -115,6 +115,58 @@ describe('AboutDialog', () => {
     expect(text('about-backend')).toBe('—');
   });
 
+  it('sends each project link to open_external and prevents the webview navigation', async () => {
+    mock()
+      .respond('app_version', '0.1.0')
+      .respond('get_backend_info', BACKEND_INFO)
+      .respond('open_external', undefined);
+    open();
+    await vi.waitFor(() => expect(text('about-version')).toBe('0.1.0'));
+
+    const expected = [
+      ['about-link-repository', 'https://github.com/sergio/chibi-desktop'],
+      ['about-link-documentation', 'https://github.com/sergio/chibi-desktop#readme'],
+      ['about-link-issues', 'https://github.com/sergio/chibi-desktop/issues'],
+    ] as const;
+    const locationBefore = window.location.href;
+
+    for (const [testid, url] of expected) {
+      const link = el(testid) as HTMLAnchorElement;
+      expect(link).not.toBeNull();
+      const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+      link.dispatchEvent(event);
+      flushSync();
+
+      expect(event.defaultPrevented).toBe(true);
+      await vi.waitFor(() => {
+        expect(mock().invocations.at(-1)).toEqual({ cmd: 'open_external', args: { url } });
+      });
+    }
+    expect(window.location.href).toBe(locationBefore);
+    expect(closed).toBe(0);
+  });
+
+  it('swallows an open_external failure without navigating or rejecting', async () => {
+    mock()
+      .respond('app_version', '0.1.0')
+      .respond('get_backend_info', BACKEND_INFO)
+      .respond('open_external', new Error('opener missing'));
+    open();
+    await vi.waitFor(() => expect(text('about-version')).toBe('0.1.0'));
+
+    const link = el('about-link-repository') as HTMLAnchorElement;
+    const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+    link.dispatchEvent(event);
+    flushSync();
+
+    expect(event.defaultPrevented).toBe(true);
+    await vi.waitFor(() => {
+      expect(mock().invocations.some((i) => i.cmd === 'open_external')).toBe(true);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(window.location.href).not.toContain('github.com');
+  });
+
   it('closes via the close button, Escape and a backdrop click, not via a click inside', () => {
     mock().respond('app_version', '0.1.0').respond('get_backend_info', BACKEND_INFO);
     open();
