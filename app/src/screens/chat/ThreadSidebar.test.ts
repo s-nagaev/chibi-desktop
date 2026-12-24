@@ -1013,6 +1013,50 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
 
     unmount(instance);
   });
+
+  it('routes a collection row click through the active pane, converting the only chat pane in place', async () => {
+    seed();
+    mock()
+      .respond('collection_list', [
+        { id: 'col-1', title: 'Reads', createdAt: 10, updatedAt: 20, entryCount: 1 },
+      ])
+      .respond('collection_load', {
+        id: 'col-1',
+        title: 'Reads',
+        createdAt: 10,
+        updatedAt: 20,
+        messages: [],
+      });
+
+    const instance = await mountChat();
+    const collectionRow = document.body.querySelector(
+      '[data-testid="collection-item"]',
+    ) as HTMLButtonElement;
+    expect(collectionRow).not.toBeNull();
+    const onlyPaneId = splitView.panes[0].id;
+    expect(splitView.panes).toHaveLength(1);
+
+    collectionRow.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(
+        document.body.querySelector('[data-testid="collection-title"]')?.textContent,
+      ).toBe('Reads');
+    });
+
+    // The single chat pane became a collection pane: same pane id, same index,
+    // no split view, and the sidebar stays rendered.
+    expect(splitView.panes).toHaveLength(1);
+    expect(splitView.panes[0].id).toBe(onlyPaneId);
+    expect(splitView.panes[0].kind).toBe('collection');
+    expect(splitView.activePaneId).toBe(onlyPaneId);
+    expect(panes()).toHaveLength(0);
+    expect(document.body.querySelectorAll('[data-testid="collection-pane"]')).toHaveLength(1);
+    expect(document.body.querySelector('[data-testid="pane-divider"]')).toBeNull();
+    expect(document.body.querySelector('aside.sidebar')).not.toBeNull();
+
+    unmount(instance);
+  });
 });
 
 describe('sidebar open file button (plan task 6, entry point 1)', () => {

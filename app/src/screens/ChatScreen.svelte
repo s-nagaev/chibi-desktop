@@ -18,7 +18,7 @@
   import { attachFileDrop } from './chat/fileDrop';
   import { lightbox } from './chat/lightbox.svelte';
   import { parseLightboxDeepLink, parseLightboxThread } from './chat/media';
-  import type { ChatMessage, ChatState } from './chat/state.svelte';
+  import { ChatState, type ChatMessage } from './chat/state.svelte';
   import { untrack } from 'svelte';
 
   // Restore the persisted layout at shell construction, synchronously up to
@@ -45,13 +45,26 @@
   $effect(() => () => splitView.teardown());
 
   /**
-   * The chat pane the shell-level UI (sidebar, confirm dialog) works against.
+   * The chat the shell-level UI (sidebar, confirm dialog) works against.
    * A file or collection pane holds no chat, so the active pane can be one:
    * the sidebar then falls back to the leftmost chat pane.
    */
   const activeChat = $derived(splitView.activeChatPane()?.chat ?? null);
+  /**
+   * Stand-in chat for the shell-level UI when the layout holds no chat pane
+   * at all: clicking a collection with a single chat pane converts that pane
+   * into a collection pane, and the sidebar (thread list, new chat,
+   * collections) must stay usable. Never attached to the transport, so it
+   * holds no thread and receives no events; opening a thread from the sidebar
+   * creates a real chat pane through `splitView.openInActivePane`.
+   */
+  const fallbackChat = new ChatState();
   /** The chat the shell-level UI works against, whatever pane is active. */
-  const shellChat = $derived(activeChat ?? splitView.chatPanes()[0]?.chat ?? null);
+  const shellChat = $derived(
+    activeChat ??
+      splitView.chatPanes()[0]?.chat ??
+      (splitView.panes.length > 0 ? fallbackChat : null),
+  );
 
   /**
    * Lightbox deep link (approved mockup: `#thread=<id>&lightbox=image|video`).

@@ -206,10 +206,10 @@
   }
 
   /**
-   * Open one collection the way a chat opens: in the active pane, else in the
-   * nearest collection pane, else (no collection pane yet) in a new pane. The
-   * store dedupes by collection id and enforces the pane cap; a refused open
-   * reports through the existing split toast.
+   * Open one collection the way a chat opens: in the active pane (an active
+   * chat or file pane is converted in place when no collection pane exists),
+   * else in the nearest collection pane. The store dedupes by collection id;
+   * a refused open reports through the existing split toast.
    */
   function openCollection(id: string): void {
     const result = splitView.openCollectionInActivePane(id);

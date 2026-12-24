@@ -10,7 +10,7 @@ import {
   SplitViewStore,
   type ViewPane,
 } from './splitView.svelte';
-import { resetPaneOwnership } from './paneOwnership';
+import { ownerOf, resetPaneOwnership } from './paneOwnership';
 
 const mock = () => transport as MockTransport;
 
@@ -237,6 +237,33 @@ describe('SplitViewStore pane lifecycle', () => {
     expect(store.panes).toHaveLength(3);
     store.closePane(chat.id);
     expect(store.panes).toHaveLength(2);
+  });
+
+  it('replaces a lone collection pane with a blank chat pane on close', async () => {
+    const store = await blankStore();
+    store.openCollectionInActivePane('col-1');
+    // The conversion left a single collection pane and no chat at all.
+    expect(store.panes.map((p) => p.kind)).toEqual(['collection']);
+    const paneId = store.panes[0].id;
+
+    store.closePaneOrReplaceWithNewChat(paneId);
+    expect(store.panes).toHaveLength(1);
+    expect(store.panes[0].kind).toBe('chat');
+    expect(chatId(store.panes[0])).toBe('');
+    expect(store.activePaneId).toBe(store.panes[0].id);
+    expect(persistedData().panes).toEqual([{ kind: 'chat', threadId: '' }]);
+  });
+
+  it('closes a pane normally with closePaneOrReplaceWithNewChat when others remain', async () => {
+    const store = await blankStore();
+    store.openCollection('col-1');
+    store.openCollection('col-2');
+    // panes: [blank chat, col-1, col-2], active is col-2.
+    const col2Id = store.panes[2].id;
+    store.closePaneOrReplaceWithNewChat(col2Id);
+    expect(store.panes.map((p) => p.kind)).toEqual(['chat', 'collection']);
+    expect(collectionIdOf(store.panes[1])).toBe('col-1');
+    expect(store.activePane?.id).toBe(store.panes[1].id);
   });
 
   it('tears a failed thread load back down and reports the load failure', async () => {
@@ -1014,13 +1041,13 @@ describe('SplitViewStore persistence v3 and migration', () => {
     // The invocations log is a file-wide singleton: assert against a baseline.
     const approvalsBefore = mock().invocations.filter((i) => i.cmd === 'approve_view_file').length;
     await store.restore();
-    // The file pane is restored, and the chat-less layout gains one blank
-    // chat pane (the shell anchors the sidebar to it).
-    expect(store.panes).toHaveLength(2);
+    // The file pane is restored as saved: a layout with no chat pane is not
+    // turned into a split view by appending one (the shell renders the
+    // sidebar from a stand-in chat).
+    expect(store.panes).toHaveLength(1);
     expect(store.panes[0].kind).toBe('file');
     expect(store.panes[0].kind === 'file' ? store.panes[0].path : '').toBe('/tmp/notes.md');
-    expect(store.panes[1].kind).toBe('chat');
-    expect(chatId(store.panes[1])).toBe('');
+    expect(store.chatPanes()).toHaveLength(0);
     const approvals = mock().invocations.filter((i) => i.cmd === 'approve_view_file');
     expect(approvals.length - approvalsBefore).toBe(1);
     expect(approvals[approvals.length - 1].args).toEqual({ path: '/tmp/notes.md' });
@@ -1226,6 +1253,34 @@ describe('SplitViewStore collection panes', () => {
 });
 
 describe('SplitViewStore openCollectionInActivePane', () => {
+  it('converts the active chat pane in place when no collection pane exists', async () => {
+    const store = await blankStore({ 'thread-1': storedThread('thread-1', 'One') });
+    await store.openInActivePane('thread-1');
+    store.setAvailableWidth(1200);
+    // panes: [chat thread-1], active is that pane; the width stays put.
+    const paneId = store.panes[0].id;
+    const widthBefore = store.getPaneWidth(paneId);
+    expect(store.panes).toHaveLength(1);
+    expect(ownerOf('thread-1')).toBe(paneId);
+
+    const result = store.openCollectionInActivePane('col-1');
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.pane.id).toBe(paneId);
+    // Same pane id, same index, same width, still active, same length.
+    expect(store.panes).toHaveLength(1);
+    expect(store.panes[0].kind).toBe('collection');
+    expect(store.panes[0].id).toBe(paneId);
+    expect(collectionIdOf(store.panes[0])).toBe('col-1');
+    expect(store.activePaneId).toBe(paneId);
+    expect(store.getPaneWidth(paneId)).toBe(widthBefore);
+    // The chat was disposed: its thread is no longer claimed by any pane.
+    expect(store.paneOfThread('thread-1')).toBeNull();
+    expect(ownerOf('thread-1')).toBeNull();
+    // Persisted as a single collection pane (no split view on disk either).
+    expect(persistedData().panes).toEqual([{ kind: 'collection', collectionId: 'col-1' }]);
+    expect(persistedData().activeIndex).toBe(0);
+  });
+
   it('switches the active collection pane to another collection without a new pane', async () => {
     const store = await blankStore();
     store.openCollection('col-1');
@@ -1313,30 +1368,103 @@ describe('SplitViewStore openCollectionInActivePane', () => {
     expect(store.activePane?.id).toBe(store.panes[1].id);
   });
 
-  it('opens a new pane when the layout holds no collection pane', async () => {
+  it('converts the active file pane in place when no collection pane exists', async () => {
     const store = await blankStore();
+    store.setAvailableWidth(1200);
+    store.openFile('/tmp/notes.md');
+    // panes: [blank chat, file], active is the file pane.
+    const filePaneId = store.panes[1].id;
+    const widthBefore = store.getPaneWidth(filePaneId);
+
     const result = store.openCollectionInActivePane('col-1');
     expect(result.ok).toBe(true);
-    expect(store.panes).toHaveLength(2);
-    expect(store.panes[1].kind).toBe('collection');
+    if (result.ok) expect(result.pane.id).toBe(filePaneId);
+    expect(store.panes.map((p) => p.kind)).toEqual(['chat', 'collection']);
+    expect(store.panes[1].id).toBe(filePaneId);
     expect(collectionIdOf(store.panes[1])).toBe('col-1');
-    expect(store.activePane?.id).toBe(store.panes[1].id);
+    expect(store.activePaneId).toBe(filePaneId);
+    expect(store.getPaneWidth(filePaneId)).toBe(widthBefore);
+    expect(persistedData().panes).toEqual([
+      { kind: 'chat', threadId: '' },
+      { kind: 'collection', collectionId: 'col-1' },
+    ]);
   });
 
-  it('enforces the pane cap when a new pane is needed', async () => {
+  it('converts a mid-strip active chat pane in place, keeping index and widths', async () => {
     const store = await blankStore({
       'thread-1': storedThread('thread-1', 'One'),
       'thread-2': storedThread('thread-2', 'Two'),
     });
+    store.setAvailableWidth(1200);
     await store.openInSplit('thread-1');
     await store.openInSplit('thread-2');
-    // Three chat panes at the cap: there is no collection pane to reuse.
-    expect(store.panes).toHaveLength(MAX_PANES);
+    // panes: [blank chat, thread-1, thread-2]
+    store.setActivePane(store.panes[1].id);
     const before = store.panes.map((p) => p.id);
+    const widthsBefore = store.widths.slice();
+    const activeId = store.activePaneId;
 
     const result = store.openCollectionInActivePane('col-1');
-    expect(result).toEqual({ ok: false, reason: 'limit' });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.pane.id).toBe(before[1]);
     expect(store.panes.map((p) => p.id)).toEqual(before);
+    expect(store.panes.map((p) => p.kind)).toEqual(['chat', 'collection', 'chat']);
+    expect(collectionIdOf(store.panes[1])).toBe('col-1');
+    expect(store.widths).toEqual(widthsBefore);
+    expect(store.activePaneId).toBe(activeId);
+    // Only the converted chat was disposed: the other chat still owns its thread.
+    expect(store.paneOfThread('thread-1')).toBeNull();
+    expect(store.paneOfThread('thread-2')?.id).toBe(before[2]);
+  });
+
+  it('opens a thread by converting the active pane when a chat-less layout is at the cap', async () => {
+    const store = await blankStore({ 'thread-1': storedThread('thread-1', 'One') });
+    store.teardown();
+    store.panes.push({ kind: 'collection', id: 'pane-c1', collectionId: 'col-1' });
+    store.panes.push({ kind: 'collection', id: 'pane-c2', collectionId: 'col-2' });
+    store.panes.push({ kind: 'collection', id: 'pane-c3', collectionId: 'col-3' });
+    store.widths.push(400, 400, 400);
+    store.activePaneId = 'pane-c2';
+    expect(store.panes.map((p) => p.kind)).toEqual(['collection', 'collection', 'collection']);
+    expect(store.chatPanes()).toHaveLength(0);
+
+    await store.openInActivePane('thread-1');
+    // The cap refuses a new pane, so the active collection pane converts in
+    // place into a chat pane showing the thread; the layout size is unchanged.
+    expect(store.panes).toHaveLength(MAX_PANES);
+    expect(store.panes.map((p) => p.kind)).toEqual(['collection', 'chat', 'collection']);
+    expect(chatId(store.panes[1])).toBe('thread-1');
+    expect(store.activePaneId).toBe(store.panes[1].id);
+  });
+
+  it('starts a new chat by converting the active pane when a chat-less layout is at the cap', async () => {
+    const store = await blankStore();
+    store.teardown();
+    store.panes.push({ kind: 'collection', id: 'pane-c1', collectionId: 'col-1' });
+    store.panes.push({ kind: 'collection', id: 'pane-c2', collectionId: 'col-2' });
+    store.panes.push({ kind: 'collection', id: 'pane-c3', collectionId: 'col-3' });
+    store.widths.push(400, 400, 400);
+    store.activePaneId = 'pane-c1';
+
+    expect(store.newThreadInActiveChat()).toBe(true);
+    expect(store.panes).toHaveLength(MAX_PANES);
+    expect(store.panes.map((p) => p.kind)).toEqual(['chat', 'collection', 'collection']);
+    expect(chatId(store.panes[0])).toBe('');
+    expect(store.activePaneId).toBe(store.panes[0].id);
+  });
+
+  it('converts the only pane when it is the last chat pane, leaving zero chat panes', async () => {
+    const store = await blankStore({ 'thread-1': storedThread('thread-1', 'One') });
+    await store.openInActivePane('thread-1');
+    const paneId = store.panes[0].id;
+
+    const result = store.openCollectionInActivePane('col-1');
+    expect(result.ok).toBe(true);
+    expect(store.panes).toHaveLength(1);
+    expect(store.panes[0].id).toBe(paneId);
+    expect(store.chatPanes()).toHaveLength(0);
+    expect(collectionIdOf(store.panes[0])).toBe('col-1');
+    expect(store.activePaneId).toBe(paneId);
   });
 });
 
@@ -1449,7 +1577,7 @@ describe('SplitViewStore persistence v3: collection panes', () => {
     );
   });
 
-  it('appends a blank chat pane to a restored layout that has none', async () => {
+  it('keeps a restored layout with only a file pane as saved, without a chat pane', async () => {
     localStorage.setItem(
       SPLIT_VIEW_STORAGE_KEY,
       JSON.stringify({
@@ -1463,19 +1591,15 @@ describe('SplitViewStore persistence v3: collection panes', () => {
     const store = new SplitViewStore(transport);
     mock().respondWith('approve_view_file', (raw) => (raw as { path: string }).path);
     await store.restore();
-    // The shell anchors the sidebar to a chat pane: a chat-less layout would
-    // hide the sidebar with no way back, so the restore ends with one.
-    expect(store.panes.map((p) => p.kind)).toEqual(['file', 'chat']);
-    expect(store.chatPanes()).toHaveLength(1);
-    expect(store.chatPanes()[0].chat.threadId).toBe('');
-    // The layout persists with the appended chat pane.
-    expect(persistedData().panes).toEqual([
-      { kind: 'file', path: '/tmp/notes.md' },
-      { kind: 'chat', threadId: '' },
-    ]);
+    // A chat-less layout is valid now: the shell renders the sidebar from a
+    // stand-in chat, and appending a chat pane would turn the single file
+    // pane into a split view on every restart.
+    expect(store.panes.map((p) => p.kind)).toEqual(['file']);
+    expect(store.chatPanes()).toHaveLength(0);
+    expect(persistedData().panes).toEqual([{ kind: 'file', path: '/tmp/notes.md' }]);
   });
 
-  it('appends a blank chat pane when every saved chat pane fails to load', async () => {
+  it('keeps the surviving file pane when every saved chat pane fails to load', async () => {
     localStorage.setItem(
       SPLIT_VIEW_STORAGE_KEY,
       JSON.stringify({
@@ -1492,7 +1616,29 @@ describe('SplitViewStore persistence v3: collection panes', () => {
     const store = new SplitViewStore(transport);
     mock().respondWith('approve_view_file', (raw) => (raw as { path: string }).path);
     await store.restore();
-    expect(store.panes.map((p) => p.kind)).toEqual(['file', 'chat']);
-    expect(store.chatPanes()).toHaveLength(1);
+    expect(store.panes.map((p) => p.kind)).toEqual(['file']);
+    expect(store.chatPanes()).toHaveLength(0);
+  });
+
+  it('restores a saved layout with no chat pane exactly as saved', async () => {
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 3,
+        panes: [{ kind: 'collection', collectionId: 'col-1' }],
+        activeIndex: 0,
+        widths: [900],
+        sidebarCollapsed: false,
+      }),
+    );
+    const store = new SplitViewStore(transport);
+    seedThreads({});
+    await store.restore();
+    // A single collection pane (the result of clicking a collection on a
+    // single chat pane) survives a restart as a single collection pane.
+    expect(store.panes.map((p) => p.kind)).toEqual(['collection']);
+    expect(collectionIdOf(store.panes[0])).toBe('col-1');
+    expect(store.chatPanes()).toHaveLength(0);
+    expect(persistedData().panes).toEqual([{ kind: 'collection', collectionId: 'col-1' }]);
   });
 });

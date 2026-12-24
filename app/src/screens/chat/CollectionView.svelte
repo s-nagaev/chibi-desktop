@@ -109,11 +109,13 @@
   // A collection deleted from the sidebar closes its pane: a ghost pane would
   // keep offering actions on a collection that no longer exists. Only an
   // explicit deletion (the store's removal revision) closes the pane; a
-  // vanished snapshot keeps the pane's own error state.
+  // vanished snapshot keeps the pane's own error state. A lone collection pane
+  // cannot close (it is the last pane), so it becomes a fresh blank chat pane
+  // instead of staying a dead end.
   $effect(() => {
     const collectionId = pane.collectionId;
     if (collections.removedRevisions[collectionId] === undefined) return;
-    splitView.closePane(pane.id);
+    splitView.closePaneOrReplaceWithNewChat(pane.id);
   });
 
   const collection = $derived(loadState.status === 'loaded' ? loadState.collection : null);

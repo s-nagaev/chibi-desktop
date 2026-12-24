@@ -14,6 +14,7 @@
   import { transport } from '../../transport';
   import type { ThreadHit } from '../../transport/types';
   import type { ChatState } from './state.svelte';
+  import { splitView } from './splitView.svelte';
   import { filterThreadsByTitle, formatRelativeAge, mergeSearchResults } from './searchThreads';
 
   /** Typing pause before the local content search runs. */
@@ -62,7 +63,15 @@
 
   async function open(threadId: string): Promise<void> {
     try {
-      await chat.openThread(threadId);
+      // Route through the split view when panes exist: the thread opens in
+      // the active chat pane, the nearest chat pane, or a new chat pane when
+      // the layout has no chat at all (a sidebar over a lone collection
+      // pane). A standalone mounted sidebar keeps using its own chat.
+      if (splitView.panes.length > 0) {
+        await splitView.openInActivePane(threadId);
+      } else {
+        await chat.openThread(threadId);
+      }
     } catch {
       // A broken snapshot keeps the modal open so the user can pick another.
       return;

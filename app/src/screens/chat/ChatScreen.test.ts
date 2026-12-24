@@ -4007,11 +4007,11 @@ describe('ChatScreen split view: file panes', () => {
   });
 
   it('shows the sidebar restore button in the leftmost file pane when the sidebar is collapsed', async () => {
-    // A restored layout whose only saved pane is a file pane: the file pane
-    // is leftmost (the blank chat pane the restore appends lands after it)
-    // and the persisted flag keeps the sidebar hidden. Closing the chat pane
-    // to reach this state is refused by the store now, so the layout comes
-    // from persistence.
+    // A restored layout whose only saved pane is a file pane: the restore
+    // keeps it as a single file pane (no chat pane is appended) and the
+    // persisted flag keeps the sidebar hidden. Closing the chat pane to reach
+    // this state is refused by the store now, so the layout comes from
+    // persistence.
     seed();
     mock()
       .respond('get_cwd', undefined)
@@ -4039,7 +4039,7 @@ describe('ChatScreen split view: file panes', () => {
     const instance = mount(ChatScreen, { target: container });
     flushSync();
     await vi.waitFor(() => expect(filePaneEls()).toHaveLength(1));
-    expect(chatPaneEls()).toHaveLength(1);
+    expect(chatPaneEls()).toHaveLength(0);
     expect(document.body.querySelector('aside.sidebar')).toBeNull();
 
     // The restore button lives in the leftmost pane, whatever its kind, and
@@ -4049,12 +4049,13 @@ describe('ChatScreen split view: file panes', () => {
     const title = document.body.querySelector('[data-testid="file-pane-title"]') as HTMLElement;
     expect(restore!.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // The restore click asks the store to expand the sidebar again (the
-    // appended chat pane gives the sidebar itself something to render).
+    // The restore click asks the store to expand the sidebar again; the
+    // shell renders it from a stand-in chat (no chat pane exists yet).
     expect(splitView.sidebarCollapsed).toBe(true);
     (restore as HTMLButtonElement).click();
     flushSync();
     expect(splitView.sidebarCollapsed).toBe(false);
+    expect(document.body.querySelector('aside.sidebar')).not.toBeNull();
     unmount(instance);
   });
 });

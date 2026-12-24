@@ -212,7 +212,7 @@ describe('collections in the sidebar and the read-only view', () => {
     unmount(instance);
   });
 
-  it('opens a collection pane inside the split view with provenance and no composer', async () => {
+  it('opens a collection in the active pane with provenance and no composer', async () => {
     seedCollections();
     const instance = await mountChat();
 
@@ -222,12 +222,18 @@ describe('collections in the sidebar and the read-only view', () => {
       expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
     });
 
-    // No collection pane is open yet, so the click creates one beside the
-    // chat pane (the fallback path): the chat pane (and its composer) stays
-    // visible, and the collection pane has none.
+    // The single chat pane was converted in place: one pane, the collection,
+    // no split view and no divider.
     const pane = document.body.querySelector('[data-testid="collection-pane"]') as HTMLElement;
     expect(pane).not.toBeNull();
-    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(0);
+    expect(document.body.querySelectorAll('[data-testid="collection-pane"]')).toHaveLength(1);
+    expect(splitView.panes).toHaveLength(1);
+    expect(splitView.panes[0].kind).toBe('collection');
+    expect(splitView.activePaneId).toBe(splitView.panes[0].id);
+    expect(document.body.querySelector('[data-testid="pane-divider"]')).toBeNull();
+    // The sidebar stays rendered so the user can open something else.
+    expect(document.body.querySelector('aside.sidebar')).not.toBeNull();
     expect(pane.querySelector('[data-testid="composer-input"]')).toBeNull();
     expect(pane.querySelector('[data-testid="collection-title"]')?.textContent).toBe('Reads');
 
@@ -257,12 +263,9 @@ describe('collections in the sidebar and the read-only view', () => {
       'Forwarded answer',
     );
 
-    // Closing the collection pane leaves the chat pane (and its composer)
-    // in place.
-    (pane.querySelector('[data-testid="pane-close"]') as HTMLButtonElement).click();
-    flushSync();
-    expect(document.body.querySelector('[data-testid="collection-pane"]')).toBeNull();
-    expect(document.body.querySelector('[data-testid="composer-input"]')).not.toBeNull();
+    // A lone pane cannot be closed (there would be nothing left), so the
+    // close button is absent.
+    expect(pane.querySelector('[data-testid="pane-close"]')).toBeNull();
 
     unmount(instance);
   });
@@ -470,7 +473,7 @@ describe('delete a collection entry from the read-only view', () => {
     const saved = (save?.args as { collection: StoredCollection }).collection;
     expect(saved.messages).toHaveLength(0);
     // The removal is a load-mutate-save, and the store's mutation revision
-    // then makes the pane reload the persisted snapshot (13 = the open load,
+    // then makes the pane reload the persisted snapshot (the open load,
     // the removal's load-mutate-save load, and the reactive reload).
     expect(mock().invocations.filter((i) => i.cmd === 'collection_load').length).toBe(
       loadsBefore + 2,
@@ -536,6 +539,22 @@ describe('collection panes in the split view', () => {
     entryCount: 1,
   };
 
+  const THIRD_META: CollectionMeta = {
+    id: 'col-3',
+    title: 'Third',
+    createdAt: 12,
+    updatedAt: 22,
+    entryCount: 1,
+  };
+
+  const FOURTH_META: CollectionMeta = {
+    id: 'col-4',
+    title: 'Fourth',
+    createdAt: 13,
+    updatedAt: 23,
+    entryCount: 1,
+  };
+
   function secondStored(): StoredCollection {
     return {
       ...STORED,
@@ -569,14 +588,50 @@ describe('collection panes in the split view', () => {
     return row;
   }
 
-  it('switches the active collection pane to another collection clicked in the sidebar', async () => {
-    seedCollections();
+  /** Script collection_list for every fixture and collection_load per id. */
+  function scriptCollections(): void {
+    const metas = [META, SECOND_META, THIRD_META, FOURTH_META];
     mock()
-      .respond('collection_list', [META, SECOND_META])
+      .respond('collection_list', metas)
       .respondWith('collection_load', (raw) => {
         const id = (raw as { collectionId: string }).collectionId;
-        return id === 'col-2' ? secondStored() : STORED;
+        if (id === 'col-2') return secondStored();
+        const meta = metas.find((m) => m.id === id);
+        return { ...STORED, id, title: meta?.title ?? id };
       });
+  }
+
+  it('opens a collection in the existing chat pane when no collection pane exists', async () => {
+    seedCollections();
+    scriptCollections();
+    const instance = await mountChat();
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(collectionPanes()).toHaveLength(1);
+      expect(collectionPanes()[0].querySelector('[data-testid="collection-entry"]')).not.toBeNull();
+    });
+
+    // The chat pane was converted in place: no split view, no divider, the
+    // sidebar is still there.
+    expect(splitView.panes).toHaveLength(1);
+    expect(splitView.panes[0].kind).toBe('collection');
+    expect(splitView.activePane?.id).toBe(splitView.panes[0].id);
+    expect(splitView.activePane?.kind).toBe('collection');
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(0);
+    expect(document.body.querySelector('[data-testid="pane-divider"]')).toBeNull();
+    expect(document.body.querySelector('aside.sidebar')).not.toBeNull();
+    expect(collectionTitles()).toEqual(['Reads']);
+    expect(rowFor('Reads').closest('.thread')?.classList.contains('active')).toBe(true);
+
+    unmount(instance);
+  });
+
+  it('switches the active collection pane to another collection clicked in the sidebar', async () => {
+    seedCollections();
+    scriptCollections();
     const instance = await mountChat();
 
     rowFor('Reads').click();
@@ -597,8 +652,8 @@ describe('collection panes in the split view', () => {
     // clicked collection in place, with no extra pane.
     expect(collectionPanes()).toHaveLength(1);
     expect(collectionPanes()[0]).toBe(pane);
-    expect(splitView.panes).toHaveLength(2);
-    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+    expect(splitView.panes).toHaveLength(1);
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(0);
     // The sidebar highlights the collection the pane now shows.
     expect(rowFor('Notes').closest('.thread')?.classList.contains('active')).toBe(true);
     expect(rowFor('Reads').closest('.thread')?.classList.contains('active')).toBe(false);
@@ -608,12 +663,7 @@ describe('collection panes in the split view', () => {
 
   it('opens a collection in a new split pane from the collection context menu', async () => {
     seedCollections();
-    mock()
-      .respond('collection_list', [META, SECOND_META])
-      .respondWith('collection_load', (raw) => {
-        const id = (raw as { collectionId: string }).collectionId;
-        return id === 'col-2' ? secondStored() : STORED;
-      });
+    scriptCollections();
     const instance = await mountChat();
 
     rowFor('Reads').dispatchEvent(
@@ -635,17 +685,22 @@ describe('collection panes in the split view', () => {
       expect(collectionPanes()[0].querySelector('[data-testid="collection-entry"]')).not.toBeNull();
     });
     // The action inserts a new collection pane right of the active (chat)
-    // pane, and the menu closed on the click.
+    // pane, activates it, and the menu closed on the click.
     expect(document.body.querySelector('[data-testid="collection-context-menu"]')).toBeNull();
     expect(splitView.panes).toHaveLength(2);
+    expect(splitView.panes.map((p) => p.kind)).toEqual(['chat', 'collection']);
+    expect(splitView.activePane?.kind).toBe('collection');
+    expect(splitView.activePaneId).toBe(splitView.panes[1].id);
     expect(collectionTitles()).toEqual(['Reads']);
     expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+    expect(rowFor('Reads').closest('.thread')?.classList.contains('active')).toBe(true);
 
     unmount(instance);
   });
 
   it('dedupes a collection already open in a pane by activating it', async () => {
     seedCollections();
+    scriptCollections();
     const instance = await mountChat();
 
     rowFor('Reads').click();
@@ -653,33 +708,48 @@ describe('collection panes in the split view', () => {
     await vi.waitFor(() => {
       expect(collectionPanes()).toHaveLength(1);
     });
-    expect(splitView.panes).toHaveLength(2);
-    const paneId = splitView.panes[1].id;
+    expect(splitView.panes).toHaveLength(1);
+    const paneId = splitView.panes[0].id;
 
     rowFor('Reads').click();
     flushSync();
     await vi.waitFor(() => {
       expect(collectionPanes()).toHaveLength(1);
     });
+    expect(splitView.panes).toHaveLength(1);
+    expect(splitView.activePane?.kind).toBe('collection');
+
+    // Put a second collection in a split pane through the context menu: now
+    // two collection panes exist, and clicking the background one activates it
+    // instead of creating another.
+    rowFor('Notes').dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 12, clientY: 30 }),
+    );
+    flushSync();
+    (document.body.querySelector('[data-testid="collection-split-action"]') as HTMLButtonElement).click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(collectionPanes()).toHaveLength(2);
+      expect(collectionTitles()).toEqual(['Reads', 'Notes']);
+    });
     expect(splitView.panes).toHaveLength(2);
     expect(splitView.activePane?.kind).toBe('collection');
 
-    // With the chat pane active again, clicking the collection activates the
-    // existing collection pane instead of creating another one.
-    splitView.setActivePane(splitView.panes[0].id);
-    flushSync();
+    const loadsBefore = mock().invocations.filter((i) => i.cmd === 'collection_load').length;
     rowFor('Reads').click();
     flushSync();
     await vi.waitFor(() => {
-      expect(splitView.activePane?.id).toBe(paneId);
+      expect(splitView.activePaneId).toBe(paneId);
     });
-    expect(collectionPanes()).toHaveLength(1);
+    // The existing pane activated: no new pane and no reload of either.
+    expect(collectionPanes()).toHaveLength(2);
     expect(splitView.panes).toHaveLength(2);
+    expect(mock().invocations.filter((i) => i.cmd === 'collection_load').length).toBe(loadsBefore);
 
     unmount(instance);
   });
 
-  /** Open a collection row in a new pane through its context menu action. */
+  /** Open a collection in a new pane through its context menu action. */
   function openInSplit(row: HTMLButtonElement): void {
     row.dispatchEvent(
       new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 12, clientY: 30 }),
@@ -691,30 +761,30 @@ describe('collection panes in the split view', () => {
 
   it('reports the pane cap in the toast and adds no collection pane beyond it', async () => {
     seedCollections();
-    mock()
-      .respond('collection_list', [META, SECOND_META, { ...META, id: 'col-3', title: 'Third' }])
-      .respondWith('collection_load', (raw) => {
-        const id = (raw as { collectionId: string }).collectionId;
-        return id === 'col-2' ? secondStored() : { ...STORED, id };
-      });
+    scriptCollections();
     const instance = await mountChat();
 
+    // Start with a single chat pane: split views bring the layout to the cap.
     rowFor('Reads').click();
     flushSync();
     await vi.waitFor(() => expect(collectionPanes()).toHaveLength(1));
-    // "Open in split view" adds the second collection pane: three panes in
-    // total, the cap.
     openInSplit(rowFor('Notes'));
     await vi.waitFor(() => expect(collectionPanes()).toHaveLength(2));
+    openInSplit(rowFor('Third'));
+    await vi.waitFor(() => {
+      expect(collectionPanes()).toHaveLength(3);
+      expect(collectionTitles()).toEqual(['Reads', 'Notes', 'Third']);
+    });
     expect(splitView.panes).toHaveLength(3);
 
-    openInSplit(rowFor('Third'));
+    // A fourth pane is refused by the cap, reported in the toast.
+    openInSplit(rowFor('Fourth'));
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="split-toast"]')?.textContent).toBe(
         'Split view holds at most 3 panes. Close a pane first.',
       );
     });
-    expect(collectionPanes()).toHaveLength(2);
+    expect(collectionPanes()).toHaveLength(3);
     expect(splitView.panes).toHaveLength(3);
 
     unmount(instance);
@@ -722,12 +792,7 @@ describe('collection panes in the split view', () => {
 
   it('closes one collection pane without affecting the other panes', async () => {
     seedCollections();
-    mock()
-      .respond('collection_list', [META, SECOND_META])
-      .respondWith('collection_load', (raw) => {
-        const id = (raw as { collectionId: string }).collectionId;
-        return id === 'col-2' ? secondStored() : STORED;
-      });
+    scriptCollections();
     const instance = await mountChat();
 
     rowFor('Reads').click();
@@ -738,6 +803,7 @@ describe('collection panes in the split view', () => {
       expect(collectionPanes()).toHaveLength(2);
       expect(collectionPanes()[1].querySelector('[data-testid="collection-entry"]')).not.toBeNull();
     });
+    expect(splitView.panes.map((p) => p.kind)).toEqual(['collection', 'collection']);
 
     const close = collectionPanes()[0].querySelector('[data-testid="pane-close"]') as HTMLButtonElement;
     expect(close).not.toBeNull();
@@ -746,7 +812,8 @@ describe('collection panes in the split view', () => {
 
     expect(collectionPanes()).toHaveLength(1);
     expect(collectionTitles()).toEqual(['Notes']);
-    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+    expect(splitView.panes).toHaveLength(1);
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(0);
 
     unmount(instance);
   });
@@ -824,7 +891,7 @@ describe('collection panes in the split view', () => {
       ).toHaveLength(2),
     );
     expect(collectionPanes()[0].textContent).toContain('Fresh forward');
-    expect(splitView.panes).toHaveLength(2);
+    expect(splitView.panes).toHaveLength(1);
 
     unmount(instance);
   });
@@ -853,28 +920,158 @@ describe('collection panes in the split view', () => {
     flushSync();
 
     await vi.waitFor(() => expect(collectionTitles()).toEqual(['Renamed']));
-    expect(splitView.panes).toHaveLength(2);
+    expect(splitView.panes).toHaveLength(1);
 
     unmount(instance);
   });
 
-  it('closes the pane when the shown collection is deleted from the sidebar', async () => {
+  it('restores a lone collection pane without a chat pane and keeps the sidebar usable', async () => {
+    seedCollections();
+    scriptCollections();
+    mock().respond('thread_list', [
+      { id: 'thread-a', title: 'Chat A', createdAt: 0, updatedAt: 0, messageCount: 0 },
+    ]);
+    mock().respond('thread_load', {
+      id: 'thread-a',
+      title: 'Chat A',
+      createdAt: 0,
+      messages: [],
+      lastModel: null,
+    });
+    // The layout a click on a collection leaves behind: one collection pane,
+    // no chat pane.
+    localStorage.setItem(
+      SPLIT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 3,
+        panes: [{ kind: 'collection', collectionId: 'col-1' }],
+        activeIndex: 0,
+        widths: [900],
+        sidebarCollapsed: false,
+      }),
+    );
+    const container = document.createElement('div');
+    document.body.innerHTML = '';
+    document.body.appendChild(container);
+    const instance = mount(ChatScreen, { target: container });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(collectionPanes()).toHaveLength(1);
+      expect(collectionPanes()[0].querySelector('[data-testid="collection-entry"]')).not.toBeNull();
+    });
+    // Still a single collection pane: the restore appended no chat pane.
+    expect(splitView.panes).toHaveLength(1);
+    expect(splitView.chatPanes()).toHaveLength(0);
+    // The sidebar is rendered from a stand-in chat and lists the thread.
+    expect(document.body.querySelector('aside.sidebar')).not.toBeNull();
+    const threadRow = document.body.querySelector('[data-testid="thread-item"]') as HTMLButtonElement;
+    expect(threadRow).not.toBeNull();
+    expect(threadRow.textContent).toContain('Chat A');
+
+    // Clicking the thread opens it in a new chat pane (the layout had none):
+    // the collection stays and the sidebar stays usable.
+    threadRow.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+    });
+    expect(splitView.panes.map((p) => p.kind)).toEqual(['collection', 'chat']);
+    expect(document.body.querySelector('aside.sidebar')).not.toBeNull();
+
+    unmount(instance);
+  });
+
+  it('opens a thread from the sidebar search when the only pane is a collection', async () => {
+    seedCollections();
+    scriptCollections();
+    mock().respond('thread_list', [
+      { id: 'thread-a', title: 'Chat A', createdAt: 0, updatedAt: 0, messageCount: 0 },
+    ]);
+    mock().respond('thread_load', {
+      id: 'thread-a',
+      title: 'Chat A',
+      createdAt: 0,
+      messages: [],
+      lastModel: null,
+    });
+    const container = document.createElement('div');
+    document.body.innerHTML = '';
+    document.body.appendChild(container);
+    const instance = mount(ChatScreen, { target: container });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('aside.sidebar')).not.toBeNull();
+      expect(document.body.querySelector('[data-testid="collection-item"]')).not.toBeNull();
+    });
+    // Convert the single chat pane into a collection pane: no chat pane left.
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => expect(collectionPanes()).toHaveLength(1));
+    expect(splitView.chatPanes()).toHaveLength(0);
+
+    (document.body.querySelector('[data-testid="search-threads"]') as HTMLButtonElement).click();
+    flushSync();
+    const result = document.body.querySelector('[data-testid="search-result"]') as HTMLButtonElement;
+    expect(result).not.toBeNull();
+    expect(result.textContent).toContain('Chat A');
+    result.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+      expect(splitView.activePane?.kind).toBe('chat');
+    });
+    // The thread opened in a new chat pane through the split view.
+    expect(splitView.panes.map((p) => p.kind)).toEqual(['collection', 'chat']);
+
+    unmount(instance);
+  });
+
+  it('starts a new chat from the sidebar when the only pane is a collection', async () => {
     seedCollections();
     const instance = await mountChat();
 
     rowFor('Reads').click();
     flushSync();
     await vi.waitFor(() => expect(collectionPanes()).toHaveLength(1));
-    expect(splitView.panes).toHaveLength(2);
+    expect(splitView.chatPanes()).toHaveLength(0);
+
+    (document.body.querySelector('[data-testid="new-chat"]') as HTMLButtonElement).click();
+    flushSync();
+
+    // No chat pane existed, so a fresh chat pane joins the layout and becomes
+    // the active one; the collection stays visible.
+    expect(splitView.panes.map((p) => p.kind)).toEqual(['collection', 'chat']);
+    expect(splitView.activePane?.kind).toBe('chat');
+    expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+    expect(collectionPanes()).toHaveLength(1);
+
+    unmount(instance);
+  });
+
+  it('turns a lone collection pane of a deleted collection back into a chat pane', async () => {
+    seedCollections();
+    const instance = await mountChat();
+
+    rowFor('Reads').click();
+    flushSync();
+    await vi.waitFor(() => expect(collectionPanes()).toHaveLength(1));
+    // The single chat pane was converted: one collection pane, no chat.
+    expect(splitView.panes).toHaveLength(1);
+    expect(splitView.chatPanes()).toHaveLength(0);
 
     mock().respond('collection_delete', true);
     await collections.remove('col-1');
     flushSync();
 
+    // A lone pane cannot be closed (the close button is hidden): it becomes a
+    // fresh blank chat pane instead of staying a dead end.
     expect(collectionPanes()).toHaveLength(0);
     expect(splitView.paneOfCollection('col-1')).toBeNull();
-    // The chat pane survives the close.
+    expect(splitView.panes).toHaveLength(1);
+    expect(splitView.panes[0].kind).toBe('chat');
     expect(document.body.querySelectorAll('[data-testid="chat-pane"]')).toHaveLength(1);
+    // The sidebar is still usable.
+    expect(document.body.querySelector('aside.sidebar')).not.toBeNull();
 
     unmount(instance);
   });
