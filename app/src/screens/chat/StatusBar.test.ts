@@ -144,15 +144,76 @@ describe('StatusBar controls', () => {
     unmount(instance);
   });
 
-  it('info button navigates to the onboarding screen', () => {
+  it('info button opens the About dialog and does not navigate', async () => {
     seedSettings();
+    mock()
+      .respond('app_version', '0.1.0')
+      .respond('get_backend_info', {
+        mock: false,
+        resolvedProgram: '/usr/bin/chibi-bot',
+        protocolVersion: 1,
+        serverVersion: '0.9.2',
+      });
     const instance = mount(StatusBar, { target: target() });
     flushSync();
 
-    click('status-onboarding-btn');
+    const aboutBtn = btn('status-about-btn');
+    expect(aboutBtn.getAttribute('aria-label')).toBe('About');
+    expect(document.body.querySelector('[data-testid="status-onboarding-btn"]')).toBeNull();
 
-    expect(window.location.hash).toBe('#/onboarding');
-    expect(router.current).toBe('onboarding');
+    click('status-about-btn');
+
+    const dialog = document.body.querySelector('[data-testid="about-dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.getAttribute('role')).toBe('dialog');
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    expect(router.current).toBe('chat');
+    expect(window.location.hash).not.toBe('#/onboarding');
+
+    await vi.waitFor(() => {
+      expect(
+        document.body.querySelector('[data-testid="about-version"]')?.textContent?.trim(),
+      ).toBe('0.1.0');
+    });
+    expect(
+      document.body.querySelector('[data-testid="about-protocol"]')?.textContent?.trim(),
+    ).toBe('v1');
+    expect(
+      document.body.querySelector('[data-testid="about-backend"]')?.textContent?.trim(),
+    ).toBe('chibi-bot 0.9.2');
+
+    click('about-close');
+    expect(document.body.querySelector('[data-testid="about-dialog"]')).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('about dialog closes on Escape and on a backdrop click', () => {
+    seedSettings();
+    mock().respond('get_backend_info', { mock: false, resolvedProgram: '/usr/bin/chibi-bot' });
+    const instance = mount(StatusBar, { target: target() });
+    flushSync();
+
+    click('status-about-btn');
+    expect(document.body.querySelector('[data-testid="about-dialog"]')).not.toBeNull();
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    flushSync();
+    expect(document.body.querySelector('[data-testid="about-dialog"]')).toBeNull();
+
+    click('status-about-btn');
+    const backdrop = document.body.querySelector('[data-testid="about-backdrop"]') as HTMLElement;
+    expect(backdrop).not.toBeNull();
+    backdrop.click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="about-dialog"]')).toBeNull();
+
+    // A click inside the dialog itself keeps it open.
+    click('status-about-btn');
+    const dialog = document.body.querySelector('[data-testid="about-dialog"]') as HTMLElement;
+    dialog.click();
+    flushSync();
+    expect(document.body.querySelector('[data-testid="about-dialog"]')).not.toBeNull();
 
     unmount(instance);
   });
