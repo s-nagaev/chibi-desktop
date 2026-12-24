@@ -16,6 +16,7 @@
   import AttachmentLightbox from './chat/AttachmentLightbox.svelte';
   import { splitView } from './chat/splitView.svelte';
   import { attachFileDrop } from './chat/fileDrop';
+  import { attachShowFileEvents } from './chat/showFile';
   import { lightbox } from './chat/lightbox.svelte';
   import { parseLightboxDeepLink, parseLightboxThread } from './chat/media';
   import { ChatState, type ChatMessage } from './chat/state.svelte';
@@ -249,7 +250,9 @@
 
   // One subscription for the shell's lifetime: the sidebar is not rendered
   // while collapsed, so the drop listener cannot live there. `untrack` keeps
-  // the effect from subscribing to anything reactive.
+  // the effect from subscribing to anything reactive. The `show_file` tool
+  // listener rides the same effect: it is a single chat-screen-wide
+  // subscription, not per pane, and it shares the shell toast.
   $effect(() => {
     return untrack(() => {
       let disposed = false;
@@ -258,9 +261,11 @@
         if (disposed) off();
         else unlisten = off;
       });
+      const unlistenShowFile = attachShowFileEvents(showDropToast);
       return () => {
         disposed = true;
         unlisten?.();
+        unlistenShowFile();
         if (dropToastTimer !== undefined) {
           clearTimeout(dropToastTimer);
           dropToastTimer = undefined;
