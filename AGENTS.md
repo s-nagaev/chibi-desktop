@@ -100,6 +100,10 @@ mirror in `app/src/transport/types.ts`: `ready` → `backend://ready`,
 `error` (`request_id: null`) → `backend://backend_error`, `message` →
 `backend://message`, `agent_event` → `backend://agent_event`, `cwd_update`
 → `backend://cwd_update`, `thread_renamed` → `backend://thread_renamed`,
+`show_file` → `backend://show_file` (the `show_file` tool asked the client
+to display an existing file, opt-in via the desktop-declared
+`capabilities.file_viewer`; the pump drops unknown wire ids and never
+touches the view allowlist, approval happens in the frontend),
 `attachment` → `backend://attachment` (live media push, opt-in via the
 backend's `capabilities.media`; request-scoped for interactive turns,
 thread-scoped for scheduled/background ones). The bridge annotates every
@@ -132,7 +136,9 @@ summary drifts.
   advise, they do not resolve the lifecycle.
 - **`thread_renames` is a desktop-declared capability.** Unlike chibi-tui,
   the desktop declares it and delivers `thread_renamed` end to end; this is
-  why the protocol crate carries the 14-fixture set (the TUI carries 12).
+  why the protocol crate carries the 19-fixture set (the TUI carries 12).
+  `file_viewer` is the same kind of desktop-declared capability: the
+  desktop opts in and receives `show_file` frames.
 - **Backend spawn & shutdown.** argv is `<resolved> stdio --tui`;
   `kill_on_drop(true)` backstops app exit. Shutdown sends the `shutdown`
   frame, waits the 5 s budget for EOF, then SIGKILL. The window-close and
@@ -187,7 +193,9 @@ Client → server: `initialize` (client info + capabilities),
 client: `ready`, `status`, `agent_event`, `delta` (streaming partial text),
 `result` (optional `model` / `provider` / `usage` / `thoughts`), `message`
 (out-of-band background continuation, routed by `thread_id`), `cwd_update`,
-`thread_renamed`, `attachment` (media live push; `request_id: null` for
+`thread_renamed`, `show_file` (the `show_file` tool asked the client to
+display an existing file; `request_id: null` outside a request context),
+`attachment` (media live push; `request_id: null` for
 scheduled/background turns), `models_result`, `attachments_result`
 (answer to `get_attachments`; the single history-recovery path for media:
 the frontend calls it on `thread_load` and after every reconnect),
@@ -204,9 +212,10 @@ don't reshape.
   each module) or in sibling `tests/` directories; integration tests live
   in `crates/chibi-client/tests/` and `src-tauri/tests/`.
 - `crates/chibi-protocol/tests/protocol_fixtures.rs` runs against
-  `tests/fixtures/ide_protocol/` — the 14-file canonical set copied from
-  the backend repo (includes the `thread_renamed` pair). Never edit them
-  here: fix upstream and re-copy (`fixture_drift.rs` guards the bytes).
+  `tests/fixtures/ide_protocol/` — the 19-file canonical set copied from
+  the backend repo (includes the `thread_renamed` and `show_file` pairs).
+  Never edit them here: fix upstream and re-copy (`fixture_drift.rs` guards
+  the bytes).
 - `pipeline_integration.rs` (chibi-client) and the `src-tauri` integration
   tests drive the deterministic `tests/fake_backend.py` through the real
   pipeline/bridge glue. The tests serialize the process-global

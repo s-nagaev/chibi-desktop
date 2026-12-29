@@ -6,7 +6,7 @@
 //! Client → server: [`ClientMessage`] — `initialize` / `request` / `models` /
 //! `get_cwd` / `cancel` / `shutdown`. Server → client: [`ServerMessage`] —
 //! `ready` / `status` / `agent_event` / `delta` / `result` / `message` /
-//! `cwd_update` / `thread_renamed` / `models_result` / `error`.
+//! `cwd_update` / `thread_renamed` / `show_file` / `models_result` / `error`.
 //!
 //! Protocol-version enforcement is part of the type contract:
 //! [`ProtocolVersion`] only deserializes from the literal `1`, so a handshake
@@ -167,6 +167,12 @@ pub struct ClientCapabilities {
     /// to always send.
     #[serde(default, skip_serializing_if = "is_false")]
     pub media: bool,
+    /// Opts in to `show_file` frames: the backend reports that the `show_file`
+    /// tool asked the client to display an existing file. The flag is also
+    /// what makes the backend offer that tool at all. Old backends ignore the
+    /// unknown flag, so the field is safe to always send.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_viewer: bool,
 }
 
 /// `skip_serializing_if` predicate: a capability flag that stays "off" is
@@ -585,6 +591,21 @@ pub enum ServerMessage {
     /// update: like `cwd_update`/`message` it carries no request id and must
     /// never affect a request lifecycle. `name` is the new thread title.
     ThreadRenamed { thread_id: i64, name: String },
+    /// The `show_file` tool asked the client to display an existing file
+    /// (opt-in via `capabilities.file_viewer` at handshake). NON-terminal,
+    /// thread-scoped, pure frontend-state update: like `cwd_update` /
+    /// `thread_renamed` it carries no request lifecycle. `request_id` is the
+    /// owning request when the tool ran inside one and `null` otherwise (the
+    /// same key-always-written shape as `error`); `path` is a canonical
+    /// absolute path the backend already verified is an existing regular
+    /// file. Like `attachment`, the payload may carry `null` in `request_id`,
+    /// so the `Option` field is spelled out on the wire rather than skipped.
+    ShowFile {
+        #[serde(default)]
+        request_id: Option<String>,
+        thread_id: i64,
+        path: String,
+    },
     /// Answer to one `models` request: the structured model catalog.
     /// `models` is the same listing, in the same order, that the bare
     /// `/model` command renders as text, with the active-selection marker
@@ -825,8 +846,8 @@ mod tests {
     /// Handshake: the client's initialize frame carries
     /// `capabilities: {"thoughts": true, "subagents": true,
     /// "background_messages": true, "cwd_updates": true, "streaming": true,
-    /// "thread_renames": true, "tool_events": true}` on the wire,
-    /// protocol_version 1.
+    /// "thread_renames": true, "tool_events": true, "media": true,
+    /// "file_viewer": true}` on the wire, protocol_version 1.
     #[test]
     fn initialize_serializes_client_capabilities() {
         let msg = ClientMessage::Initialize {
@@ -844,6 +865,7 @@ mod tests {
                 thread_renames: true,
                 tool_events: true,
                 media: true,
+                file_viewer: true,
             }),
         };
         let line = serde_json::to_string(&msg).expect("initialize serializes");
@@ -856,6 +878,7 @@ mod tests {
         assert_eq!(value["capabilities"]["streaming"], true);
         assert_eq!(value["capabilities"]["thread_renames"], true);
         assert_eq!(value["capabilities"]["tool_events"], true);
+        assert_eq!(value["capabilities"]["file_viewer"], true);
 
         // Deserializing it back keeps the capabilities (round-trip sanity).
         match serde_json::from_str::<ClientMessage>(&line).expect("round-trips") {
@@ -871,6 +894,7 @@ mod tests {
                         thread_renames: true,
                         tool_events: true,
                         media: true,
+                        file_viewer: true,
                     })
                 );
             }
@@ -1469,6 +1493,7 @@ mod tests {
                     !caps.thread_renames && !caps.tool_events,
                     "absent flags mean off"
                 );
+                assert!(!caps.media && !caps.file_viewer, "absent flags mean off");
             }
             other => panic!("expected Initialize, got {other:?}"),
         }
@@ -1494,6 +1519,78 @@ mod tests {
             line,
             r#"{"type":"cwd_update","thread_id":42,"cwd":"/Users/dev/chibi"}"#
         );
+    }
+
+    /// The `show_file` frame parses with both shapes of `request_id` (an
+    /// owning request id and the explicit `null` the backend writes when no
+    /// request context exists) and round-trips byte-for-byte, keeping the
+    /// `request_id: null` key on the wire. The `file_viewer` capability is a
+    /// handshake opt-in like the other flags: absent parses as `false` and
+    /// stays off the wire, declared `true` survives.
+    #[test]
+    fn show_file_frame_parses_and_round_trips() {
+        let with_request = r#"{"type":"show_file","request_id":"01HXY9KSHOWFILE","thread_id":7,"path":"/Users/dev/notes.md"}"#;
+        let msg: ServerMessage =
+            serde_json::from_str(with_request).expect("show_file frame parses");
+        assert_eq!(
+            msg,
+            ServerMessage::ShowFile {
+                request_id: Some("01HXY9KSHOWFILE".into()),
+                thread_id: 7,
+                path: "/Users/dev/notes.md".into(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&msg).expect("serializes"),
+            with_request
+        );
+
+        let background =
+            r#"{"type":"show_file","request_id":null,"thread_id":7,"path":"/Users/dev/notes.md"}"#;
+        let msg: ServerMessage = serde_json::from_str(background).expect("request_id null parses");
+        assert_eq!(
+            msg,
+            ServerMessage::ShowFile {
+                request_id: None,
+                thread_id: 7,
+                path: "/Users/dev/notes.md".into(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&msg).expect("serializes"),
+            background,
+            "the null request_id key stays on the wire"
+        );
+
+        let frame =
+            r#"{"type":"initialize","protocol_version":1,"capabilities":{"file_viewer":true}}"#;
+        let init: ClientMessage = serde_json::from_str(frame).expect("file_viewer parses");
+        match &init {
+            ClientMessage::Initialize { capabilities, .. } => {
+                let caps = capabilities.expect("capabilities present");
+                assert!(caps.file_viewer, "the file_viewer flag parses");
+                assert!(
+                    !caps.media && !caps.tool_events && !caps.thread_renames,
+                    "absent flags mean off"
+                );
+            }
+            other => panic!("expected Initialize, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_string(&init).expect("re-serializes"),
+            frame,
+            "only the declared flag rides the wire"
+        );
+
+        let absent =
+            r#"{"type":"initialize","protocol_version":1,"capabilities":{"thoughts":true}}"#;
+        match serde_json::from_str::<ClientMessage>(absent).expect("parses") {
+            ClientMessage::Initialize { capabilities, .. } => {
+                let caps = capabilities.expect("capabilities present");
+                assert!(!caps.file_viewer, "absent file_viewer means off");
+            }
+            other => panic!("expected Initialize, got {other:?}"),
+        }
     }
 
     /// The `get_cwd` catch-up frame serializes the exact wire shape and

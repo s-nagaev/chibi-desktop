@@ -23,6 +23,7 @@ export const EVENT_AGENT_EVENT = 'backend://agent_event';
 export const EVENT_TOOL_EVENT = 'backend://tool_event';
 export const EVENT_CWD_UPDATE = 'backend://cwd_update';
 export const EVENT_THREAD_RENAMED = 'backend://thread_renamed';
+export const EVENT_SHOW_FILE = 'backend://show_file';
 export const EVENT_MODELS = 'backend://models';
 export const EVENT_ATTACHMENT = 'backend://attachment';
 export const EVENT_INSTALL_PROGRESS = 'backend://install_progress';
@@ -44,6 +45,7 @@ export type BackendEventName =
   | typeof EVENT_TOOL_EVENT
   | typeof EVENT_CWD_UPDATE
   | typeof EVENT_THREAD_RENAMED
+  | typeof EVENT_SHOW_FILE
   | typeof EVENT_MODELS
   | typeof EVENT_ATTACHMENT
   | typeof EVENT_INSTALL_PROGRESS
@@ -211,6 +213,20 @@ export interface CwdUpdateEvent {
 export interface ThreadRenamedEvent {
   threadId: string;
   name: string;
+}
+
+/**
+ * The `show_file` tool asked the client to display an existing file
+ * (`backend://show_file`, opt-in via the `file_viewer` capability). The bridge
+ * has already resolved the wire thread id to the local uuid and drops unknown
+ * ones; `path` is the canonical path the backend wants shown and still has to
+ * be approved (`approve_view_file`) before the pane reads it. `requestId` is
+ * present only when the tool ran inside a request context.
+ */
+export interface ShowFileEvent {
+  threadId: string;
+  path: string;
+  requestId?: string;
 }
 
 /** One media attachment (`AttachmentWire` in bridge.rs). */
@@ -991,6 +1007,7 @@ export type EventPayloadMap = {
   [EVENT_TOOL_EVENT]: ToolEventEvent;
   [EVENT_CWD_UPDATE]: CwdUpdateEvent;
   [EVENT_THREAD_RENAMED]: ThreadRenamedEvent;
+  [EVENT_SHOW_FILE]: ShowFileEvent;
   [EVENT_MODELS]: ModelsCatalog;
   [EVENT_ATTACHMENT]: AttachmentEvent;
   [EVENT_INSTALL_PROGRESS]: InstallProgressEvent;

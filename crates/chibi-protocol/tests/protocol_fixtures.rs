@@ -1,4 +1,4 @@
-//! Fixture-driven conformance tests over the 17-file fixture union set
+//! Fixture-driven conformance tests over the 19-file fixture union set
 //! (`tests/fixtures/ide_protocol/`).
 //!
 //! The fixtures are canonical copies of the chibi repo's
@@ -246,6 +246,54 @@ fn valid_thread_renamed_input_roundtrip() {
 #[test]
 fn valid_thread_renamed_output_roundtrip() {
     assert_server_fixture_roundtrips("valid_thread_renamed_output.jsonl");
+}
+
+/// The show_file fixture pair: the handshake declares the `file_viewer`
+/// capability and the flag parses and persists on `ClientCapabilities`; the
+/// output session's `show_file` frame decodes into the exact
+/// `ServerMessage::ShowFile` variant and round-trips (strict, via
+/// `assert_server_fixture_roundtrips`).
+#[test]
+fn valid_show_file_input_roundtrip() {
+    let lines = read_lines("valid_show_file_input.jsonl");
+
+    match serde_json::from_str::<ClientMessage>(&lines[0]).unwrap() {
+        ClientMessage::Initialize { capabilities, .. } => {
+            let caps = capabilities.expect("file_viewer handshake carries capabilities");
+            assert!(caps.file_viewer, "the file_viewer flag parses");
+            assert!(!caps.thoughts && !caps.subagents && !caps.streaming);
+        }
+        other => panic!("expected Initialize, got {other:?}"),
+    }
+
+    assert_client_fixture_roundtrips("valid_show_file_input.jsonl");
+}
+
+#[test]
+fn valid_show_file_output_roundtrip() {
+    let lines = read_lines("valid_show_file_output.jsonl");
+    let mut paths = Vec::new();
+    for line in &lines {
+        if let Ok(ServerMessage::ShowFile {
+            request_id,
+            thread_id,
+            path,
+        }) = serde_json::from_str::<ServerMessage>(line)
+        {
+            paths.push((request_id, thread_id, path));
+        }
+    }
+    assert_eq!(
+        paths,
+        vec![(
+            Some("01HXY9K6SHOWFILE".to_owned()),
+            3,
+            "/tmp/deploy-notes.md".to_owned()
+        )],
+        "the show_file frame carries the request id, wire thread id and path"
+    );
+
+    assert_server_fixture_roundtrips("valid_show_file_output.jsonl");
 }
 
 /// The streaming fixture's `delta` frames decode into the exact

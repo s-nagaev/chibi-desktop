@@ -58,14 +58,19 @@ declared in the handshake):
                          (drives the incremental md stream renderer)
 
 Desktop-bridge behaviour flags (frames added alongside the base behaviour;
-cwd_update additionally requires the matching client capability declared in
-the handshake):
+cwd_update and show_file additionally require the matching client capability
+declared in the handshake):
 
 ``--with-cwd-update``    after the result frame, emit one ``cwd_update``
                          frame for the request's thread (thread-scoped,
                          no request id) when the handshake declared
                          ``capabilities.cwd_updates``; drives the desktop
                          bridge's cwd event mapping
+``--show-file-path PATH`` mid-turn, emit one ``show_file`` frame carrying the
+                         request's thread and request id (request-scoped,
+                         drained before the result like ``attachment``) when
+                         the handshake declared ``capabilities.file_viewer``;
+                         drives the desktop bridge's show_file event mapping
 
 A ``get_cwd`` request is always answered with a ``cwd_update`` frame for its
 thread when the handshake declared ``capabilities.cwd_updates`` (no flag
@@ -413,6 +418,14 @@ def main() -> int:
         "capabilities.cwd_updates (desktop bridge cwd event mapping)",
     )
     parser.add_argument(
+        "--show-file-path",
+        default=None,
+        metavar="PATH",
+        help="mid-turn, emit one show_file frame carrying PATH (request-scoped, "
+        "drained before the result frame) when the client opted in via "
+        "capabilities.file_viewer",
+    )
+    parser.add_argument(
         "--with-global-error",
         action="store_true",
         help="emit one global error frame (request_id: null) mid-turn, "
@@ -483,6 +496,7 @@ def main() -> int:
     caps_cwd_updates = False
     caps_models = False
     caps_media = False
+    caps_file_viewer = False
     # request id -> model the client selected for that request: the result
     # frame names the model that answered, so a test can prove an override
     # travelled the whole way (the real backend reports the same way).
@@ -706,7 +720,7 @@ def main() -> int:
     def handle_initialize(obj) -> None:
         nonlocal initialized, caps_thoughts, caps_subagents
         nonlocal caps_background_messages, caps_streaming, caps_cwd_updates
-        nonlocal caps_models, caps_media
+        nonlocal caps_models, caps_media, caps_file_viewer
         version = obj.get("protocol_version")
         if version != 1:
             emit(
@@ -729,6 +743,7 @@ def main() -> int:
         caps_background_messages = caps.get("background_messages") is True
         caps_streaming = caps.get("streaming") is True
         caps_cwd_updates = caps.get("cwd_updates") is True
+        caps_file_viewer = caps.get("file_viewer") is True
         # Server-side capability, not a client opt-in: the ready frame
         # advertises it and a `models` frame is only answered when it did
         # (--without-models-capability withholds it, so the client-side gate
@@ -952,6 +967,17 @@ def main() -> int:
             frame = {"type": "attachment", "request_id": request_id, "thread_id": obj["thread_id"], "message_id": None}
             frame.update(ATTACHMENT_LIVE_PAYLOAD)
             emit(frame)
+        if args.show_file_path is not None and caps_file_viewer:
+            # File display request: request-scoped like attachment, drained
+            # before the terminal result frame. The path travels verbatim.
+            emit(
+                {
+                    "type": "show_file",
+                    "request_id": request_id,
+                    "thread_id": obj["thread_id"],
+                    "path": args.show_file_path,
+                }
+            )
         schedule_result(request_id)
         if args.with_deltas and caps_streaming:
             schedule_late_delta(request_id)

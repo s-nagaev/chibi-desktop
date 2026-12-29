@@ -208,6 +208,42 @@ describe('file panes integration across relaunch', () => {
     unmount(instance);
   });
 
+  it('opens a shown file in a pane for the visible thread, approving it before reading', async () => {
+    persistLayout({
+      version: 3,
+      panes: [{ kind: 'chat', threadId: 'thread-x' }],
+      activeIndex: 0,
+      widths: [],
+      sidebarCollapsed: false,
+    });
+    seed({ 'thread-x': storedThread('thread-x', 'Ex') });
+    scriptFile('shown by the tool');
+
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(chatPaneEls()).toHaveLength(1);
+    });
+    expect(splitView.paneOfThread('thread-x')).not.toBeNull();
+
+    mock().emit('backend://show_file', { threadId: 'thread-x', path: '/tmp/notes.md' });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(filePaneEls()).toHaveLength(1);
+    });
+    expect(filePaneEls()[0].textContent).toContain('shown by the tool');
+
+    const log = mock().invocations;
+    const approveIndex = log.findIndex(
+      (i) => i.cmd === 'approve_view_file' && (i.args as { path: string }).path === '/tmp/notes.md',
+    );
+    const readIndex = log.findIndex((i) => i.cmd === 'read_text_file');
+    expect(approveIndex).toBeGreaterThanOrEqual(0);
+    expect(readIndex).toBeGreaterThan(approveIndex);
+
+    unmount(instance);
+  });
+
   it('updates the chat transcript on a delta while the file pane content stays unchanged', async () => {
     persistLayout(mixedLayout());
     seed({ 'thread-1': storedThread('thread-1', 'One') });

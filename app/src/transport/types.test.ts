@@ -4,6 +4,7 @@ import {
   EVENT_ATTACHMENT,
   EVENT_INSTALL_PROGRESS,
   EVENT_MODELS,
+  EVENT_SHOW_FILE,
   EVENT_TOOL_EVENT,
   type AgentEventEvent,
   type AttachmentEvent,
@@ -11,6 +12,7 @@ import {
   type EventPayloadMap,
   type InstallProgressEvent,
   type ReadyInfo,
+  type ShowFileEvent,
   type ToolEventEvent,
 } from './types';
 
@@ -285,5 +287,18 @@ describe('file pane view command types', () => {
     expect(cancelled).toBeNull();
     expect(picked).toContain('notes.md');
     expect(saved.savedPath).toContain('notes.md');
+  });
+});
+
+describe('show_file event payload', () => {
+  it('mirrors the bridge payload: threadId, path, optional requestId', () => {
+    const withRequest: EventPayloadMap[typeof EVENT_SHOW_FILE] = {
+      threadId: 'thread-1',
+      path: '/tmp/notes.md',
+      requestId: 'req-1',
+    };
+    const background: ShowFileEvent = { threadId: 'thread-1', path: '/tmp/notes.md' };
+    expect(withRequest.path).toBe('/tmp/notes.md');
+    expect(background.requestId).toBeUndefined();
   });
 });
