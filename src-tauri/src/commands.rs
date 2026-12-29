@@ -69,10 +69,10 @@ pub struct AppState {
     /// cache (hot-swapped on `stt_model` change) and the download slot.
     pub whisper: std::sync::Arc<voice_transcribe::ModelCache>,
     /// Canonical paths the user approved for viewing in a file pane
-    /// (`pick_view_files` / `approve_view_file`). The only gate between the
-    /// webview and an arbitrary file: `read_text_file` re-canonicalizes the
-    /// requested path and requires membership here, so a swapped symlink
-    /// resolves to an unapproved target and is refused.
+    /// (`approve_view_file`). The only gate between the webview and an
+    /// arbitrary file: `read_text_file` re-canonicalizes the requested path
+    /// and requires membership here, so a swapped symlink resolves to an
+    /// unapproved target and is refused.
     view_files: std::sync::Mutex<HashSet<PathBuf>>,
 }
 
@@ -655,6 +655,67 @@ impl AppState {
     ) -> Result<ViewFileRead, CmdError> {
         let canonical = self.resolve_view_file(path)?;
         read_canonical_view_file(&canonical, max_bytes)
+    }
+
+    /// The destination check behind `save_view_file`: refuse a copy whose
+    /// destination resolves to the same file as the approved source (a save
+    /// over itself is a no-op at best and truncates the file at worst) or
+    /// onto a directory. Same-file detection covers the canonical path, a
+    /// not-yet-existing name inside a symlinked parent, and a hard link to
+    /// the source at a different path (same device and inode).
+    pub(crate) fn resolve_save_destination(
+        source: &Path,
+        destination: &Path,
+    ) -> Result<PathBuf, CmdError> {
+        if destination.is_dir() {
+            return Err(CmdError::new(
+                codes::INVALID_VALUE,
+                "destination is a directory, not a file path",
+            ));
+        }
+        // The destination usually does not exist yet, so it is also compared
+        // through its canonicalized parent (which resolves any symlinked
+        // folder) against the canonical source.
+        let canonical_source = source
+            .canonicalize()
+            .map_err(|e| CmdError::new(codes::NOT_FOUND, format!("file not found: {e}")))?;
+        let same = match destination.canonicalize() {
+            Ok(canonical_destination) => canonical_destination == canonical_source,
+            Err(_) => match (destination.parent(), destination.file_name()) {
+                (Some(parent), Some(name)) => parent
+                    .canonicalize()
+                    .map(|canonical_parent| canonical_parent.join(name) == canonical_source)
+                    .unwrap_or(false),
+                _ => false,
+            },
+        } || same_inode(&canonical_source, destination);
+        if same {
+            return Err(CmdError::new(
+                codes::INVALID_VALUE,
+                "source and destination are the same file",
+            ));
+        }
+        Ok(destination.to_path_buf())
+    }
+
+    /// Copy one approved file-pane file to a user-chosen destination. The
+    /// source passes the same allowlist gate as `read_text_file` and the
+    /// `viewfile://` protocol (`resolve_view_file`), so an unapproved path
+    /// is refused with `invalid_value` and a vanished one with `not_found`.
+    /// The destination is never allowlisted: the user picked it in the save
+    /// dialog, and copying to a file the user chose is the point of the
+    /// action.
+    pub async fn save_view_file(
+        &self,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<DownloadedAttachment, CmdError> {
+        let canonical_source = self.resolve_view_file(source)?;
+        let destination = Self::resolve_save_destination(&canonical_source, destination)?;
+        let saved = copy_file(&canonical_source, &destination, "file", "save").await?;
+        Ok(DownloadedAttachment {
+            saved_path: saved.display().to_string(),
+        })
     }
 
     /// Clone a source thread's backend history into a fresh thread: the
@@ -1258,28 +1319,180 @@ pub(crate) async fn copy_attachment(
     source: &Path,
     destination: &Path,
 ) -> Result<DownloadedAttachment, CmdError> {
+    let saved = copy_file(source, destination, "attachment", "download").await?;
+    Ok(DownloadedAttachment {
+        saved_path: saved.display().to_string(),
+    })
+}
+
+/// How many leading bytes [`extension_for_bytes`] sniffs: enough for every
+/// magic signature the `infer` matcher knows.
+const SNIFF_BYTES: usize = 8 * 1024;
+
+/// Guessed file extension (without the dot) for a byte prefix, backed by
+/// `infer`. `None` when no signature matches.
+pub(crate) fn extension_for_bytes(bytes: &[u8]) -> Option<String> {
+    infer::get(bytes).map(|kind| kind.extension().to_owned())
+}
+
+/// Whether a file name already carries an extension (`name.png`). A lone
+/// leading dot (`.bashrc`) is a hidden name, not an extension, matching
+/// `Path::extension`.
+pub(crate) fn has_extension(filename: &str) -> bool {
+    Path::new(filename).extension().is_some()
+}
+
+/// Compose the resolved attachment name: a name that already has an
+/// extension is left untouched; otherwise the sniffed extension is appended
+/// to the requested base (the source file name when the base is empty). With
+/// nothing sniffed, the source path's own extension is the fallback, and with
+/// none there the name stays as given.
+pub(crate) fn compose_attachment_filename(
+    filename: &str,
+    source: &Path,
+    extension: Option<&str>,
+) -> String {
+    if has_extension(filename) {
+        return filename.to_owned();
+    }
+    let source_name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let source_stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(ext) = extension {
+        let base = if filename.is_empty() {
+            source_stem
+        } else {
+            filename.to_owned()
+        };
+        return format!("{base}.{ext}");
+    }
+    if let Some(ext) = source.extension().and_then(|ext| ext.to_str()) {
+        if filename.is_empty() {
+            return source_name;
+        }
+        return format!("{filename}.{ext}");
+    }
+    filename.to_owned()
+}
+
+/// The `resolve_attachment_filename` answer: fill in the missing extension
+/// of a stored attachment name by sniffing the first bytes of the file. A
+/// name that already has an extension is returned untouched without reading
+/// the disk. The source must be either under the backend attachment storage
+/// or an approved file-pane path (the same allowlist gate as
+/// `save_view_file`); arbitrary paths are refused.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn resolve_attachment_filename(
+    state: State<'_, AppState>,
+    source_path: String,
+    filename: String,
+) -> Result<String, CmdError> {
+    state
+        .resolve_attachment_filename(Path::new(&source_path), filename)
+        .await
+}
+
+impl AppState {
+    /// The logic behind `resolve_attachment_filename`, separated so tests can
+    /// drive it without a Tauri runtime.
+    pub async fn resolve_attachment_filename(
+        &self,
+        source: &Path,
+        filename: String,
+    ) -> Result<String, CmdError> {
+        if has_extension(&filename) {
+            return Ok(filename);
+        }
+        let canonical = match validate_attachment_path(source) {
+            Ok(path) => path,
+            Err(_) => self.resolve_view_file(source)?,
+        };
+        let bytes = sniff_file_head(&canonical).await?;
+        let extension = extension_for_bytes(&bytes);
+        Ok(compose_attachment_filename(
+            &filename,
+            &canonical,
+            extension.as_deref(),
+        ))
+    }
+}
+
+/// Read the first [`SNIFF_BYTES`] bytes of a validated file, off the async
+/// executor.
+async fn sniff_file_head(path: &Path) -> Result<Vec<u8>, CmdError> {
+    let path = path.to_path_buf();
+    let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let file = std::fs::File::open(&path)?;
+        let mut buf = Vec::with_capacity(SNIFF_BYTES);
+        file.take(SNIFF_BYTES as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    })
+    .await
+    .map_err(|e| CmdError::new(codes::FAILED, format!("sniff task failed: {e}")))?;
+    bytes.map_err(|e| CmdError::new(codes::IO, format!("could not read attachment: {e}")))
+}
+
+/// Whether two paths resolve to the same file through the filesystem's own
+/// identity (device and inode): a hard link to the source canonicalizes to
+/// its own path, so the path comparisons never catch it, and copying over it
+/// would truncate the shared inode before the source is read. Non-Unix
+/// filesystems answer false (the canonical comparisons cover the same-path
+/// cases there).
+#[allow(unused_variables)]
+fn same_inode(source: &Path, destination: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(source), std::fs::metadata(destination)) {
+            (Ok(source_meta), Ok(destination_meta)) => {
+                source_meta.dev() == destination_meta.dev()
+                    && source_meta.ino() == destination_meta.ino()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Copy one regular file to a destination path, creating its parent
+/// directories first. Shared by `download_attachment` (the attachment save
+/// flow, `subject` = "attachment", `verb` = "download") and `save_view_file`
+/// (the file pane's Save action); the callers own the source validation.
+/// Filesystem work stays off the async executor (the shell runs tokio).
+/// Answers the destination path as given.
+pub(crate) async fn copy_file(
+    source: &Path,
+    destination: &Path,
+    subject: &str,
+    verb: &str,
+) -> Result<PathBuf, CmdError> {
     if !source.is_file() {
         return Err(CmdError::new(
             codes::INVALID_VALUE,
-            "attachment source is not a regular file",
+            format!("{subject} source is not a regular file"),
         ));
     }
     let destination = destination.to_path_buf();
     let source = source.to_path_buf();
-    // Filesystem work stays off the async executor (the shell runs tokio).
-    let saved = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(source, &destination)?;
+        std::fs::copy(&source, &destination)?;
         Ok(destination)
     })
     .await
-    .map_err(|e| CmdError::new(codes::FAILED, format!("download task failed: {e}")))?
-    .map_err(|e| CmdError::new(codes::IO, format!("download failed: {e}")))?;
-    Ok(DownloadedAttachment {
-        saved_path: saved.display().to_string(),
-    })
+    .map_err(|e| CmdError::new(codes::FAILED, format!("{verb} task failed: {e}")))?
+    .map_err(|e| CmdError::new(codes::IO, format!("{verb} failed: {e}")))
 }
 
 /// Native file picker for the composer's upload affordance: `invoke(
@@ -1311,13 +1524,14 @@ pub async fn pick_upload_files(
 
 /// Native save-file picker for the attachment download flow: `invoke(
 /// "pick_save_path", { title?, defaultName? })` opens the platform save
-/// dialog pre-named with the attachment's filename and answers the chosen
-/// absolute destination (the caller then copies the bytes with
-/// `download_attachment`). The save variant (not `pick_file`, the open
-/// panel) is what lets the user type a new name: an open dialog would force
-/// picking an existing file and silently overwrite it. The dialog answers a
-/// nonexistent destination by design; `copy_attachment` creates it. Cancel
-/// answers `null`, never an error.
+/// dialog pre-named with the attachment's filename and starting in the
+/// user's Downloads directory (the same chain the file pane's save dialog
+/// uses), answering the chosen absolute destination (the caller then copies
+/// the bytes with `download_attachment`). The save variant (not `pick_file`,
+/// the open panel) is what lets the user type a new name: an open dialog
+/// would force picking an existing file and silently overwrite it. The
+/// dialog answers a nonexistent destination by design; `copy_attachment`
+/// creates it. Cancel answers `null`, never an error.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn pick_save_path(
     app: tauri::AppHandle,
@@ -1334,11 +1548,69 @@ pub async fn pick_save_path(
     if let Some(name) = default_name {
         builder = builder.set_file_name(name);
     }
+    if let Some(dir) = default_save_directory() {
+        builder = builder.set_directory(dir);
+    }
     builder.save_file(move |file| {
         let _ = tx.send(file.map(|picked| picked.to_string()));
     });
     rx.await
         .map_err(|_| CmdError::new(codes::FAILED, "save picker was dropped"))
+}
+
+/// Native save-file picker for a file pane: `invoke(
+/// "pick_save_view_file_path", { name })` opens the platform save dialog
+/// pre-named with the file's base name and defaulting to the user's
+/// Downloads directory, and answers the chosen absolute destination (the
+/// caller then copies the bytes with `save_view_file`). Cancel answers
+/// `null`, never an error.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn pick_save_view_file_path(
+    app: tauri::AppHandle,
+    name: String,
+) -> Result<Option<String>, CmdError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("Save file")
+        .set_file_name(name);
+    if let Some(dir) = default_save_directory() {
+        builder = builder.set_directory(dir);
+    }
+    builder.save_file(move |file| {
+        let _ = tx.send(file.map(|picked| picked.to_string()));
+    });
+    rx.await
+        .map_err(|_| CmdError::new(codes::FAILED, "save picker was dropped"))
+}
+
+/// The fallback chain behind the save dialogs' default directory: the
+/// platform Downloads directory, then `<home>/Downloads`, then the home
+/// directory itself. `None` only when none of them can be resolved, in which
+/// case the dialog keeps its own default.
+pub(crate) fn save_directory_from(
+    downloads: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(downloads) = downloads {
+        return Some(downloads);
+    }
+    let home = home?;
+    let fallback = home.join("Downloads");
+    if fallback.is_dir() {
+        Some(fallback)
+    } else {
+        Some(home)
+    }
+}
+
+/// The directory the save dialogs start in (see [`save_directory_from`] for
+/// the chain).
+pub(crate) fn default_save_directory() -> Option<PathBuf> {
+    save_directory_from(dirs::download_dir(), dirs::home_dir())
 }
 
 /// `encodeURIComponent`-equivalent byte encoding, so the asset URI the shell
@@ -1390,6 +1662,78 @@ pub fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
+/// Open a URL in the system browser. The URL is validated first (`http` and
+/// `https` only) and handed to the platform opener as one argument: no shell
+/// ever parses it, so a query string cannot turn into a command. The spawn
+/// runs on the blocking pool so a slow opener never stalls the runtime.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn open_external(url: String) -> Result<(), CmdError> {
+    validate_external_url(&url)?;
+    tokio::task::spawn_blocking(move || {
+        let (program, args) = opener_command(&url);
+        std::process::Command::new(program)
+            .args(args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| CmdError::new(codes::FAILED, format!("cannot open the browser: {e}")))
+    })
+    .await
+    .map_err(|e| CmdError::new(codes::FAILED, format!("opener task failed: {e}")))?
+}
+
+/// The gate in front of the system opener: only web URLs get through. The
+/// scheme must be `http` or `https` (any case) and the authority must carry a
+/// non-empty host; an empty string, embedded whitespace and every other
+/// scheme (`file:`, `javascript:`, `mailto:`) are refused as `invalid_value`.
+fn validate_external_url(url: &str) -> Result<&str, CmdError> {
+    let refused = |message: &str| CmdError::new(codes::INVALID_VALUE, message);
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(refused("the URL is empty or contains whitespace"));
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &url[8..]
+    } else if lower.starts_with("http://") {
+        &url[7..]
+    } else {
+        return Err(refused("only http and https URLs can be opened"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() {
+        return Err(refused("the URL has no host"));
+    }
+    Ok(url)
+}
+
+/// Program and arguments that hand one URL to the system browser. Split out
+/// from the spawn so the platform mapping is unit-testable; the URL is
+/// always its own argument and never a shell word.
+fn opener_command(url: &str) -> (&'static str, Vec<String>) {
+    opener_command_for(std::env::consts::OS, url)
+}
+
+/// The per-OS table behind [`opener_command`]; `os` is the value of
+/// `std::env::consts::OS` (`macos`, `windows`, `linux`, ...).
+fn opener_command_for(os: &str, url: &str) -> (&'static str, Vec<String>) {
+    match os {
+        "macos" => ("open", vec![url.to_owned()]),
+        // `start` is a cmd builtin, so it needs cmd itself; the empty title
+        // argument keeps a quoted URL from being read as the window title.
+        "windows" => (
+            "cmd",
+            vec![
+                "/C".to_owned(),
+                "start".to_owned(),
+                String::new(),
+                url.to_owned(),
+            ],
+        ),
+        _ => ("xdg-open", vec![url.to_owned()]),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // File panes: allowlisted view-file access (splitview_file_access)
 // ---------------------------------------------------------------------------
@@ -1429,19 +1773,6 @@ fn allow_view_path(allowlist: &mut HashSet<PathBuf>, path: &Path) -> Result<Path
         .map_err(|e| CmdError::new(codes::NOT_FOUND, format!("file not found: {e}")))?;
     allowlist.insert(canonical.clone());
     Ok(canonical)
-}
-
-/// Approve every path a picker returned: a path that fails to canonicalize
-/// (disappeared, unreadable) is skipped rather than failing the whole pick.
-fn approve_picked_paths<I>(allowlist: &mut HashSet<PathBuf>, picked: I) -> Vec<String>
-where
-    I: IntoIterator<Item = PathBuf>,
-{
-    picked
-        .into_iter()
-        .filter_map(|path| allow_view_path(allowlist, &path).ok())
-        .map(|canonical| canonical.to_string_lossy().into_owned())
-        .collect()
 }
 
 /// The read-time allowlist gate: re-canonicalize the incoming path and require
@@ -1565,43 +1896,6 @@ pub(crate) fn read_canonical_view_file(
     })
 }
 
-/// Native multi-file picker for file panes: `invoke("pick_view_files", {
-/// title? })` opens the platform multi-select dialog, canonicalizes every
-/// picked path, registers it in the view allowlist and answers the canonical
-/// paths. Cancel answers an empty list, never an error; a picked path that
-/// fails to canonicalize is skipped.
-#[tauri::command(rename_all = "camelCase")]
-pub async fn pick_view_files(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    title: Option<String>,
-) -> Result<Vec<String>, CmdError> {
-    use tauri_plugin_dialog::DialogExt;
-
-    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<String>>();
-    let mut builder = app.dialog().file();
-    if let Some(title) = title {
-        builder = builder.set_title(title);
-    }
-    builder.pick_files(move |files| {
-        let paths = files
-            .map(|picked| picked.iter().map(|file| file.to_string()).collect())
-            .unwrap_or_default();
-        let _ = tx.send(paths);
-    });
-    let picked = rx
-        .await
-        .map_err(|_| CmdError::new(codes::FAILED, "file picker was dropped"))?;
-    let mut allowlist = state
-        .view_files
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Ok(approve_picked_paths(
-        &mut allowlist,
-        picked.into_iter().map(PathBuf::from),
-    ))
-}
-
 /// Approve one persisted file-pane path for viewing (store restore): the path
 /// must exist (`not_found` otherwise); the answer is its canonical form, which
 /// the store then keeps as the pane's path.
@@ -1630,6 +1924,23 @@ pub async fn read_text_file(
     })
     .await
     .map_err(|e| CmdError::new(codes::FAILED, format!("read task failed: {e}")))?
+}
+
+/// Save one approved file-pane file to a user-chosen destination (the
+/// file pane's right-click "Save..." action). The source must still be in
+/// the view allowlist (`resolve_view_file`, the same gate as
+/// `read_text_file` and `viewfile://`); the destination comes from the
+/// native save dialog (`pick_save_view_file_path`) and may not resolve to
+/// the same file as the source. Answers the saved path.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn save_view_file(
+    state: State<'_, AppState>,
+    source_path: String,
+    destination_path: String,
+) -> Result<DownloadedAttachment, CmdError> {
+    state
+        .save_view_file(Path::new(&source_path), Path::new(&destination_path))
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -2639,6 +2950,116 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// The byte sniffing behind `resolve_attachment_filename`: the extension
+    /// comes from the file bytes (not from a mime hint), and unknown bytes
+    /// answer `None`.
+    #[test]
+    fn extension_for_bytes_detects_common_media_types() {
+        let jpeg = [
+            0xff_u8, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46,
+        ];
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        let pdf = b"%PDF-1.7\n";
+        let mp3 = b"ID3\x04\x00\x00\x00\x00\x00\x00";
+
+        assert_eq!(extension_for_bytes(&jpeg), Some("jpg".to_owned()));
+        assert_eq!(extension_for_bytes(png), Some("png".to_owned()));
+        assert_eq!(extension_for_bytes(webp), Some("webp".to_owned()));
+        assert_eq!(extension_for_bytes(mp4), Some("mp4".to_owned()));
+        assert_eq!(extension_for_bytes(gif), Some("gif".to_owned()));
+        assert_eq!(extension_for_bytes(pdf), Some("pdf".to_owned()));
+        assert_eq!(extension_for_bytes(mp3), Some("mp3".to_owned()));
+        assert_eq!(extension_for_bytes(b"plain text, no signature"), None);
+        assert_eq!(extension_for_bytes(b""), None);
+    }
+
+    /// `has_extension` follows `Path::extension`: a dotted name has one, a
+    /// bare hash (and a hidden dotfile) does not.
+    #[test]
+    fn has_extension_matches_path_extension() {
+        assert!(has_extension("photo.png"));
+        assert!(has_extension("archive.tar.gz"));
+        assert!(!has_extension("c5a4a49145b54c9a94942b103345ffa3"));
+        assert!(!has_extension(".bashrc"));
+        assert!(!has_extension(""));
+    }
+
+    /// Name composition: a name with an existing extension is untouched, an
+    /// empty base falls back to the source file name stem, and an unknown
+    /// byte signature falls back to the source path's own extension.
+    #[test]
+    fn compose_attachment_filename_fills_only_the_missing_extension() {
+        let source = Path::new("/storage/media/1/42/abc");
+        assert_eq!(
+            compose_attachment_filename("report.pdf", source, Some("png")),
+            "report.pdf"
+        );
+        assert_eq!(
+            compose_attachment_filename("c5a4a491", source, Some("jpg")),
+            "c5a4a491.jpg"
+        );
+        assert_eq!(
+            compose_attachment_filename("", Path::new("/storage/media/1/42/cover"), Some("png")),
+            "cover.png"
+        );
+        assert_eq!(
+            compose_attachment_filename("c5a4a491", Path::new("/storage/media/1/42/abc.png"), None),
+            "c5a4a491.png"
+        );
+        assert_eq!(
+            compose_attachment_filename("c5a4a491", source, None),
+            "c5a4a491"
+        );
+        assert_eq!(compose_attachment_filename("", source, None), "");
+    }
+
+    /// The command's state logic: an allowlisted extension-less file gets the
+    /// sniffed extension, a name with an extension is returned without
+    /// touching the disk (even a nonexistent path), and an unapproved path is
+    /// refused.
+    #[tokio::test]
+    async fn resolve_attachment_filename_uses_the_view_allowlist_and_sniffs_bytes() {
+        let (state, root) = test_state("resolve-name").await;
+        let stored = root.join("stored-hash");
+        std::fs::write(&stored, [0xff_u8, 0xd8, 0xff, 0xe0, 0x00, 0x10]).unwrap();
+
+        // Not approved yet: the path is refused as not approved for viewing.
+        let err = state
+            .resolve_attachment_filename(&stored, "c5a4a49145b54c9a94942b103345ffa3".to_owned())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+
+        state.approve_view_file(&stored).unwrap();
+        let resolved = state
+            .resolve_attachment_filename(&stored, "c5a4a49145b54c9a94942b103345ffa3".to_owned())
+            .await
+            .expect("allowlisted file resolves");
+        assert_eq!(resolved, "c5a4a49145b54c9a94942b103345ffa3.jpg");
+
+        // An existing extension short-circuits before any disk access.
+        let resolved = state
+            .resolve_attachment_filename(
+                Path::new("/nonexistent/never/read.png"),
+                "already.png".to_owned(),
+            )
+            .await
+            .expect("existing extension is returned as-is");
+        assert_eq!(resolved, "already.png");
+
+        // An empty base uses the source file name.
+        let resolved = state
+            .resolve_attachment_filename(&stored, String::new())
+            .await
+            .expect("empty base resolves");
+        assert_eq!(resolved, "stored-hash.jpg");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// The asset URI is the webview's `convertFileSrc` shape: percent-encoded
     /// path behind `asset://localhost/` (and reserved characters survive a
     /// round trip through the encoding).
@@ -3091,24 +3512,6 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// `approve_picked_paths` approves the canonical paths that resolve and
-    /// silently skips any path that failed to canonicalize.
-    #[test]
-    fn picked_paths_approve_and_skip_unresolvable_ones() {
-        let root = temp_root("picked");
-        let good = root.join("a.txt");
-        std::fs::write(&good, "a").unwrap();
-        let mut allowlist = HashSet::new();
-        let answered =
-            approve_picked_paths(&mut allowlist, vec![good.clone(), root.join("gone.txt")]);
-        assert_eq!(
-            answered,
-            vec![good.canonicalize().unwrap().to_string_lossy().into_owned()]
-        );
-        assert!(allowlist.contains(&good.canonicalize().unwrap()));
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
     /// The wire shape of `ViewFileRead`: a tagged union keyed by `kind`, the
     /// text branch carrying camelCase fields and the binary branch nothing
     /// but the tag (the TypeScript mirror depends on both).
@@ -3172,5 +3575,254 @@ mod tests {
             .unwrap_err();
         assert_eq!(missing.code, codes::NOT_FOUND);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `save_view_file` copies an allowlisted file to a destination (creating
+    /// its parent directories), answers the saved path and leaves the source
+    /// untouched.
+    #[tokio::test]
+    async fn save_view_file_copies_an_allowlisted_file() {
+        let (state, root) = test_state("save-ok").await;
+        let file = root.join("source").join("notes.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "# saved notes").unwrap();
+        state.approve_view_file(&file).expect("approved");
+
+        let destination = root.join("exports").join("nested").join("notes.md");
+        let saved = state
+            .save_view_file(&file, &destination)
+            .await
+            .expect("save succeeds");
+        assert_eq!(saved.saved_path, destination.display().to_string());
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "# saved notes"
+        );
+        assert!(file.is_file(), "the source stays in place");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The source must pass the same view allowlist as `read_text_file`: an
+    /// unapproved path is refused and nothing is written.
+    #[tokio::test]
+    async fn save_view_file_rejects_a_non_allowlisted_source() {
+        let (state, root) = test_state("save-denied").await;
+        let secret = root.join("secret.txt");
+        std::fs::write(&secret, "do not copy").unwrap();
+        let destination = root.join("leak.txt");
+
+        let err = state
+            .save_view_file(&secret, &destination)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(
+            err.message.contains("not approved for viewing"),
+            "message names the gate: {}",
+            err.message
+        );
+        assert!(!destination.exists(), "nothing is copied on refusal");
+
+        let missing = state
+            .save_view_file(&root.join("gone.txt"), &destination)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, codes::NOT_FOUND);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Saving an approved file over itself is refused with `invalid_value`,
+    /// whether the destination is the literal path, the canonical path or a
+    /// not-yet-existing name inside a symlinked parent directory that resolves
+    /// to the source's directory.
+    #[tokio::test]
+    async fn save_view_file_rejects_the_same_source_and_destination() {
+        let (state, root) = test_state("save-same").await;
+        let file = root.join("notes.md");
+        std::fs::write(&file, "content").unwrap();
+        state.approve_view_file(&file).expect("approved");
+
+        let err = state.save_view_file(&file, &file).await.unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(err.message.contains("same file"), "{}", err.message);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
+
+        let canonical = file.canonicalize().unwrap();
+        let err = state.save_view_file(&file, &canonical).await.unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
+
+        // A destination that does not exist yet but whose parent directory is
+        // a symlink to the source's directory resolves to the same file.
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            let err = state
+                .save_view_file(&file, &link.join("notes.md"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, codes::INVALID_VALUE);
+            assert!(err.message.contains("same file"), "{}", err.message);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A hard link to the source at a different path resolves to the same
+    /// device and inode: saving over it is refused with `invalid_value` and
+    /// the source keeps its content (a plain copy would truncate the shared
+    /// inode to zero before reading it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_view_file_rejects_a_hard_link_to_the_source() {
+        let (state, root) = test_state("save-hardlink").await;
+        let file = root.join("notes.md");
+        std::fs::write(&file, "precious content").unwrap();
+        let link = root.join("link.md");
+        std::fs::hard_link(&file, &link).unwrap();
+        state.approve_view_file(&file).expect("approved");
+
+        let err = state.save_view_file(&file, &link).await.unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(err.message.contains("same file"), "{}", err.message);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "precious content");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "precious content");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A destination that is an existing directory is refused instead of
+    /// copying into it (the destination is a file path, not a folder).
+    #[tokio::test]
+    async fn save_view_file_rejects_a_directory_destination() {
+        let (state, root) = test_state("save-dir").await;
+        let file = root.join("notes.md");
+        std::fs::write(&file, "content").unwrap();
+        state.approve_view_file(&file).expect("approved");
+        let folder = root.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let err = state.save_view_file(&file, &folder).await.unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(err.message.contains("directory"), "{}", err.message);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The Save dialog's starting directory chain: the platform Downloads
+    /// directory wins, then `<home>/Downloads` when it exists, then the home
+    /// directory itself; nothing only when both are unknown.
+    #[test]
+    fn save_directory_prefers_downloads_then_home() {
+        let downloads = Some(PathBuf::from("/platform/Downloads"));
+        let home = Some(PathBuf::from("/home/user"));
+        assert_eq!(
+            save_directory_from(downloads.clone(), home.clone()),
+            downloads
+        );
+
+        let root = std::env::temp_dir().join(format!("chibi-save-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("Downloads")).unwrap();
+        assert_eq!(
+            save_directory_from(None, Some(root.clone())),
+            Some(root.join("Downloads"))
+        );
+
+        std::fs::remove_dir_all(root.join("Downloads")).unwrap();
+        assert_eq!(
+            save_directory_from(None, Some(root.clone())),
+            Some(root.clone()),
+            "no Downloads folder falls back to home"
+        );
+        assert_eq!(save_directory_from(None, None), None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The opener gate accepts only http and https URLs with a host; every
+    /// other scheme and a host-less or whitespace-carrying URL is refused.
+    #[test]
+    fn validate_external_url_accepts_only_web_urls_with_a_host() {
+        assert_eq!(
+            validate_external_url("https://github.com/sergio/chibi-desktop").unwrap(),
+            "https://github.com/sergio/chibi-desktop"
+        );
+        assert_eq!(
+            validate_external_url("http://example.test/path?q=1#frag").unwrap(),
+            "http://example.test/path?q=1#frag"
+        );
+        assert_eq!(
+            validate_external_url("HTTPS://Example.TEST/Readme").unwrap(),
+            "HTTPS://Example.TEST/Readme",
+            "the scheme is matched case-insensitively"
+        );
+        assert_eq!(
+            validate_external_url("https://user@example.test:8080/x").unwrap(),
+            "https://user@example.test:8080/x"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            " https://github.com/sergio/chibi-desktop",
+            "https://github.com/sergio chibi",
+            "https://",
+            "https:///path",
+            "http://?q=1",
+            "http://#frag",
+            "https://:8080/x",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "mailto:someone@example.test",
+            "ftp://example.test/file",
+            "github.com/sergio/chibi-desktop",
+            "//github.com/sergio/chibi-desktop",
+        ] {
+            let err = validate_external_url(bad)
+                .err()
+                .unwrap_or_else(|| panic!("expected {bad:?} to be refused"));
+            assert_eq!(err.code, codes::INVALID_VALUE, "for {bad:?}");
+        }
+    }
+
+    /// Each platform gets its own opener, and the URL never passes through
+    /// a shell: it is one argv word on macOS/Linux and the start argument on
+    /// Windows.
+    #[test]
+    fn opener_command_maps_platforms_and_keeps_the_url_as_one_argument() {
+        let url = "https://github.com/sergio/chibi-desktop/issues?q=a%20b&x=1";
+        assert_eq!(
+            opener_command_for("macos", url),
+            ("open", vec![url.to_owned()])
+        );
+        assert_eq!(
+            opener_command_for("linux", url),
+            ("xdg-open", vec![url.to_owned()])
+        );
+        assert_eq!(
+            opener_command_for("windows", url),
+            (
+                "cmd",
+                vec![
+                    "/C".to_owned(),
+                    "start".to_owned(),
+                    String::new(),
+                    url.to_owned(),
+                ]
+            )
+        );
+        // The host platform resolves through the same table.
+        let (program, args) = opener_command(url);
+        assert!(!program.is_empty());
+        assert_eq!(args.last().map(String::as_str), Some(url));
+    }
+
+    /// The command answers a refusal without ever spawning a process when
+    /// the URL is not a web URL.
+    #[tokio::test]
+    async fn open_external_refuses_a_non_web_url() {
+        let err = open_external("file:///etc/passwd".to_owned())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_VALUE);
+        assert!(err.message.contains("http"), "{}", err.message);
     }
 }

@@ -28,6 +28,7 @@ hound = { workspace = true }
 ureq = { workspace = true }
 whisper-rs = { workspace = true }
 dirs = { workspace = true }
+infer = "0.22"
 chibi-protocol = { workspace = true }
 chibi-client = { workspace = true }
 

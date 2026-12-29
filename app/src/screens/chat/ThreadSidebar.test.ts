@@ -1013,102 +1013,47 @@ describe('ThreadSidebar split view rewiring (plan task 3)', () => {
 
     unmount(instance);
   });
-});
 
-describe('sidebar open file button (plan task 6, entry point 1)', () => {
-  function openButton(): HTMLButtonElement {
-    const el = document.body.querySelector('[data-testid="open-file"]');
-    expect(el, 'open file button').not.toBeNull();
-    return el as HTMLButtonElement;
-  }
-
-  function filePanes(): HTMLElement[] {
-    return [...document.body.querySelectorAll('[data-testid="file-pane"]')] as HTMLElement[];
-  }
-
-  function splitToast(): HTMLElement | null {
-    return document.body.querySelector('[data-testid="split-toast"]');
-  }
-
-  /** The canonical paths of the store's file panes, in pane order. */
-  function panePaths(): string[] {
-    return splitView.panes.flatMap((pane) => (pane.kind === 'file' ? [pane.path] : []));
-  }
-
-  it('shows the open file button in the sidebar header', async () => {
+  it('routes a collection row click through the active pane, converting the only chat pane in place', async () => {
     seed();
+    mock()
+      .respond('collection_list', [
+        { id: 'col-1', title: 'Reads', createdAt: 10, updatedAt: 20, entryCount: 1 },
+      ])
+      .respond('collection_load', {
+        id: 'col-1',
+        title: 'Reads',
+        createdAt: 10,
+        updatedAt: 20,
+        messages: [],
+      });
 
     const instance = await mountChat();
-    const button = openButton();
-    expect(button.getAttribute('aria-label')).toBe('Open file');
-    expect(button.title).toBe('Open file');
+    const collectionRow = document.body.querySelector(
+      '[data-testid="collection-item"]',
+    ) as HTMLButtonElement;
+    expect(collectionRow).not.toBeNull();
+    const onlyPaneId = splitView.panes[0].id;
+    expect(splitView.panes).toHaveLength(1);
 
-    unmount(instance);
-  });
-
-  it('opens one file pane per picked path, in picker order', async () => {
-    seed();
-    mock().respond('pick_view_files', ['/tmp/a.ts', '/tmp/b.md']);
-
-    const instance = await mountChat();
-    openButton().click();
-    await vi.waitFor(() => expect(filePanes()).toHaveLength(2));
-
-    expect(panePaths()).toEqual(['/tmp/a.ts', '/tmp/b.md']);
-    expect(splitView.panes).toHaveLength(3);
-    expect(splitToast()).toBeNull();
-
-    unmount(instance);
-  });
-
-  it('leaves the panes unchanged when the picker is cancelled', async () => {
-    seed();
-    mock().respond('pick_view_files', []);
-
-    const instance = await mountChat();
-    const before = splitView.panes.length;
-    openButton().click();
-    await vi.waitFor(() =>
-      expect(mock().invocations.some((i) => i.cmd === 'pick_view_files')).toBe(true),
-    );
+    collectionRow.click();
     flushSync();
+    await vi.waitFor(() => {
+      expect(
+        document.body.querySelector('[data-testid="collection-title"]')?.textContent,
+      ).toBe('Reads');
+    });
 
-    expect(splitView.panes).toHaveLength(before);
-    expect(filePanes()).toHaveLength(0);
-    expect(splitToast()).toBeNull();
-
-    unmount(instance);
-  });
-
-  it('reports the pane cap in the toast and adds no pane beyond it', async () => {
-    seed();
-    mock().respond('pick_view_files', ['/tmp/a.ts', '/tmp/b.md', '/tmp/c.rs']);
-
-    const instance = await mountChat();
-    openButton().click();
-    await vi.waitFor(() =>
-      expect(splitToast()?.textContent).toBe('Split view holds at most 3 panes. Close a pane first.'),
-    );
-
-    expect(splitView.panes).toHaveLength(3);
-    expect(panePaths()).toEqual(['/tmp/a.ts', '/tmp/b.md']);
-
-    unmount(instance);
-  });
-
-  it('reports a failed picker invocation in the toast', async () => {
-    seed();
-    mock().respond('pick_view_files', new Error('picker is gone'));
-
-    const instance = await mountChat();
-    const before = splitView.panes.length;
-    openButton().click();
-    await vi.waitFor(() =>
-      expect(splitToast()?.textContent).toBe('Could not open the file picker.'),
-    );
-
-    expect(splitView.panes).toHaveLength(before);
-    expect(filePanes()).toHaveLength(0);
+    // The single chat pane became a collection pane: same pane id, same index,
+    // no split view, and the sidebar stays rendered.
+    expect(splitView.panes).toHaveLength(1);
+    expect(splitView.panes[0].id).toBe(onlyPaneId);
+    expect(splitView.panes[0].kind).toBe('collection');
+    expect(splitView.activePaneId).toBe(onlyPaneId);
+    expect(panes()).toHaveLength(0);
+    expect(document.body.querySelectorAll('[data-testid="collection-pane"]')).toHaveLength(1);
+    expect(document.body.querySelector('[data-testid="pane-divider"]')).toBeNull();
+    expect(document.body.querySelector('aside.sidebar')).not.toBeNull();
 
     unmount(instance);
   });

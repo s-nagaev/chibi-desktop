@@ -5,12 +5,16 @@
    * menu opened (plan task 3, speech routed through the shared SpeechService
    * by ChatScreen), the "Forward to collection" action that hands the message
    * off to the forward
-   * dialog, and the per-message Delete (a UI-only hide; the strict
+   * dialog, the actions on the one attachment the menu opened on (Forward
+   * file, Save...), and the per-message Delete (a UI-only hide; the strict
    * confirmation lives in ChatScreen). `ChatMessage.content` stores the
    * markdown source for both roles (user input goes through the same
-   * pipeline, see MessageBubble), so today the two copy actions copy the same
-   * text; the split keeps the menu shape for a future plain-text extraction
-   * of the assistant role. The third roadmap action, Pin, is a separate design
+   * pipeline, see MessageBubble), so with no selection the two copy actions
+   * copy the same text; the split keeps the menu shape for a future
+   * plain-text extraction of the assistant role. When text is highlighted
+   * inside the bubble, both copy actions copy only that selection (the raw
+   * captured text keeps its line breaks; the read-aloud capture stays
+   * whitespace-collapsed). The third roadmap action, Pin, is a separate design
    * track and intentionally absent here. Delete and forward stay off a
    * streaming message.
    */
@@ -27,8 +31,10 @@
     ondelete,
     onforward,
     onforwardfile,
+    onsavefile,
     onreadaloud,
     selection = '',
+    readSelection = '',
   }: {
     x: number;
     y: number;
@@ -43,13 +49,25 @@
      */
     onforwardfile?: () => void;
     /**
+     * Save the one attachment the menu was opened on to a destination the
+     * user picks in the native dialog; omitted hides the action.
+     */
+    onsavefile?: () => void;
+    /**
      * Speak the highlighted text (plan task 3); the caller captured it when
-     * the menu opened. Omitted, or an empty `selection` (no highlight, or one
-     * outside the bubble), hides the action. Same settings gate as the
+     * the menu opened. Omitted, or an empty `readSelection` (no highlight, or
+     * one outside the bubble), hides the action. Same settings gate as the
      * message action row's full-message speaker.
      */
     onreadaloud?: () => void;
+    /**
+     * The raw text highlighted inside the bubble when the menu opened; Copy
+     * and Copy as Markdown copy this instead of the whole message when it is
+     * non-empty (line breaks preserved).
+     */
     selection?: string;
+    /** The read-aloud capture (whitespace collapsed) of the same highlight. */
+    readSelection?: string;
   } = $props();
 
   let menu: HTMLDivElement | null = $state(null);
@@ -77,11 +95,18 @@
   // Same gate as the action-row speaker (MessageActions): read-aloud off in
   // the app settings hides the item entirely.
   const ttsEnabled = $derived(appSettings.settings?.ttsEnabled !== false);
-  const canReadSelection = $derived(ttsEnabled && selection !== '' && onreadaloud !== undefined);
+  const canReadSelection = $derived(
+    ttsEnabled && readSelection !== '' && onreadaloud !== undefined,
+  );
 
   async function copyAs(markdown: boolean): Promise<void> {
     try {
-      const ok = await copyText(message.content);
+      // Both actions copy the highlight when there is one: the raw capture
+      // keeps the selection's own line breaks. With no selection the whole
+      // stored markdown source is copied (the existing behavior; the content
+      // IS the markdown for both roles).
+      const text = selection !== '' ? selection : message.content;
+      const ok = await copyText(text);
       if (!ok) throw new Error('clipboard write rejected');
       copied = markdown ? 'markdown' : 'copy';
       setTimeout(onclose, 900);
@@ -158,6 +183,20 @@
       }}
     >
       Forward file
+    </button>
+  {/if}
+  {#if onsavefile !== undefined && !message.streaming}
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      data-testid="msg-save-file-action"
+      onclick={() => {
+        onsavefile?.();
+        onclose();
+      }}
+    >
+      Save...
     </button>
   {/if}
   {#if ondelete !== undefined && !message.streaming}

@@ -9,9 +9,12 @@
    * whose forward opens the shared ForwardDialog (existing collection or a
    * new one inline). The speaker button toggles the speech service and is
    * hidden entirely when read-aloud is disabled in the app settings.
+   * Copy follows the context menu's selection rule: text highlighted inside
+   * this message's bubble is what gets copied, otherwise the whole message.
    */
   import type { ChatMessage } from './state.svelte';
   import { copyText } from '../../lib/clipboard';
+  import { rawSelectedTextIn } from './selection';
   import { speech } from '../../lib/speech.svelte';
   import { appSettings } from '../../stores/settings.svelte';
   import { errors } from '../../stores/errors.svelte';
@@ -28,13 +31,57 @@
   } = $props();
 
   let copied = $state(false);
+  let root: HTMLDivElement | null = $state(null);
+  /** Selection sampled on mousedown, before the browser collapses it. */
+  let pressedSelection = '';
 
   const ttsEnabled = $derived(appSettings.settings?.ttsEnabled !== false);
   const speakingThis = $derived(speech.speaking && speech.activeId === message.id);
 
+  /**
+   * The bubble this action row belongs to: ChatPane renders the row as the
+   * bubble's sibling inside the same `.msg-block`.
+   */
+  function selectedInBubble(): string {
+    if (typeof window === 'undefined') return '';
+    const bubble = root?.parentElement?.querySelector('[data-msg-id]') ?? null;
+    return rawSelectedTextIn(window.getSelection(), bubble);
+  }
+
+  // Sample the highlight on mousedown: WebKit collapses the selection when the
+  // press lands on a button, so by the click event the live selection is gone.
+  // The sample lives for one press: mouseup clears it on the next tick, after
+  // the click event has had its chance to consume it.
+  $effect(() => {
+    const el = root;
+    if (!el) return;
+    let clearTimer: ReturnType<typeof setTimeout> | undefined;
+    const onMouseDown = (): void => {
+      if (clearTimer !== undefined) clearTimeout(clearTimer);
+      clearTimer = undefined;
+      pressedSelection = selectedInBubble();
+    };
+    const onMouseUp = (): void => {
+      if (clearTimer !== undefined) clearTimeout(clearTimer);
+      clearTimer = setTimeout(() => {
+        pressedSelection = '';
+        clearTimer = undefined;
+      }, 0);
+    };
+    el.addEventListener('mousedown', onMouseDown);
+    el.addEventListener('mouseup', onMouseUp);
+    return () => {
+      el.removeEventListener('mousedown', onMouseDown);
+      el.removeEventListener('mouseup', onMouseUp);
+      if (clearTimer !== undefined) clearTimeout(clearTimer);
+    };
+  });
+
   async function copy(): Promise<void> {
     try {
-      const ok = await copyText(message.content);
+      const selection = selectedInBubble() || pressedSelection;
+      pressedSelection = '';
+      const ok = await copyText(selection !== '' ? selection : message.content);
       if (!ok) throw new Error('clipboard write rejected');
       copied = true;
       setTimeout(() => (copied = false), 900);
@@ -59,7 +106,7 @@
   }
 </script>
 
-<div class="actions {message.role}" data-testid="msg-actions">
+<div class="actions {message.role}" data-testid="msg-actions" bind:this={root}>
   <button
     type="button"
     class="action"

@@ -17,7 +17,14 @@
    * `ImageViewer` / `VideoViewer` / `PdfViewer`, which load the bytes directly
    * from the backend's custom URI scheme (`viewfile_protocol.rs`, Range-capable
    * and gated by the same allowlist).
+   *
+   * Right-clicking anywhere in the pane opens a small context menu whose
+   * "Save..." item asks the shell for a native save dialog (defaulting to
+   * ~/Downloads and the file's base name) and copies the file there through
+   * `save_view_file`, the allowlist-gated backend copy. The outcome is
+   * reported in a brief toast.
    */
+  import { onDestroy } from 'svelte';
   import { transport } from '../../transport';
   import { asCmdError } from '../../transport/types';
   import { formatBytes } from './attachments';
@@ -28,6 +35,7 @@
   import TextViewer from './TextViewer.svelte';
   import VideoViewer from './VideoViewer.svelte';
   import { fileNameOf, parentDirectoryOf, viewerForPath, viewfileUrl } from './fileViewers';
+  import { hasExtension, resolveAttachmentFilename } from './attachmentNames';
   import { splitView } from './splitView.svelte';
   import type { FilePaneView } from './splitView.svelte';
 
@@ -178,6 +186,134 @@
   const shownLabel = $derived(
     truncated ? formatBytes(Math.min(size, READ_CAP_BYTES)) : '',
   );
+
+  // --- Context menu ("Save...") ------------------------------------------
+
+  /** Whether the file context menu is open and where it was requested. */
+  let menuOpen = $state<boolean>(false);
+  let menuRequestX = $state<number>(0);
+  let menuRequestY = $state<number>(0);
+  /** Displayed coordinates, clamped into the viewport by the effect below. */
+  let menuLeft = $state<number>(0);
+  let menuTop = $state<number>(0);
+  let menuEl: HTMLDivElement | null = $state(null);
+
+  /** Viewport-safe placement: one getBoundingClientRect pass per open. */
+  $effect(() => {
+    const el = menuEl;
+    if (el === null) return;
+    const rect = el.getBoundingClientRect();
+    const margin = 8;
+    menuLeft = Math.max(margin, Math.min(menuRequestX, window.innerWidth - rect.width - margin));
+    menuTop =
+      menuRequestY + rect.height > window.innerHeight - margin
+        ? Math.max(margin, menuRequestY - rect.height)
+        : menuRequestY;
+  });
+
+  /**
+   * A non-collapsed text selection inside the pane body keeps the native
+   * context menu: Copy is the expected action on selected text in the text,
+   * code and markdown viewers, so the custom Save menu yields to it.
+   */
+  function hasSelectionInsideBody(): boolean {
+    const selection = window.getSelection();
+    if (selection === null || selection.isCollapsed) return false;
+    const node = selection.anchorNode;
+    return node !== null && bodyEl !== null && bodyEl.contains(node);
+  }
+
+  function openMenu(event: MouseEvent): void {
+    if (hasSelectionInsideBody()) return;
+    event.preventDefault();
+    menuRequestX = event.clientX;
+    menuRequestY = event.clientY;
+    menuOpen = true;
+  }
+
+  function closeMenu(): void {
+    menuOpen = false;
+  }
+
+  /** The pane body (content area) hosts the right-click; the header joins
+   * through the same handler. Listeners are attached in an effect (the
+   * ChatPane pattern) instead of inline `oncontextmenu` attributes, which
+   * would trip the static-element a11y rule. */
+  let bodyEl: HTMLElement | null = $state(null);
+  let headerEl: HTMLElement | null = $state(null);
+
+  $effect(() => {
+    const els = [bodyEl, headerEl].filter((el): el is HTMLElement => el !== null);
+    for (const el of els) el.addEventListener('contextmenu', openMenu);
+    return () => {
+      for (const el of els) el.removeEventListener('contextmenu', openMenu);
+    };
+  });
+
+  /** Brief non-modal feedback for the save flow; auto-dismissed. */
+  let toast = $state<string | null>(null);
+  let toastKind = $state<'ok' | 'error'>('ok');
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function showToast(message: string, kind: 'ok' | 'error'): void {
+    toast = message;
+    toastKind = kind;
+    if (toastTimer !== undefined) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toast = null;
+      toastTimer = undefined;
+    }, 4000);
+  }
+
+  onDestroy(() => {
+    if (toastTimer !== undefined) clearTimeout(toastTimer);
+  });
+
+  // A path change closes any open menu and drops the previous file's toast.
+  $effect(() => {
+    pane.path;
+    menuOpen = false;
+    toast = null;
+  });
+
+  /** Guard against double-clicking Save while the dialog or copy is in flight. */
+  let saving = $state<boolean>(false);
+
+  /**
+   * The "Save..." action: native save dialog (defaults to ~/Downloads and the
+   * file's base name, resolved shell-side), then the allowlist-gated copy.
+   * Cancelling the dialog copies nothing and shows no feedback.
+   */
+  async function saveFile(): Promise<void> {
+    closeMenu();
+    if (saving) return;
+    saving = true;
+    try {
+      // An extension-less path (a backend media file stored as a bare hash)
+      // would otherwise propose a nameless save; the shell sniffs the
+      // extension from the bytes. Any failure keeps the current title.
+      const name = hasExtension(title)
+        ? title
+        : await resolveAttachmentFilename({
+            filename: title,
+            payload: pane.path,
+            source: 'file',
+          });
+      const destination = await transport.invoke('pick_save_view_file_path', { name });
+      if (destination === null || destination === undefined || destination === '') return;
+      await transport.invoke('save_view_file', {
+        sourcePath: pane.path,
+        destinationPath: destination,
+      });
+      showToast(`Saved to ${destination}`, 'ok');
+    } catch (err) {
+      const cmdError = asCmdError(err);
+      const reason = cmdError?.message ?? (err instanceof Error ? err.message : String(err));
+      showToast(`Could not save the file: ${reason}`, 'error');
+    } finally {
+      saving = false;
+    }
+  }
 </script>
 
 <!-- Clicking or focusing anywhere in the pane activates it (same pattern as
@@ -194,7 +330,7 @@
   onfocusin={onActivate}
 >
   <div class="main">
-    <header class="topbar">
+    <header class="topbar" bind:this={headerEl}>
       <div class="topbar-group">
         <!-- Sidebar restore: an in-flow member of the title group, before the
              title, exactly like ChatPane's. -->
@@ -250,7 +386,7 @@
       </div>
     </header>
 
-    <div class="conversation" data-testid="file-pane-body">
+    <div class="conversation" data-testid="file-pane-body" bind:this={bodyEl}>
       {#if status === 'loading'}
         <div class="file-center" data-testid="file-loading">
           <p class="file-state-detail">Loading…</p>
@@ -298,6 +434,49 @@
     </div>
   </div>
 </section>
+
+<svelte:window
+  onpointerdown={(event) => {
+    if (!menuOpen) return;
+    const target = event.target as Element | null;
+    if (target?.closest('[data-file-menu]') === null) closeMenu();
+  }}
+  onkeydown={(event) => {
+    if (event.key === 'Escape' && menuOpen) closeMenu();
+  }}
+/>
+
+{#if menuOpen}
+  <div
+    class="ctx-menu"
+    role="menu"
+    data-file-menu=""
+    data-testid="file-context-menu"
+    bind:this={menuEl}
+    style="left: {menuLeft}px; top: {menuTop}px;"
+  >
+    <button
+      type="button"
+      class="ctx-item"
+      role="menuitem"
+      data-testid="file-save-action"
+      onclick={() => void saveFile()}
+    >
+      Save...
+    </button>
+  </div>
+{/if}
+
+{#if toast !== null}
+  <div
+    class="split-toast"
+    class:toast-error={toastKind === 'error'}
+    role="status"
+    data-testid="file-save-toast"
+  >
+    {toast}
+  </div>
+{/if}
 
 <style>
   /* Same pane geometry and topbar styling as ChatPane (scoped copy: the
@@ -514,5 +693,56 @@
 
   .file-retry {
     margin-top: var(--sp-3);
+  }
+
+  /* ---- file context menu ---- */
+
+  .ctx-menu {
+    position: fixed;
+    z-index: 60;
+    min-width: 140px;
+    padding: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  }
+
+  .ctx-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    color: var(--text-secondary);
+    font-size: var(--fs-sm);
+  }
+
+  .ctx-item:hover {
+    background: var(--bg-panel);
+    color: var(--text-primary);
+  }
+
+  /* Non-modal save feedback toast, same box as the shell's split toast. */
+  .split-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 80;
+    max-width: 70vw;
+    padding: 8px 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+    overflow-wrap: anywhere;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  }
+
+  .split-toast.toast-error {
+    border-color: var(--danger-border);
+    color: var(--danger);
   }
 </style>

@@ -86,6 +86,19 @@ function lastStoredThread(): StoredThread {
   return (save?.args as { thread: StoredThread }).thread;
 }
 
+/** Selection stand-in: a real range inside `container`, `toString` stubbed so
+ * the captured text does not depend on jsdom's Selection implementation. */
+function stubSelection(text: string, container: Node): void {
+  const range = document.createRange();
+  range.selectNodeContents(container);
+  vi.spyOn(window, 'getSelection').mockReturnValue({
+    isCollapsed: false,
+    rangeCount: 1,
+    getRangeAt: () => range,
+    toString: () => text,
+  } as unknown as Selection);
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   localStorage.clear();
@@ -141,6 +154,103 @@ describe('per-message action row', () => {
 
     const rows = [...document.body.querySelectorAll('[data-testid="msg-actions"]')];
     const assistantRow = rows.pop() as HTMLElement;
+    (assistantRow.querySelector('[data-testid="msg-action-copy"]') as HTMLButtonElement).click();
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith('Hi there.');
+    });
+
+    unmount(instance);
+  });
+
+  it('copy writes only the selected fragment when text is selected in the message', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+      writable: true,
+    });
+    await runTurn('say hi', 'Hi there, friend.');
+
+    const assistantBubble = document.body.querySelector(
+      '[data-testid="msg-assistant"]',
+    ) as HTMLElement;
+    stubSelection('Hi there', assistantBubble);
+    const assistantRow = assistantBubble.parentElement?.querySelector(
+      '[data-testid="msg-actions"]',
+    ) as HTMLElement;
+    (assistantRow.querySelector('[data-testid="msg-action-copy"]') as HTMLButtonElement).click();
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith('Hi there');
+    });
+
+    unmount(instance);
+  });
+
+  it('copy keeps the selection sampled on mousedown when the click has already collapsed it', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+      writable: true,
+    });
+    await runTurn('say hi', 'Hi there, friend.');
+
+    const assistantBubble = document.body.querySelector(
+      '[data-testid="msg-assistant"]',
+    ) as HTMLElement;
+    const assistantRow = assistantBubble.parentElement?.querySelector(
+      '[data-testid="msg-actions"]',
+    ) as HTMLElement;
+    stubSelection('Hi there\nfriend.', assistantBubble);
+    assistantRow.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    // WebKit collapses the selection when the press lands on the button: by
+    // the click event the live selection is a collapsed caret.
+    const collapsed = document.createRange();
+    collapsed.setStart(assistantBubble, 0);
+    collapsed.collapse(true);
+    vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: true,
+      rangeCount: 1,
+      getRangeAt: () => collapsed,
+      toString: () => '',
+    } as unknown as Selection);
+    (assistantRow.querySelector('[data-testid="msg-action-copy"]') as HTMLButtonElement).click();
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith('Hi there\nfriend.');
+    });
+
+    unmount(instance);
+  });
+
+  it('copy ignores a selection outside the message and writes the whole message', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+      writable: true,
+    });
+    await runTurn('say hi', 'Hi there.');
+
+    const userBubble = document.body.querySelector('[data-testid="msg-user"]') as HTMLElement;
+    stubSelection('say hi', userBubble);
+    const assistantBubble = document.body.querySelector(
+      '[data-testid="msg-assistant"]',
+    ) as HTMLElement;
+    const assistantRow = assistantBubble.parentElement?.querySelector(
+      '[data-testid="msg-actions"]',
+    ) as HTMLElement;
     (assistantRow.querySelector('[data-testid="msg-action-copy"]') as HTMLButtonElement).click();
 
     await vi.waitFor(() => {

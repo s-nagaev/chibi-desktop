@@ -1,5 +1,5 @@
 /**
- * File-pane entry point 2: files dropped from Finder onto the window.
+ * File-pane entry point: files dropped from Finder onto the window.
  *
  * Tauri's own drag-drop event is the only reliable source (an HTML5 file
  * drop never fires while `dragDropEnabled` is on), and Tauri reports drop
@@ -13,7 +13,7 @@
 import { transport } from '../../transport';
 import { openFiles } from './fileOpen';
 
-/** The toast wording shared with the sidebar picker (part 1). */
+/** The pane-cap toast wording for the file-drop entry point. */
 const LIMIT_MESSAGE = 'Split view holds at most 3 panes. Close a pane first.';
 const OPEN_FAILED_MESSAGE = 'Could not open the dropped files.';
 

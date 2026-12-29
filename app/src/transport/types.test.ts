@@ -248,14 +248,12 @@ describe('media attachment surfaces', () => {
 });
 
 describe('file pane view command types', () => {
-  it('carries the three view-file commands and the tagged ViewFileRead answer', () => {
-    const pickArgs: CommandMap['pick_view_files'][0] = { title: 'Open file' };
+  it('carries the view-file read commands and the tagged ViewFileRead answer', () => {
     const approveArgs: CommandMap['approve_view_file'][0] = { path: '/tmp/notes.md' };
     const readArgs: CommandMap['read_text_file'][0] = {
       path: '/tmp/notes.md',
       maxBytes: null,
     };
-    expect(pickArgs.title).toBe('Open file');
     expect(approveArgs.path).toBe('/tmp/notes.md');
     expect(readArgs.maxBytes).toBeNull();
 
@@ -270,5 +268,22 @@ describe('file pane view command types', () => {
     // Discriminated union narrowing: the type tag selects the branch.
     expect(text.kind === 'text' ? text.content : '').toBe('# Notes');
     expect(binary.kind === 'binary' ? 'binary' : '').toBe('binary');
+  });
+
+  it('carries the file pane save commands', () => {
+    const pickArgs: CommandMap['pick_save_view_file_path'][0] = { name: 'notes.md' };
+    const saveArgs: CommandMap['save_view_file'][0] = {
+      sourcePath: '/tmp/notes.md',
+      destinationPath: '/Users/me/Downloads/notes.md',
+    };
+    expect(pickArgs.name).toBe('notes.md');
+    expect(saveArgs.destinationPath).toContain('Downloads');
+
+    const cancelled: CommandMap['pick_save_view_file_path'][1] = null;
+    const picked: CommandMap['pick_save_view_file_path'][1] = '/Users/me/Downloads/notes.md';
+    const saved: CommandMap['save_view_file'][1] = { savedPath: '/Users/me/Downloads/notes.md' };
+    expect(cancelled).toBeNull();
+    expect(picked).toContain('notes.md');
+    expect(saved.savedPath).toContain('notes.md');
   });
 });

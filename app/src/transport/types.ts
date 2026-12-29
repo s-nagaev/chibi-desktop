@@ -790,6 +790,17 @@ export interface CommandMap {
     { savedPath: string },
   ];
   /**
+   * Display/save name for one stored attachment: returns `filename` with an
+   * extension sniffed from the file bytes when it has none. The source must
+   * be under the backend attachment storage or an approved file-pane path;
+   * names that already have an extension come back unchanged without disk
+   * access.
+   */
+  resolve_attachment_filename: [
+    { sourcePath: string; filename: string },
+    string,
+  ];
+  /**
    * Native multi-select file picker for the composer's upload affordance.
    * Cancel answers an empty list, never an error.
    */
@@ -829,12 +840,6 @@ export interface CommandMap {
    */
   attachment_asset_uri: [{ path: string }, string];
   /**
-   * Native multi-select file picker for file panes. Every picked path is
-   * canonicalized, approved for viewing and answered as a canonical path;
-   * cancel answers an empty list, never an error.
-   */
-  pick_view_files: [{ title?: string | null }, string[]];
-  /**
    * Approve one persisted file-pane path for viewing (store restore): the
    * path must exist (`not_found` otherwise); the answer is its canonical
    * form.
@@ -847,6 +852,22 @@ export interface CommandMap {
    * placeholder.
    */
   read_text_file: [{ path: string; maxBytes?: number | null }, ViewFileRead];
+  /**
+   * Native save-file picker for a file pane: opens the platform save dialog
+   * pre-named with the file's base name and defaulting to the user's
+   * Downloads directory. Cancel answers `null`, never an error.
+   */
+  pick_save_view_file_path: [{ name: string }, string | null];
+  /**
+   * Copy one approved file-pane file to a user-chosen destination. The
+   * source is validated against the view allowlist (an unapproved path fails
+   * with `invalid_value`, the same file as both source and destination too);
+   * the answer names the saved path.
+   */
+  save_view_file: [
+    { sourcePath: string; destinationPath: string },
+    { savedPath: string },
+  ];
   shutdown_backend: [undefined, void];
   reconnect: [undefined, void];
   get_connection_state: [undefined, ConnectionEvent];
@@ -930,6 +951,12 @@ export interface CommandMap {
    */
   voice_download_model: [{ model?: string }, DownloadStart];
   app_version: [undefined, string];
+  /**
+   * Open one web URL (`http` or `https` only; anything else fails with
+   * `invalid_value`) in the system browser. The shell hands the URL to the
+   * platform opener as a single argument, so the webview never navigates.
+   */
+  open_external: [{ url: string }, void];
 }
 
 export type BackendCommand = keyof CommandMap;

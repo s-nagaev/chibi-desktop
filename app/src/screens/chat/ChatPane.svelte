@@ -9,12 +9,15 @@
    * The pane performs no global startup side effects: the shell runs those
    * once against the first pane after `restore()`.
    */
+  import { onDestroy } from 'svelte';
   import { connection } from '../../stores/connection.svelte';
   import { playback, type PlaybackQueueEntry } from '../../stores/playback.svelte';
   import PlaybackWidget from '../../components/PlaybackWidget.svelte';
   import MessageBubble from './MessageBubble.svelte';
   import MessageActions from './MessageActions.svelte';
   import MessageContextMenu from './MessageContextMenu.svelte';
+  import AttachmentSaveToast from './AttachmentSaveToast.svelte';
+  import { saveAttachmentFile } from './attachmentSave';
   import ForwardDialog from './ForwardDialog.svelte';
   import SubagentPanel from './SubagentPanel.svelte';
   import Composer from './Composer.svelte';
@@ -24,7 +27,7 @@
   import type { ChatMessage, ChatState } from './state.svelte';
   import { formatToolArgs } from './toolArgs';
   import { audioTracksInMessageOrder } from './audioQueue';
-  import { selectedTextIn } from './selection';
+  import { rawSelectedTextIn, selectedTextIn } from './selection';
   import { speech } from '../../lib/speech.svelte';
   import { appSettings } from '../../stores/settings.svelte';
   import { splitView } from './splitView.svelte';
@@ -221,11 +224,13 @@
   let menuX = $state(0);
   let menuY = $state(0);
   /**
-   * The text highlighted inside the bubble when the menu opened (plan task
-   * 3): a non-collapsed selection fully inside the bubble arms the "Read
-   * aloud" context item; an empty string hides it.
+   * The text highlighted inside the bubble when the menu opened: the raw
+   * capture feeds the Copy / Copy as Markdown items (line breaks preserved),
+   * the whitespace-collapsed capture arms "Read aloud" (plan task 3). Both
+   * are empty when nothing is selected inside the bubble.
    */
   let menuSelection = $state('');
+  let menuReadSelection = $state('');
 
   // Delegated on the transcript (a JS listener, like the scroll probe): any
   // right-click inside a bubble opens the menu at the cursor; right-clicks
@@ -251,22 +256,22 @@
     menuMessage = message;
     menuX = event.clientX;
     menuY = event.clientY;
-    menuSelection =
-      typeof window !== 'undefined'
-        ? selectedTextIn(window.getSelection(), bubble)
-        : '';
+    const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+    menuSelection = rawSelectedTextIn(selection, bubble);
+    menuReadSelection = selectedTextIn(selection, bubble);
   }
 
   function closeMessageMenu(): void {
     menuMessage = null;
     menuAttachment = null;
     menuSelection = '';
+    menuReadSelection = '';
   }
 
   /** Speak the selection captured with the open menu (voice/rate from the app settings). */
   function speakSelection(): void {
-    if (menuSelection === '') return;
-    speech.speak(menuSelection, {
+    if (menuReadSelection === '') return;
+    speech.speak(menuReadSelection, {
       voice: appSettings.settings?.ttsVoice ?? '',
       rate: appSettings.settings?.ttsRate ?? 1,
     });
@@ -339,6 +344,54 @@
       chat.threadId,
       chat.title,
     );
+  }
+
+  // --- Save the attachment the context menu was opened on -------------------
+
+  /** Brief non-modal feedback for the attachment save flow; auto-dismissed. */
+  let saveToast = $state<string | null>(null);
+  let saveToastKind = $state<'ok' | 'error'>('ok');
+  let saveToastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function showSaveToast(message: string, kind: 'ok' | 'error'): void {
+    saveToast = message;
+    saveToastKind = kind;
+    if (saveToastTimer !== undefined) clearTimeout(saveToastTimer);
+    saveToastTimer = setTimeout(() => {
+      saveToast = null;
+      saveToastTimer = undefined;
+    }, 4000);
+  }
+
+  onDestroy(() => {
+    if (saveToastTimer !== undefined) clearTimeout(saveToastTimer);
+  });
+
+  /** Guard against double-clicking Save while the dialog or copy is in flight. */
+  let saving = $state(false);
+
+  /**
+   * Save the one attachment the context menu was opened on: native save
+   * dialog (the shell starts it in the Downloads directory), then the
+   * validated copy. Cancelling the dialog copies nothing and shows no
+   * feedback. URL-sourced attachments have no local file to copy, so the
+   * menu hides the action for them (and the caller passes no `onsavefile`).
+   */
+  async function saveAttachment(): Promise<void> {
+    const attachment = menuAttachment;
+    if (attachment === null || attachment.source !== 'file' || saving) return;
+    closeMessageMenu();
+    saving = true;
+    try {
+      const outcome = await saveAttachmentFile(attachment);
+      if (outcome.status === 'saved') {
+        showSaveToast(`Saved to ${outcome.destination}`, 'ok');
+      } else if (outcome.status === 'failed') {
+        showSaveToast(`Could not save the attachment: ${outcome.reason}`, 'error');
+      }
+    } finally {
+      saving = false;
+    }
   }
 
   $effect(() => {
@@ -525,8 +578,12 @@
     }}
     onforward={forwardMessage}
     onforwardfile={menuAttachment !== null ? forwardAttachment : undefined}
+    onsavefile={menuAttachment !== null && menuAttachment.source === 'file'
+      ? saveAttachment
+      : undefined}
     onreadaloud={speakSelection}
     selection={menuSelection}
+    readSelection={menuReadSelection}
   />
 {/if}
 
@@ -537,6 +594,10 @@
     {chat}
     onclose={() => (forwardPayload = null)}
   />
+{/if}
+
+{#if saveToast !== null}
+  <AttachmentSaveToast text={saveToast} kind={saveToastKind} testid="chat-save-toast" />
 {/if}
 
 <style>
@@ -811,4 +872,8 @@
   .pane.readonly :global(.composer textarea:focus) {
     outline: none;
   }
+
+  /* Non-modal attachment-save feedback toast lives in the shared
+     `AttachmentSaveToast` box (ChatPane and CollectionView show the same
+     one). */
 </style>

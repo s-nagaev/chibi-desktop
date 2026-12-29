@@ -3,13 +3,14 @@
    * Sidebar status bar (mockup bottom bar): left slot shows the backend
    * connection indicator driven by the live `connection` store. The right
    * slot holds the status-bar controls: a theme quick-picker (sun), a
-   * settings deep-link (gear) and an onboarding shortcut (info). The backend
+   * settings deep-link (gear) and an About dialog launcher (info). The backend
    * transport is stdio-only, so the suffix is static.
    */
   import { connection } from '../../stores/connection.svelte';
   import { appSettings } from '../../stores/settings.svelte';
   import { router } from '../../lib/router.svelte';
   import { THEMES } from '../../transport/types';
+  import AboutDialog from '../../components/AboutDialog.svelte';
 
   const TRANSPORT = 'stdio';
 
@@ -42,6 +43,7 @@
 
   let open = $state<Popover>('');
   let popRoot = $state<HTMLElement | undefined>(undefined);
+  let aboutOpen = $state(false);
 
   const connState = $derived(connection.connection.state);
   const mock = $derived(connection.connection.mock ?? false);
@@ -74,9 +76,9 @@
     router.navigate('settings', 'theme');
   }
 
-  function openOnboarding(): void {
+  function openAbout(): void {
     open = '';
-    router.navigate('onboarding');
+    aboutOpen = true;
   }
 
   async function pickTheme(theme: string): Promise<void> {
@@ -156,14 +158,18 @@
     <button
       type="button"
       class="icon-btn"
-      aria-label="Open onboarding"
-      data-testid="status-onboarding-btn"
-      onclick={openOnboarding}
+      aria-label="About"
+      data-testid="status-about-btn"
+      onclick={openAbout}
     >
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
     </button>
   </div>
 </div>
+
+{#if aboutOpen}
+  <AboutDialog onclose={() => (aboutOpen = false)} />
+{/if}
 
 <style>
   .status-bar {

@@ -15,9 +15,7 @@
   import { groups } from '../../stores/groups.svelte';
   import { playback } from '../../stores/playback.svelte';
   import { threads } from '../../stores/threads.svelte';
-  import { transport } from '../../transport';
   import type { CollectionMeta, ThreadMeta } from '../../transport/types';
-  import { openFiles } from './fileOpen';
   import {
     clampSidebarWidth,
     loadSidebarWidth,
@@ -117,11 +115,21 @@
 
 
   async function open(id: string): Promise<void> {
-    // Opening a chat leaves the read-only collection view.
-    collections.close();
     // The store routes the open through the active pane and dedupes: a
     // thread already shown in a pane is activated, never duplicated.
     await splitView.openInActivePane(id);
+  }
+
+  /** The collection shown by the active pane, or null when it is not a collection pane. */
+  function activeCollectionId(): string | null {
+    const pane = splitView.activePane;
+    return pane !== null && pane.kind === 'collection' ? pane.collectionId : null;
+  }
+
+  /** True when the collection is open in a pane other than the active one. */
+  function isCollectionInBackgroundPane(collectionId: string): boolean {
+    const pane = splitView.paneOfCollection(collectionId);
+    return pane !== null && pane.id !== splitView.activePaneId;
   }
 
   // --- Split view rewiring (plan task 3) ------------------------------------
@@ -176,31 +184,36 @@
   }
 
   /**
-   * Header entry point: pick files with the native picker and open every
-   * answer as a file pane. A cancel answers an empty list and does nothing;
-   * a refused invocation reports through the toast, never a dialog.
+   * Open one collection the way a chat opens: in the active pane (an active
+   * chat or file pane is converted in place when no collection pane exists),
+   * else in the nearest collection pane. The store dedupes by collection id;
+   * a refused open reports through the existing split toast.
    */
-  async function openFileFromPicker(): Promise<void> {
-    let paths: string[];
-    try {
-      paths = await transport.invoke('pick_view_files', { title: 'Open file' });
-    } catch {
-      showSplitToast('Could not open the file picker.');
-      return;
-    }
-    if (paths.length === 0) return;
-    const out = openFiles(paths);
-    if (out.limitSkipped > 0) {
-      showSplitToast('Split view holds at most 3 panes. Close a pane first.');
+  function openCollection(id: string): void {
+    const result = splitView.openCollectionInActivePane(id);
+    if (!result.ok) {
+      showSplitToast(
+        result.reason === 'limit'
+          ? 'Split view holds at most 3 panes. Close a pane first.'
+          : 'Could not open this collection in split view.',
+      );
     }
   }
 
-  /** Open one collection in the read-only view (never through the chat pipeline). */
-  async function openCollection(id: string): Promise<void> {
-    try {
-      await collections.open(id);
-    } catch {
-      // A failed load leaves the previous view in place.
+  /**
+   * Context menu entry: open the collection in a NEW pane right of the active
+   * one. The store dedupes and enforces the pane cap; a failure is reported
+   * through the toast instead of a dialog.
+   */
+  function openCollectionInSplitView(collection: CollectionTarget): void {
+    closeCollectionMenu();
+    const result = splitView.openCollection(collection.id);
+    if (!result.ok) {
+      showSplitToast(
+        result.reason === 'limit'
+          ? 'Split view holds at most 3 panes. Close a pane first.'
+          : 'Could not open this collection in split view.',
+      );
     }
   }
 
@@ -792,18 +805,6 @@
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
       New chat
     </button>
-    <!-- Entry point 1 of plan task 6: the native picker, one file pane per
-         picked path (drag and drop is the second entry point). -->
-    <button
-      type="button"
-      class="open-file"
-      title="Open file"
-      aria-label="Open file"
-      onclick={openFileFromPicker}
-      data-testid="open-file"
-    >
-      <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M3.2 1.8h4.6L11 5v6.4a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V2.8a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M7.8 2v3H11" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M6.6 7.2v3.2M5 8.8h3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-    </button>
     <button
       type="button"
       class="search-btn"
@@ -932,11 +933,15 @@
     {/snippet}
 
     {#snippet collectionRow(row: SidebarRow)}
-      <div class="thread" class:active={collections.selected?.id === row.id}>
+      <div
+        class="thread"
+        class:active={activeCollectionId() === row.id}
+        class:in-pane={isCollectionInBackgroundPane(row.id)}
+      >
         <button
           type="button"
           class="thread-open"
-          onclick={() => void openCollection(row.id)}
+          onclick={() => openCollection(row.id)}
           oncontextmenu={(event) => openCollectionMenu(row, event)}
           data-testid="collection-item"
         >
@@ -1262,6 +1267,16 @@
     {#if collectionMoveFor === null}
       <button
         type="button"
+        class="ctx-item is-new"
+        role="menuitem"
+        onclick={() => collectionMenuFor !== null && openCollectionInSplitView(collectionMenuFor)}
+        data-testid="collection-split-action"
+      >
+        Open in split view
+      </button>
+      <div class="ctx-sep" role="separator"></div>
+      <button
+        type="button"
         class="ctx-item"
         role="menuitem"
         onclick={() => collectionMenuFor !== null && startCollectionRename(collectionMenuFor)}
@@ -1453,11 +1468,10 @@
     background: var(--accent-dim);
   }
 
-  /* Icon buttons of the header row (open file, search, hide sidebar):
+  /* Icon buttons of the header row (search, hide sidebar):
      identical size and hover treatment, so the row's layout never shifts. */
   .search-btn,
-  .collapse-btn,
-  .open-file {
+  .collapse-btn {
     flex: none;
     display: flex;
     align-items: center;
@@ -1469,8 +1483,7 @@
   }
 
   .search-btn:hover,
-  .collapse-btn:hover,
-  .open-file:hover {
+  .collapse-btn:hover {
     border-color: var(--accent);
     color: var(--accent-text);
     background: var(--accent-dim);

@@ -148,6 +148,7 @@ pub fn run() {
             commands::list_models,
             commands::get_attachments,
             commands::download_attachment,
+            commands::resolve_attachment_filename,
             commands::pick_upload_files,
             commands::pick_save_path,
             commands::stage_upload,
@@ -187,10 +188,12 @@ pub fn run() {
             commands::voice_transcribe,
             commands::voice_model_status,
             commands::voice_download_model,
-            commands::pick_view_files,
             commands::approve_view_file,
             commands::read_text_file,
+            commands::pick_save_view_file_path,
+            commands::save_view_file,
             commands::app_version,
+            commands::open_external,
         ])
         // Section 5.3: closing the window takes the same graceful path as the
         // explicit command (shutdown frame, 5 s budget, then exit). The child
