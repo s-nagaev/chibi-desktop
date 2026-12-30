@@ -157,7 +157,7 @@ describe('VideoViewer', () => {
     const preview = byTestId('video-frame-preview') as HTMLImageElement;
     expect(preview.tagName).toBe('IMG');
     expect(preview.getAttribute('src')).toBe(FRAME_URL);
-    expect(canvas.drawImage).toHaveBeenCalledWith(video, 0, 0);
+    expect(canvas.drawImage).toHaveBeenCalledWith(video, 0, 0, 640, 360);
     expect(toDataUrlSpy).toHaveBeenCalledWith('image/jpeg', 0.9);
     expect(byTestId('video-frame-status')?.textContent).toContain('10');
     expect(video.getAttribute('poster')).toBe(FRAME_URL);
@@ -374,7 +374,8 @@ describe('VideoViewer', () => {
     let present: (() => void) | null = null;
     Object.defineProperty(video, 'requestVideoFrameCallback', {
       value: (callback: VideoFrameRequestCallback): number => {
-        present = () => callback(0, {} as unknown as VideoFrameCallbackMetadata);
+        present = () =>
+          callback(0, { mediaTime: 10 } as unknown as VideoFrameCallbackMetadata);
         return 1;
       },
       configurable: true,

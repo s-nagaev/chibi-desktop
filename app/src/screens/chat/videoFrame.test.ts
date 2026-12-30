@@ -62,7 +62,7 @@ afterEach(() => {
 
 interface PresentedFrameStub {
   /** Presents the registered frame callbacks (what the browser would do). */
-  present: () => void;
+  present: (mediaTime?: number) => void;
   /** Handles `requestVideoFrameCallback` handed out so far. */
   handles: number[];
   /** Handles torn down through `cancelVideoFrameCallback`. */
@@ -92,11 +92,14 @@ function stubPresentedFrame(video: HTMLVideoElement): PresentedFrameStub {
     configurable: true,
   });
   return {
-    present: () => {
-      for (const callback of [...pending.values()]) {
-        callback(0, {} as unknown as VideoFrameCallbackMetadata);
+    present: (mediaTime = 10) => {
+      // Consume the snapshot one callback at a time, so a callback that
+      // re-registers itself during the tick is not wiped by the batch.
+      const snapshot = [...pending.entries()];
+      for (const [handle, callback] of snapshot) {
+        pending.delete(handle);
+        callback(0, { mediaTime } as unknown as VideoFrameCallbackMetadata);
       }
-      pending.clear();
     },
     handles,
     cancelled,
@@ -143,7 +146,7 @@ describe('captureVideoFrame', () => {
 
     expect(fake.canvas.width).toBe(640);
     expect(fake.canvas.height).toBe(360);
-    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0, 640, 360);
     expect(fake.toDataURL).toHaveBeenCalledWith('image/jpeg', 0.9);
     expect(result).toEqual({ ok: true, dataUrl: 'data:image/jpeg;base64,FRAME' });
   });
@@ -269,7 +272,7 @@ describe('captureVideoFrame', () => {
     const fake = makeCanvas();
     const result = await captureVideoFrame(video, 10, { canvasFactory: () => fake.canvas });
     expect(result).toEqual({ ok: true, dataUrl: 'data:image/jpeg;base64,FRAME' });
-    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0, 320, 180);
   });
 
   it('waits for decoded frame data when readyState is only HAVE_METADATA after seeked', async () => {
@@ -283,7 +286,7 @@ describe('captureVideoFrame', () => {
     video.dispatchEvent(new Event('loadeddata'));
     const result = await pending;
     expect(result.ok).toBe(true);
-    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0, 320, 180);
   });
 
   it('times out when frame data never arrives', async () => {
@@ -327,7 +330,58 @@ describe('captureVideoFrame', () => {
     frames.present();
     const result = await pending;
     expect(result).toEqual({ ok: true, dataUrl: 'data:image/jpeg;base64,FRAME' });
-    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0, 320, 180);
+  });
+
+  it('does not accept a presented frame whose mediaTime is not the seek target', async () => {
+    const video = makeVideo();
+    const frames = stubPresentedFrame(video);
+    const fake = makeCanvas();
+    const pending = captureVideoFrame(video, 10, { canvasFactory: () => fake.canvas });
+    video.dispatchEvent(new Event('seeked'));
+    await flushMicrotasks();
+
+    // The first tick after the seek can present the frame that was on screen
+    // before it (the stale buffer behind the black 4K previews): it must be
+    // rejected and the wait must re-register for the target frame.
+    frames.present(0);
+    await flushMicrotasks();
+    expect(fake.drawImage).not.toHaveBeenCalled();
+    expect(frames.handles).toEqual([1, 2]);
+
+    frames.present(10);
+    const result = await pending;
+    expect(result).toEqual({ ok: true, dataUrl: 'data:image/jpeg;base64,FRAME' });
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0, 320, 180);
+  });
+
+  it('times out when only stale frames are presented and the target never arrives', async () => {
+    vi.useFakeTimers();
+    const video = makeVideo();
+    const frames = stubPresentedFrame(video);
+    const fake = makeCanvas();
+    const pending = captureVideoFrame(video, 10, {
+      canvasFactory: () => fake.canvas,
+      timeoutMs: 50,
+    });
+    video.dispatchEvent(new Event('seeked'));
+    frames.present(0);
+    await vi.advanceTimersByTimeAsync(60);
+    const result = await pending;
+    expect(result).toEqual({ ok: false, aborted: false, error: FRAME_ERRORS.timeout });
+    expect(fake.drawImage).not.toHaveBeenCalled();
+  });
+
+  it('downsizes an oversized frame to at most 1920 px on the long side', async () => {
+    const video = makeVideo({ width: 3840, height: 2160 });
+    const fake = makeCanvas();
+    const pending = captureVideoFrame(video, 10, { canvasFactory: () => fake.canvas });
+    video.dispatchEvent(new Event('seeked'));
+    const result = await pending;
+    expect(result.ok).toBe(true);
+    expect(fake.canvas.width).toBe(1920);
+    expect(fake.canvas.height).toBe(1080);
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0, 1920, 1080);
   });
 
   it('falls back to two animation frames when requestVideoFrameCallback is unavailable', async () => {
@@ -354,7 +408,7 @@ describe('captureVideoFrame', () => {
     ticks[1](16);
     const result = await pending;
     expect(result.ok).toBe(true);
-    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0, 320, 180);
   });
 
   it('aborts the presented-frame wait and cancels the registered callback', async () => {
@@ -399,7 +453,7 @@ describe('captureVideoFrame', () => {
     video.dispatchEvent(new Event('seeked'));
     const result = await pending;
     expect(result.ok).toBe(true);
-    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0, 320, 180);
   });
 
   it('skips the animation-frame wait while the document is hidden', async () => {
@@ -411,7 +465,7 @@ describe('captureVideoFrame', () => {
       video.dispatchEvent(new Event('seeked'));
       const result = await pending;
       expect(result.ok).toBe(true);
-      expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0);
+      expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0, 320, 180);
     } finally {
       delete (document as { hidden?: unknown }).hidden;
     }
