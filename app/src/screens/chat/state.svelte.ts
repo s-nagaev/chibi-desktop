@@ -708,6 +708,8 @@ export class ChatState {
   // ------------------------------------------------------------------
 
   newThread(): void {
+    // A pending openThread load must not adopt its thread over the new chat.
+    this.#openSeq++;
     this.retainLiveTurn();
     this.threadId = newId();
     this.threadCreatedAt = Date.now();
@@ -726,9 +728,22 @@ export class ChatState {
     this.syncOwnershipClaim();
   }
 
+  /**
+   * Sequence number of the latest `openThread` call. Two fast thread clicks
+   * can resolve out of order: only the run that still holds the latest
+   * number after its `threads.load` await may adopt the thread, so an older
+   * load can never overwrite a newer one (or consume another thread's stash).
+   */
+  #openSeq = 0;
+
   async openThread(id: string): Promise<void> {
+    const seq = ++this.#openSeq;
     this.retainLiveTurn();
     const stored = await threads.load(id);
+    // A newer open started while this load was in flight: discard this run
+    // before it touches the live-turn stash, the streaming projection or the
+    // open view.
+    if (seq !== this.#openSeq) return;
     const rehydrated: ChatMessage[] = stored.messages.map((m) => ({
       id: m.id,
       role: m.role === 'user' ? 'user' : 'assistant',
@@ -1536,41 +1551,67 @@ export class ChatState {
    * succeeds, so a failed round trip still restores them on the next open.
    */
   private async persistBackgroundTurn(threadId: string): Promise<void> {
-    const retained = this.liveTurns.get(threadId);
-    if (!retained) return;
-    const finished = retained.messages.filter((m) => !m.streaming);
-    if (finished.length === 0) return;
+    // Everything from the stash read to the store write runs inside the
+    // thread's store lock, and the stash and the stored snapshot are both
+    // re-read at run time. Two background frames arriving in one tick
+    // therefore queue two runs: the second sees the first's saved rows and
+    // the latest stash, so neither message can be lost to a stale base.
     try {
-      const stored = await threads.load(threadId);
-      // Opened meanwhile: the regular save owns the snapshot now.
-      if (this.threadId === threadId) return;
-      // The retained copies are the live truth for their turns: overlay
-      // them onto the stored list by id, so a late tool-call outcome that
-      // landed after the previous save replaces the stale stored entry,
-      // then let the merge splice the rows the snapshot has never seen
-      // right after their live predecessors (the full live list is the
-      // stash: the known rows anchor the cursor, the unknown ones move).
-      // The old Map merge tail-appended new rows, which wrote an inverted
-      // order to disk whenever the snapshot missed an earlier streaming
-      // placeholder.
-      const finishedStored = finished.map((m) => this.toStoredMessage(m));
-      const overlay = new Map(finishedStored.map((m) => [m.id, m] as const));
-      const snapshot = stored.messages.map((m) => overlay.get(m.id) ?? m);
-      await threads.save({
-        ...stored,
-        messages: mergeStash(snapshot, finishedStored),
-        updatedAt: Date.now(),
+      await threads.serialize(threadId, async ({ load, save }) => {
+        const retained = this.liveTurns.get(threadId);
+        if (!retained) return;
+        // Opened meanwhile: the regular save owns the snapshot now.
+        if (this.threadId === threadId) return;
+        const finished = retained.messages.filter((m) => !m.streaming);
+        if (finished.length === 0) return;
+        const stored = await load(threadId);
+        // Opened while the load was in flight: the regular save owns it.
+        if (this.threadId === threadId) return;
+        // The stash may have grown while the load was in flight: re-read it
+        // so a row that landed in the meantime rides this save too.
+        const latest = this.liveTurns.get(threadId) ?? retained;
+        const finishedStored = latest.messages
+          .filter((m) => !m.streaming)
+          .map((m) => this.toStoredMessage(m));
+        if (finishedStored.length === 0) return;
+        // The retained copies are the live truth for their turns: overlay
+        // them onto the stored list by id, so a late tool-call outcome that
+        // landed after the previous save replaces the stale stored entry,
+        // then let the merge splice the rows the snapshot has never seen
+        // right after their live predecessors (the full live list is the
+        // stash: the known rows anchor the cursor, the unknown ones move).
+        // The old Map merge tail-appended new rows, which wrote an inverted
+        // order to disk whenever the snapshot missed an earlier streaming
+        // placeholder.
+        const overlay = new Map(finishedStored.map((m) => [m.id, m] as const));
+        const snapshot = stored.messages.map((m) => overlay.get(m.id) ?? m);
+        const savedSignature = JSON.stringify(latest.messages);
+        await save({
+          ...stored,
+          messages: mergeStash(snapshot, finishedStored),
+          updatedAt: Date.now(),
+        });
+        // A re-switch replaced the stash with a fresh record: leave that one.
+        // A still-pending request of the thread keeps the stash too: its
+        // deltas resolve through the retained messages, and the terminal
+        // frame persists the rest (a dropped stash here would strand them).
+        // Also keep it when the stash changed while the save was in flight
+        // (a new background frame or delta arrived): the queued next run
+        // picks it up instead of finding no stash and dropping the new rows.
+        const stillLive = [...this.pending.values()].some((e) => e.threadId === threadId);
+        const current = this.liveTurns.get(threadId);
+        if (
+          !stillLive &&
+          this.threadId !== threadId &&
+          current === latest &&
+          JSON.stringify(current.messages) === savedSignature
+        ) {
+          this.liveTurns.delete(threadId);
+        }
       });
-      // A re-switch replaced the stash with a fresh record: leave that one.
-      // A still-pending request of the thread keeps the stash too: its deltas
-      // resolve through the retained messages, and the terminal frame
-      // persists the rest (a dropped stash here would strand them).
-      const stillLive = [...this.pending.values()].some((e) => e.threadId === threadId);
-      if (!stillLive && this.threadId !== threadId && this.liveTurns.get(threadId) === retained) {
-        this.liveTurns.delete(threadId);
-      }
     } catch {
-      retained.needsPersist = true;
+      const retained = this.liveTurns.get(threadId);
+      if (retained) retained.needsPersist = true;
     }
   }
 
@@ -2023,36 +2064,41 @@ export class ChatState {
    */
   private async applyLateToolEventStored(event: ToolEventEvent, messageId: string): Promise<void> {
     try {
-      const stored = await threads.load(event.threadId);
-      if (this.threadId === event.threadId) return;
-      const index = stored.messages.findIndex((m) => m.id === messageId);
-      if (index === -1) return;
-      const raw = stored.messages[index];
-      const message: ChatMessage = {
-        id: raw.id,
-        role: raw.role === 'user' ? 'user' : 'assistant',
-        content: raw.content,
-        createdAt: raw.createdAt ?? 0,
-        model: raw.model ?? undefined,
-        streaming: false,
-        lost: false,
-        attachments: raw.attachments?.length
-          ? raw.attachments.map(attachmentViewFromStored)
-          : undefined,
-        toolCalls: raw.toolCalls?.length
-          ? raw.toolCalls.map((call) => ({
-              id: call.id,
-              name: call.name,
-              args: call.args ?? undefined,
-              ok: call.ok ?? undefined,
-              resultPreview: call.resultPreview ?? undefined,
-              running: call.running ?? false,
-            }))
-          : undefined,
-      };
-      this.drainParkedToolEvents(event.requestId, message, event);
-      stored.messages[index] = this.toStoredMessage(message);
-      await threads.save({ ...stored, updatedAt: Date.now() });
+      // The load-modify-save runs under the thread's store lock and re-reads
+      // the snapshot inside it, so the event is applied to the latest stored
+      // state instead of a stale copy another queued save is replacing.
+      await threads.serialize(event.threadId, async ({ load, save }) => {
+        const stored = await load(event.threadId);
+        if (this.threadId === event.threadId) return;
+        const index = stored.messages.findIndex((m) => m.id === messageId);
+        if (index === -1) return;
+        const raw = stored.messages[index];
+        const message: ChatMessage = {
+          id: raw.id,
+          role: raw.role === 'user' ? 'user' : 'assistant',
+          content: raw.content,
+          createdAt: raw.createdAt ?? 0,
+          model: raw.model ?? undefined,
+          streaming: false,
+          lost: false,
+          attachments: raw.attachments?.length
+            ? raw.attachments.map(attachmentViewFromStored)
+            : undefined,
+          toolCalls: raw.toolCalls?.length
+            ? raw.toolCalls.map((call) => ({
+                id: call.id,
+                name: call.name,
+                args: call.args ?? undefined,
+                ok: call.ok ?? undefined,
+                resultPreview: call.resultPreview ?? undefined,
+                running: call.running ?? false,
+              }))
+            : undefined,
+        };
+        this.drainParkedToolEvents(event.requestId, message, event);
+        stored.messages[index] = this.toStoredMessage(message);
+        await save({ ...stored, updatedAt: Date.now() });
+      });
     } catch {
       // Best effort: the stored snapshot updates on the next save.
     }
