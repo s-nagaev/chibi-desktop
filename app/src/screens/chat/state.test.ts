@@ -2657,6 +2657,66 @@ describe('Prompt dispatch pinned across a mid-save switch', () => {
   });
 });
 
+describe('Prompt dispatch pinned across a mid-send switch', () => {
+  it('lands the turn on the thread it was started on when the user switches during send_request', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA, title: 'Alpha', createdAt: 1, messages: [],
+    });
+    store.set('thread-b', {
+      id: 'thread-b', title: 'Beta', createdAt: 2,
+      messages: [{ id: 'mb-1', role: 'user', content: 'beta question' }],
+    });
+
+    // Hold the send_request acknowledgement: the thread switch lands while
+    // the dispatch round trip is in flight.
+    let releaseAck: (value: { requestId: string }) => void = () => {};
+    const ackGate = new Promise<{ requestId: string }>((resolve) => {
+      releaseAck = resolve;
+    });
+    mock()
+      .respondWith('send_request', () => ackGate)
+      .respond('get_cwd', undefined);
+
+    const send = state.sendUserMessage('from alpha');
+    await vi.waitFor(() =>
+      expect(mock().invocations.some((i) => i.cmd === 'send_request')).toBe(true),
+    );
+    await state.openThread('thread-b');
+    expect(state.threadId).toBe('thread-b');
+    expect(state.messages.map((m) => m.content)).toEqual(['beta question']);
+    releaseAck({ requestId: 'r-send-switch' });
+    await expect(send).resolves.toBe(true);
+
+    // The dispatch targeted A and the open view (B) was not retargeted.
+    const invoke = mock().invocations.filter((i) => i.cmd === 'send_request').pop();
+    expect(invoke?.args).toMatchObject({ prompt: 'from alpha', threadId: threadA });
+    expect(state.threadId).toBe('thread-b');
+    expect(state.messages.map((m) => m.content)).toEqual(['beta question']);
+
+    // The turn's answer lands on A, never in the open B snapshot.
+    mock().emit('backend://result', {
+      requestId: 'r-send-switch',
+      threadId: threadA,
+      content: 'answer for alpha',
+    });
+    await vi.waitFor(() => {
+      const storedA = store.get(threadA);
+      expect(storedA?.messages.map((m) => m.content)).toEqual(['from alpha', 'answer for alpha']);
+    });
+    expect(store.get('thread-b')?.messages.map((m) => m.content)).toEqual(['beta question']);
+
+    await state.openThread(threadA);
+    expect(state.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', 'from alpha'],
+      ['assistant', 'answer for alpha'],
+    ]);
+  });
+});
+
 describe('Background message without a thread id', () => {
   it('does not write an untagged background answer into the open thread', async () => {
     const state = seededState();
@@ -2713,6 +2773,136 @@ describe('Background message without a thread id', () => {
       ['assistant', 'Hello, world.', false],
     ]);
     expect(state.inFlight).toBe(false);
+  });
+});
+
+describe('openThread staleness guard (rapid clicks)', () => {
+  it('keeps the second fast click and the row appended while its load was in flight', async () => {
+    const state = seededState();
+    state.attach();
+    const { store } = scriptThreadStore();
+    store.set('thread-b', {
+      id: 'thread-b', title: 'Beta', createdAt: 2,
+      messages: [{ id: 'mb-1', role: 'user', content: 'beta question' }],
+    });
+    store.set('thread-c', {
+      id: 'thread-c', title: 'Gamma', createdAt: 3,
+      messages: [{ id: 'mc-1', role: 'user', content: 'gamma question' }],
+    });
+
+    // Hold the first load (B): the second click (C) resolves first.
+    let releaseB: (value: StoredThread) => void = () => {};
+    const loadB = new Promise<StoredThread>((resolve) => {
+      releaseB = resolve;
+    });
+    let heldB = true;
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        // Only the first load of B (the one started by the first click) is
+        // held back; later loads read the store.
+        if (id === 'thread-b' && heldB) {
+          heldB = false;
+          return loadB;
+        }
+        const stored = store.get(id);
+        if (!stored) throw Object.assign(new Error('not found'), { code: 'not_found' });
+        return jsonClone(stored);
+      })
+      .respondWith('thread_save', (args) => {
+        const thread = (args as { thread: StoredThread }).thread;
+        store.set(thread.id, jsonClone(thread));
+        return {
+          id: thread.id,
+          title: thread.title,
+          createdAt: thread.createdAt ?? 0,
+          updatedAt: thread.updatedAt ?? 0,
+          messageCount: thread.messages.length,
+        };
+      })
+      .respond('get_cwd', undefined);
+
+    const first = state.openThread('thread-b');
+    // A background message is appended to B's stash while the slower load of
+    // B is still in flight (a row the discarded run must not consume).
+    mock().emit('backend://message', { threadId: 'thread-b', content: 'appended row' });
+    const second = state.openThread('thread-c');
+    await second;
+    expect(state.threadId).toBe('thread-c');
+    releaseB(jsonClone(store.get('thread-b') as StoredThread));
+    await first;
+    // The stale load (B) resolves last but must not flip the view back.
+    expect(state.threadId).toBe('thread-c');
+    expect(state.messages.map((m) => m.content)).toEqual(['gamma question']);
+    // The appended row survived in the stash: reopening B shows it.
+    await state.openThread('thread-b');
+    expect(state.threadId).toBe('thread-b');
+    expect(state.messages.map((m) => m.content)).toEqual(['beta question', 'appended row']);
+  });
+});
+
+describe('Background turn persistence serialization', () => {
+  it('never loses a background message when two frames arrive in one tick', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, {
+      id: threadA,
+      title: 'Alpha',
+      createdAt: 1,
+      messages: [{ id: 'ma-u', role: 'user', content: 'hello' }],
+    });
+    store.set('thread-b', { id: 'thread-b', title: 'Beta', createdAt: 2, messages: [] });
+    mock().respond('get_cwd', undefined);
+    await state.openThread('thread-b');
+
+    // Hold the first background save so the second frame arrives while it is
+    // still in flight: an unserialized pair of runs would both read the same
+    // base and the slower (older) run would write its array last.
+    let releaseSave: () => void = () => {};
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    let saveCount = 0;
+    mock().respondWith('thread_save', async (args) => {
+      const thread = (args as { thread: StoredThread }).thread;
+      saveCount++;
+      const write = {
+        id: thread.id,
+        title: thread.title,
+        createdAt: thread.createdAt ?? 0,
+        updatedAt: thread.updatedAt ?? 0,
+        messageCount: thread.messages.length,
+      };
+      if (saveCount === 1) await saveGate;
+      store.set(thread.id, jsonClone(thread));
+      return write;
+    });
+
+    mock().emit('backend://message', { threadId: threadA, content: 'first bg' });
+    await vi.waitFor(() => expect(saveCount).toBe(1));
+    mock().emit('backend://message', { threadId: threadA, content: 'second bg' });
+    // Let the second frame's persistence reach the transport: with the lock
+    // it stays queued behind the held save, without it the second save runs
+    // now and the released first save would overwrite it with the stale array.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    releaseSave();
+    await vi.waitFor(() => {
+      expect(store.get(threadA)?.messages.map((m) => m.content)).toEqual([
+        'hello',
+        'first bg',
+        'second bg',
+      ]);
+    });
+    // Let any queued save settle: the final snapshot still carries both.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(store.get(threadA)?.messages.map((m) => m.content)).toEqual([
+      'hello',
+      'first bg',
+      'second bg',
+    ]);
   });
 });
 

@@ -13,9 +13,25 @@ function newMessageId(): string {
     : `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+/**
+ * The load/save pair a serialized write uses inside the locked section. The
+ * public `load`/`save` queue on the same lock, so a callback must use these
+ * inline ones instead of calling back into the store.
+ */
+export interface ThreadIo {
+  load(threadId: string): Promise<StoredThread>;
+  save(thread: StoredThread): Promise<ThreadMeta>;
+}
+
 class ThreadsStore {
   list = $state<ThreadMeta[]>([]);
   loading = $state(false);
+
+  /**
+   * Tail of each thread's operation queue (see `serialize`). Plain
+   * bookkeeping, not reactive; an entry is dropped once its queue drains.
+   */
+  private queues = new Map<string, Promise<void>>();
 
   /** Refresh the sidebar list (newest first, per `thread_list`). */
   async refresh(): Promise<void> {
@@ -27,20 +43,59 @@ class ThreadsStore {
     }
   }
 
-  async load(threadId: string): Promise<StoredThread> {
+  /**
+   * Run one operation on a thread exclusively, after every earlier queued
+   * operation of the same thread has settled and before every later one:
+   * saves, load-modify-save updates and loads of one thread never overlap,
+   * so an older snapshot can never be persisted after a newer one and a load
+   * never reads a state an already-queued write is about to replace.
+   *
+   * The callback receives the inline load/save of the locked section. A
+   * failed operation does not wedge the queue: the next one still runs.
+   */
+  serialize<T>(threadId: string, work: (io: ThreadIo) => Promise<T>): Promise<T> {
+    const previous = this.queues.get(threadId) ?? Promise.resolve();
+    const result = previous.then(() =>
+      work({
+        load: (id) => this.loadNow(id),
+        save: (thread) => this.saveNow(thread),
+      }),
+    );
+    const tail = result.then(
+      () => {},
+      () => {},
+    );
+    this.queues.set(threadId, tail);
+    void tail.then(() => {
+      if (this.queues.get(threadId) === tail) this.queues.delete(threadId);
+    });
+    return result;
+  }
+
+  private loadNow(threadId: string): Promise<StoredThread> {
     return transport.invoke('thread_load', { threadId });
   }
 
-  async save(thread: StoredThread): Promise<ThreadMeta> {
+  private async saveNow(thread: StoredThread): Promise<ThreadMeta> {
     const meta = await transport.invoke('thread_save', { thread });
     await this.refresh();
     return meta;
   }
 
+  async load(threadId: string): Promise<StoredThread> {
+    return this.serialize(threadId, ({ load }) => load(threadId));
+  }
+
+  async save(thread: StoredThread): Promise<ThreadMeta> {
+    return this.serialize(thread.id, ({ save }) => save(thread));
+  }
+
   async delete(threadId: string): Promise<boolean> {
-    const existed = await transport.invoke('thread_delete', { threadId });
-    await this.refresh();
-    return existed;
+    return this.serialize(threadId, async () => {
+      const existed = await transport.invoke('thread_delete', { threadId });
+      await this.refresh();
+      return existed;
+    });
   }
 
   /** Patch one sidebar entry's title in place (`backend://thread_renamed`). */
@@ -71,9 +126,13 @@ class ThreadsStore {
   async renameStored(threadId: string, title: string): Promise<void> {
     this.applyRename(threadId, title);
     try {
-      const stored = await this.load(threadId);
-      if (stored.title === title) return;
-      await this.save({ ...stored, title });
+      await this.serialize(threadId, async ({ load, save }) => {
+        const stored = await load(threadId);
+        // The snapshot is re-read inside the lock: an earlier queued save may
+        // already carry the new title, in which case there is nothing to write.
+        if (stored.title === title) return;
+        await save({ ...stored, title });
+      });
     } catch {
       // Best effort: the in-place patch already shows the new name; the next
       // successful refresh reconciles the list with the store.
@@ -95,8 +154,10 @@ class ThreadsStore {
    * the sidebar list.
    */
   async setGroup(threadId: string, group: string | null): Promise<void> {
-    const stored = await this.load(threadId);
-    await this.save({ ...stored, group });
+    await this.serialize(threadId, async ({ load, save }) => {
+      const stored = await load(threadId);
+      await save({ ...stored, group });
+    });
   }
 
   /**
@@ -112,21 +173,23 @@ class ThreadsStore {
     content: string,
     attachments?: StoredAttachment[],
   ): Promise<void> {
-    const stored = await this.load(threadId);
-    const now = Date.now();
-    await this.save({
-      ...stored,
-      messages: [
-        ...stored.messages,
-        {
-          id: newMessageId(),
-          role: 'user',
-          content,
-          createdAt: now,
-          attachments: attachments?.length ? attachments : null,
-        },
-      ],
-      updatedAt: now,
+    await this.serialize(threadId, async ({ load, save }) => {
+      const stored = await load(threadId);
+      const now = Date.now();
+      await save({
+        ...stored,
+        messages: [
+          ...stored.messages,
+          {
+            id: newMessageId(),
+            role: 'user',
+            content,
+            createdAt: now,
+            attachments: attachments?.length ? attachments : null,
+          },
+        ],
+        updatedAt: now,
+      });
     });
   }
 }

@@ -325,8 +325,13 @@
       return;
     }
     try {
-      const stored = await threads.load(id);
-      await threads.save({ ...stored, title });
+      // The load-modify-save runs under the thread's store lock, so a
+      // concurrent save of the same thread can never interleave between the
+      // read and the write.
+      await threads.serialize(id, async ({ load, save }) => {
+        const stored = await load(id);
+        await save({ ...stored, title });
+      });
     } catch {
       // Transport failure keeps the previous title; nothing to undo locally.
       return;
