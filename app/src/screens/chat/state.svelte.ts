@@ -1446,8 +1446,11 @@ export class ChatState {
 
   /**
    * Settle a request the newer send superseded instead of orphaning it. The
-   * backend never saw a cancel: it keeps computing and its terminal frame
-   * still arrives. The placeholder therefore settles right here (no spinner
+   * backend got a cancel (`dropThreadRequests` sends one), so it stops
+   * computing, but frames that were already in flight keep arriving, and a
+   * request the backend already finished only replies `unknown_request`
+   * (swallowed in `onError`). The placeholder therefore settles right here
+   * (no spinner
    * forever, the snapshot can carry it) with a visible superseded marker,
    * whatever already streamed stays in the bubble, and the correlation in
    * `requestMessages` (recorded at the ack) routes the late frames back into
@@ -1647,9 +1650,10 @@ export class ChatState {
     if (this.foreignFrame(event.threadId)) return;
     const found = this.entry(event.requestId);
     if (!found) {
-      // A superseded request keeps streaming (no cancel was sent): recover
-      // the delta into its settled placeholder through the retained
-      // correlation instead of parking it forever.
+      // A superseded request may still stream deltas that left the backend
+      // before its cancel landed: recover the delta into its settled
+      // placeholder through the retained correlation instead of parking it
+      // forever.
       if (this.applyLateDelta(event)) return;
       // Unknown traffic from another thread is not ours to keep; only the
       // open thread's racing deltas are parked for the ack flush.

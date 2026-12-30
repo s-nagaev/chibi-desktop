@@ -169,7 +169,7 @@ describe('MessageBubble terminal error strip', () => {
     };
   }
 
-  it('renders the cancelled marker as a clean strip without the raw code', () => {
+  it('renders the cancelled marker as a clean muted strip without the raw code', () => {
     instance = mount(MessageBubble, {
       target: target(),
       props: { message: messageWithError('cancelled') },
@@ -181,15 +181,36 @@ describe('MessageBubble terminal error strip', () => {
     // no bold marker line, so the placeholder never reads as a failure.
     expect(strip?.textContent?.trim()).toBe('Cancelled');
     expect(strip?.querySelector('b')).toBeNull();
+    // Muted notice, not the red error strip.
+    expect(strip?.classList.contains('msg-notice')).toBe(true);
+    expect(strip?.classList.contains('msg-error')).toBe(false);
   });
 
-  it('renders other terminal codes with the code prefix', () => {
+  it('renders the superseded marker as a muted notice with the newer-prompt copy', () => {
     instance = mount(MessageBubble, {
       target: target(),
       props: { message: messageWithError('superseded') },
     });
     flushSync();
     const strip = document.body.querySelector('[data-testid="msg-error"]');
-    expect(strip?.querySelector('b')?.textContent).toBe('superseded');
+    expect(strip).not.toBeNull();
+    // The replaced turn is not a failure: no raw code, no red strip, and the
+    // copy says what happened instead of the internal code.
+    expect(strip?.textContent?.trim()).toBe('Interrupted by a newer prompt');
+    expect(strip?.querySelector('b')).toBeNull();
+    expect(strip?.classList.contains('msg-notice')).toBe(true);
+    expect(strip?.classList.contains('msg-error')).toBe(false);
+  });
+
+  it('renders other terminal codes with the code prefix on the error strip', () => {
+    instance = mount(MessageBubble, {
+      target: target(),
+      props: { message: messageWithError('upstream_timeout') },
+    });
+    flushSync();
+    const strip = document.body.querySelector('[data-testid="msg-error"]');
+    expect(strip?.classList.contains('msg-error')).toBe(true);
+    expect(strip?.classList.contains('msg-notice')).toBe(false);
+    expect(strip?.querySelector('b')?.textContent).toBe('upstream_timeout');
   });
 });
