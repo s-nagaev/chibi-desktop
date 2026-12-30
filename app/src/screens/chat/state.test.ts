@@ -3028,6 +3028,121 @@ describe('Superseded turns settle instead of orphaning', () => {
       expect(stored?.messages.map((m) => m.content)).toEqual(['p1', 'Hel', 'p2']);
     });
   });
+
+  it('cancels the superseded request so the backend stops computing it', async () => {
+    const { state, threadA } = scriptSupersede();
+    mock().respond('cancel_request', undefined);
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'Hel' });
+    flushSync();
+
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+    flushSync();
+
+    // The pre-send drop reached the bridge for the dropped request only.
+    const cancels = mock().invocations.filter((i) => i.cmd === 'cancel_request');
+    expect(cancels.map((i) => (i.args as { requestId: string }).requestId)).toEqual(['r-1']);
+    // The placeholder settles as superseded until the cancel terminal frame.
+    expect(state.messages[1].error?.code).toBe('superseded');
+  });
+
+  it('settles the superseded placeholder with the clean cancelled marker', async () => {
+    const { state, threadA } = scriptSupersede();
+    mock().respond('cancel_request', undefined);
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+    flushSync();
+
+    // The backend accepted the cancel: the error{cancelled} terminal frame
+    // arrives without a pending entry and settles the placeholder. The late
+    // terminal retires the superseded marker (the red strip goes with it),
+    // so the placeholder ends clean and non-red.
+    mock().emit('backend://error', {
+      requestId: 'r-1',
+      threadId: threadA,
+      code: 'cancelled',
+      message: 'Request cancelled.',
+    });
+    flushSync();
+    expect(state.messages[1].streaming).toBe(false);
+    expect(state.messages[1].error).toBeUndefined();
+    // The authoritative second answer is untouched.
+    expect(state.messages[3].content).toBe('');
+    expect(state.messages[3].streaming).toBe(true);
+  });
+
+  it('swallows the unknown_request reply so it never paints a red strip', async () => {
+    const { state, threadA } = scriptSupersede();
+    mock().respond('cancel_request', undefined);
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+    flushSync();
+
+    // The request already finished backend-side: the cancel reply is
+    // unknown_request. It must neither overwrite the placeholder's marker
+    // nor surface anywhere.
+    mock().emit('backend://error', {
+      requestId: 'r-1',
+      threadId: threadA,
+      code: 'unknown_request',
+      message: 'Unknown request id.',
+    });
+    flushSync();
+    expect(state.messages[1].error?.code).toBe('superseded');
+    expect(state.messages[1].streaming).toBe(false);
+
+    // The real terminal frame (still in flight behind the reply) settles the
+    // placeholder with the authoritative answer as before.
+    mock().emit('backend://result', { requestId: 'r-1', threadId: threadA, content: 'Hello, world.' });
+    flushSync();
+    expect(state.messages[1].content).toBe('Hello, world.');
+    expect(state.messages[1].error).toBeUndefined();
+  });
+
+  it('drops an unknown_request reply for a request that already settled', async () => {
+    const { state, threadA } = scriptSupersede();
+    mock().respond('cancel_request', undefined);
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    // The answer finished and settled before the cancel went out: the
+    // supersede record retired with the terminal frame.
+    mock().emit('backend://result', { requestId: 'r-1', threadId: threadA, content: 'first answer' });
+    flushSync();
+    expect(state.messages[1].error).toBeUndefined();
+
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+    flushSync();
+    // The late unknown_request reply arrives behind everything: unhandled,
+    // and the settled first answer stays untouched.
+    mock().emit('backend://error', {
+      requestId: 'r-1',
+      threadId: threadA,
+      code: 'unknown_request',
+      message: 'Unknown request id.',
+    });
+    flushSync();
+    expect(state.messages[1].content).toBe('first answer');
+    expect(state.messages[1].error).toBeUndefined();
+  });
 });
 
 

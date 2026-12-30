@@ -155,3 +155,41 @@ describe('MessageBubble grouped tool-call bubble', () => {
     expect(box.top()).toBe(480);
   });
 });
+
+describe('MessageBubble terminal error strip', () => {
+  function messageWithError(code: string): ChatMessage {
+    return {
+      id: 'm-err',
+      role: 'assistant',
+      content: 'Partial answer.',
+      createdAt: Date.now(),
+      streaming: false,
+      lost: false,
+      error: { code, message: 'Request cancelled.' },
+    };
+  }
+
+  it('renders the cancelled marker as a clean strip without the raw code', () => {
+    instance = mount(MessageBubble, {
+      target: target(),
+      props: { message: messageWithError('cancelled') },
+    });
+    flushSync();
+    const strip = document.body.querySelector('[data-testid="msg-error"]');
+    expect(strip).not.toBeNull();
+    // The clean path renders the plain "Cancelled" label: no `code:` prefix,
+    // no bold marker line, so the placeholder never reads as a failure.
+    expect(strip?.textContent?.trim()).toBe('Cancelled');
+    expect(strip?.querySelector('b')).toBeNull();
+  });
+
+  it('renders other terminal codes with the code prefix', () => {
+    instance = mount(MessageBubble, {
+      target: target(),
+      props: { message: messageWithError('superseded') },
+    });
+    flushSync();
+    const strip = document.body.querySelector('[data-testid="msg-error"]');
+    expect(strip?.querySelector('b')?.textContent).toBe('superseded');
+  });
+});

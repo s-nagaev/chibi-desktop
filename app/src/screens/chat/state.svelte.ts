@@ -1419,6 +1419,13 @@ export class ChatState {
     for (const [requestId, entry] of [...this.pending]) {
       if (entry.threadId !== threadId) continue;
       this.pending.delete(requestId);
+      // Tell the backend to stop computing the dropped request (fire and
+      // forget, advisory like `cancel()`): without it the backend keeps
+      // streaming a turn the user already replaced. A request the backend
+      // already finished replies `error{unknown_request}`, which the error
+      // path swallows; a still-running one replies `error{cancelled}`, which
+      // settles the placeholder below through the late-terminal path.
+      void this.client.invoke('cancel_request', { requestId }).catch(() => {});
       this.settleSuperseded(requestId, entry);
     }
     this.syncInFlight();
@@ -1717,6 +1724,11 @@ export class ChatState {
     if (this.foreignFrame(event.threadId)) return;
     const found = this.entry(event.requestId);
     if (!found) {
+      // The `unknown_request` reply to a cancel of an already-finished
+      // request is bookkeeping, not a failure: swallow it so it never
+      // paints a red error strip (the placeholder keeps its superseded
+      // marker until the real terminal frame lands).
+      if (event.code === 'unknown_request') return;
       // No pending entry: a superseded request's late failure settles its
       // placeholder with the real error (the marker goes); anything else was
       // already settled and stays untouched.
