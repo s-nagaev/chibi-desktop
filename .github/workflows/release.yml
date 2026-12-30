@@ -65,7 +65,8 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            libfuse2
+            libfuse2 \
+            libasound2-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -86,6 +87,19 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      # whisper.cpp's Metal device objects reference the availability stub
+      # ___isPlatformVersionAtLeast, which lives in compiler-rt. The clang
+      # driver links that runtime for Objective-C sources, but rustc's
+      # linker invocation does not, so the archive must be passed explicitly.
+      - name: Resolve macOS compiler-rt for whisper.cpp Metal link
+        if: runner.os == 'macOS'
+        run: |
+          RT=$(find "$(dirname "$(dirname "$(xcrun -f clang)")")/lib/clang" \
+            -name libclang_rt.osx.a 2>/dev/null | head -1)
+          echo "compiler-rt archive: $RT"
+          test -n "$RT"
+          echo "RUSTFLAGS=-C link-arg=$RT" >> "$GITHUB_ENV"
 
       # The beforeBuildCommand in src-tauri/tauri.conf.json builds the frontend
       # bundle, and the bundle target list is passed per leg because the
