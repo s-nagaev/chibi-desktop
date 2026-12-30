@@ -69,6 +69,7 @@ async function storeWithThreadOnScreen(threadId = 'thread-1'): Promise<void> {
 }
 
 beforeEach(() => {
+  mock().reset();
   localStorage.clear();
   splitView.teardown();
   resetPaneOwnership();

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
@@ -8,6 +8,9 @@ import { OnboardingWizard } from './wizard.svelte';
 // directly (no component mount) to pin the capability gate and the option
 // mapping of the final-step model picker.
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 const READY = { protocolVersion: 1, commands: ['cmd'], models: true };
 const READY_NO_MODELS = { protocolVersion: 1, commands: ['cmd'], models: false };

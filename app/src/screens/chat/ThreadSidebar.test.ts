@@ -19,6 +19,9 @@ import type { MockTransport } from '../../transport/mock';
 import type { StoredThread, ThreadMeta } from '../../transport/types';
 
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 function target(): HTMLElement {
   document.body.innerHTML = '';
@@ -119,11 +122,9 @@ async function send(prompt: string, requestId: string): Promise<void> {
   input.dispatchEvent(new Event('input', { bubbles: true }));
   flushSync();
   mock().respond('send_request', { requestId });
-  // Scope the wait to this send: earlier tests may have sent the same prompt.
-  const before = mock().invocations.length;
   (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
   await vi.waitFor(() => {
-    expect(mock().invocations.slice(before).some((i) => i.cmd === 'send_request')).toBe(true);
+    expect(mock().invocations.some((i) => i.cmd === 'send_request')).toBe(true);
   });
   // The pending correlation registers when the ack resolves; the streaming
   // pill is the observable that the turn is fully in flight.

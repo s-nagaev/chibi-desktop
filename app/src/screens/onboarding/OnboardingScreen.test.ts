@@ -107,6 +107,7 @@ function mountScreen(): HTMLElement {
 }
 
 beforeEach(() => {
+  mock().reset();
   localStorage.clear();
   // The transport and the router are singletons shared with other suites:
   // reset the recorded invocations and land the router back on onboarding.

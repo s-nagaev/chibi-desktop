@@ -102,6 +102,7 @@ const SEED_SETTINGS = {
 };
 
 beforeEach(() => {
+  mock().reset();
   mock().invocations.length = 0;
   mock().autoPump = true;
   mock()

@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ForwardDialog from './ForwardDialog.svelte';
 import { transport } from '../../transport';
@@ -10,6 +10,9 @@ import { entryFromPayload, isFileForwardEntry, payloadFromAttachment, type Forwa
 import { ChatState } from './state.svelte';
 
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 const SEED_SETTINGS = {
   theme: 'claude',
@@ -274,7 +277,7 @@ describe('ForwardDialog to-thread with attachments (the staging path)', () => {
     sourceThreadTitle: 'Source chat',
   };
 
-  /** Invocations after a point in time (the shared log accumulates across tests). */
+  /** Invocations after a point in time (within the current test). */
   function invocationsSince(before: number): { cmd: string; args: unknown }[] {
     return mock().invocations.slice(before) as { cmd: string; args: unknown }[];
   }

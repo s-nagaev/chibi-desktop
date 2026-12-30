@@ -76,6 +76,7 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  mock().reset();
   mock().invocations.length = 0;
   mock().autoPump = true;
   mock().respond('attachment_asset_uri', 'asset://localhost/clip');

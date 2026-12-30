@@ -32,11 +32,12 @@ function approvedPaths(): string[] {
 }
 
 beforeEach(async () => {
+  mock().reset();
   localStorage.removeItem(SPLIT_VIEW_STORAGE_KEY);
   splitView.teardown();
   resetPaneOwnership();
   await splitView.restore();
-  mock().invocations.length = 0;
+
   getCurrentWebviewMock.mockClear();
   onDragDropMock.mockClear();
   unlistenMock.mockClear();

@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import FilePane from './FilePane.svelte';
 import FilePaneHarness, { setHarnessPath } from './FilePaneHarness.svelte';
@@ -20,6 +20,9 @@ vi.mock('pdfjs-dist', () => ({
 
 
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 function target(): HTMLElement {
   document.body.innerHTML = '';

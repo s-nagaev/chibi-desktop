@@ -6,7 +6,7 @@
  * test scripts the full seed set it depends on.
  */
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
 import { SPLIT_VIEW_STORAGE_KEY, splitView } from './splitView.svelte';
@@ -17,6 +17,9 @@ import type { MockTransport } from '../../transport/mock';
 import type { CollectionMeta, StoredCollection, StoredThread } from '../../transport/types';
 
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 function target(): HTMLElement {
   document.body.innerHTML = '';

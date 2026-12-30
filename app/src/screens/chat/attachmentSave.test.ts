@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
@@ -8,6 +8,9 @@ import type { AttachmentView } from './media';
 // Same conventions as the surrounding suites: the shared MockTransport
 // singleton, every test scripts the commands it depends on.
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 function view(over: Partial<AttachmentView> = {}): AttachmentView {
   return {

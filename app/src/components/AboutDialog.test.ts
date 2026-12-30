@@ -43,6 +43,7 @@ function open(): void {
 }
 
 beforeEach(() => {
+  mock().reset();
   connection.ready = null;
 });
 

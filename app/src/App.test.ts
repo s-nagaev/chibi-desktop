@@ -1,17 +1,26 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import App from './App.svelte';
 import ModelSelectorHarness from './components/ModelSelectorHarness.svelte';
 import { router } from './lib/router.svelte';
 import { transport } from './transport';
 import type { MockTransport } from './transport/mock';
+import { connection } from './stores/connection.svelte';
+import { errors } from './stores/errors.svelte';
 
 // NOTE: no vi.resetModules() here — the Svelte runtime must stay a single
 // instance across component mounts. The store singletons are shared too, so
 // every test scripts the full seed set it depends on.
 
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+  // The store singletons outlive the transport reset: re-attach their
+  // transport listeners so this test's emitted events reach them.
+  connection.init();
+  errors.init();
+});
 
 function target(): HTMLElement {
   document.body.innerHTML = '';

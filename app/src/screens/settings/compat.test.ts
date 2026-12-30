@@ -54,6 +54,7 @@ function editsOf(live: Record<string, string>, draft: CompatInstance[]): Map<str
 }
 
 beforeEach(() => {
+  mock().reset();
   mock().respond('backend_settings_read', snapshot([]));
 });
 

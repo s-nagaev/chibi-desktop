@@ -14,12 +14,20 @@ export interface GlobalError extends BackendErrorEvent {
 
 class ErrorStore {
   current = $state<GlobalError | null>(null);
-  private started = false;
 
-  async init(): Promise<void> {
-    if (this.started) return;
-    this.started = true;
-    transport.on(EVENT_BACKEND_ERROR, (event) => {
+  /** Unlisten closure for the currently attached broadcast handler. */
+  private unlisten: (() => void) | null = null;
+
+  /**
+   * Subscribe to `backend://backend_error` broadcasts. Re-runnable by
+   * design: the transport's handler registry can be reset underneath the
+   * singleton (test isolation), so every init re-attaches. Re-init first
+   * detaches the previous handler, so repeated init calls never
+   * double-register.
+   */
+  init(): void {
+    this.unlisten?.();
+    this.unlisten = transport.on(EVENT_BACKEND_ERROR, (event) => {
       this.push(event.code, event.message, 'backend');
     });
   }

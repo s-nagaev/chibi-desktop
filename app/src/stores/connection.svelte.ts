@@ -12,22 +12,35 @@ import { EVENT_CONNECTION, EVENT_READY } from '../transport/types';
 class ConnectionStore {
   connection = $state<ConnectionEvent>({ state: 'connecting', mock: false });
   ready = $state<ReadyInfo | null>(null);
-  private started = false;
 
-  /** Subscribe to live events and seed from the queryable bridge state. */
+  /** Unlisten closures for the currently attached live-event handlers. */
+  private unlisten: (() => void)[] = [];
+
+  /**
+   * Subscribe to live events and seed from the queryable bridge state.
+   * Re-runnable by design: the transport's handler registry can be reset
+   * underneath the singleton (test isolation), so re-init must re-attach and
+   * re-seed. Re-init first detaches the previous live handlers, so repeated
+   * init calls never double-register. The live-event-seen guards keep a late
+   * seed from clobbering a fresher event within one call.
+   */
   async init(): Promise<void> {
-    if (this.started) return;
-    this.started = true;
+    for (const off of this.unlisten) off();
+    this.unlisten = [];
     let connectionEventSeen = false;
     let readyEventSeen = false;
-    transport.on(EVENT_CONNECTION, (event) => {
-      connectionEventSeen = true;
-      this.connection = event;
-    });
-    transport.on(EVENT_READY, (event) => {
-      readyEventSeen = true;
-      this.ready = event;
-    });
+    this.unlisten.push(
+      transport.on(EVENT_CONNECTION, (event) => {
+        connectionEventSeen = true;
+        this.connection = event;
+      }),
+    );
+    this.unlisten.push(
+      transport.on(EVENT_READY, (event) => {
+        readyEventSeen = true;
+        this.ready = event;
+      }),
+    );
     try {
       const seeded = await transport.invoke('get_connection_state');
       if (!connectionEventSeen) this.connection = seeded;
