@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import ModelSelectorHarness from './components/ModelSelectorHarness.svelte';
 import { router } from './lib/router.svelte';
+import { SPLIT_VIEW_STORAGE_KEY, splitView } from './screens/chat/splitView.svelte';
+import { resetPaneOwnership } from './screens/chat/paneOwnership';
 import { transport } from './transport';
 import type { MockTransport } from './transport/mock';
 
@@ -116,7 +118,9 @@ describe('Onboarding auto-show (UI-level, over MockTransport)', () => {
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="onboarding-screen"]')).not.toBeNull();
     });
-    expect(document.body.querySelector('[data-testid="chat-screen"]')).toBeNull();
+    // The chat route is kept alive (hidden) while another screen is shown.
+    const chatSlot = document.body.querySelector('[data-testid="chat-slot"]');
+    expect(chatSlot?.hasAttribute('hidden')).toBe(true);
     expect(router.current).toBe('onboarding');
 
     unmount(instance);
@@ -192,12 +196,13 @@ describe('App shell (UI-level, over MockTransport)', () => {
     expect(document.body.querySelector('[data-testid="chat-screen"]')).not.toBeNull();
     expect(document.body.querySelector('select#composer-model-select')).not.toBeNull();
 
-    // Hash navigation to settings.
+    // Hash navigation to settings: the chat screen stays mounted but hidden.
     window.location.hash = '#/settings';
     window.dispatchEvent(new HashChangeEvent('hashchange'));
     flushSync();
     expect(document.body.querySelector('[data-testid="settings-screen"]')).not.toBeNull();
-    expect(document.body.querySelector('[data-testid="chat-screen"]')).toBeNull();
+    const chatSlot = document.body.querySelector('[data-testid="chat-slot"]');
+    expect(chatSlot?.hasAttribute('hidden')).toBe(true);
 
     unmount(instance);
   });
@@ -222,6 +227,153 @@ describe('App shell (UI-level, over MockTransport)', () => {
     dismiss.click();
     flushSync();
     expect(document.body.querySelector('[data-testid="global-error"]')).toBeNull();
+
+    unmount(instance);
+  });
+});
+
+describe('ChatScreen keep-alive across navigation (UI-level, over MockTransport)', () => {
+  it('keeps a pending turn alive across chat -> settings -> chat and applies a late result delivered while settings is open', async () => {
+    await settle();
+    localStorage.removeItem(SPLIT_VIEW_STORAGE_KEY);
+    resetRoute();
+    await settle();
+    resetPaneOwnership();
+    mock()
+      .respond('get_connection_state', { state: 'connected', mock: true })
+      .respond('get_ready_info', { protocolVersion: 1, commands: [], models: false })
+      .respond('get_app_settings', SHELL_SETTINGS)
+      .respond('thread_list', [])
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 1 })
+      .respond('send_request', { requestId: 'r-keepalive' })
+      .respond('app_version', '0.1.0')
+      .respond('get_backend_info', {
+        mock: true,
+        resolvedProgram: '/usr/bin/chibi-bot',
+        protocolVersion: 1,
+        serverVersion: '0.9.2',
+      })
+      .respond('backend_settings_check_conflict', { changed: false, meta: { mtimeMs: 1000, len: 42 } })
+      .respond('backend_settings_read', {
+        path: '/Users/tester/chibi-bot/settings',
+        existed: true,
+        meta: { mtimeMs: 1000, len: 42 },
+        values: [],
+        unknownKeys: [],
+        missingKeys: [],
+        appliedDefaults: [],
+      })
+      .respond('voice_model_status', [])
+      .emit('backend://connection', { state: 'connected', mock: true });
+
+    const instance = mount(App, { target: target() });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="chat-screen"]')).not.toBeNull();
+    });
+    const chatScreen = document.body.querySelector('[data-testid="chat-screen"]');
+
+    const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
+    input.value = 'long question';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+    const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+    const threadId = (save?.args as { thread: { id: string } }).thread.id;
+
+    // Navigate to settings mid-turn: the chat screen is hidden, not unmounted.
+    window.location.hash = '#/settings';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    flushSync();
+    expect(document.body.querySelector('[data-testid="settings-screen"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="chat-slot"]')?.hasAttribute('hidden')).toBe(true);
+    expect(document.body.querySelector('[data-testid="chat-screen"]')).toBe(chatScreen);
+
+    // The turn finishes while settings is open: the kept-alive chat still
+    // listens and still has the pending request correlated.
+    mock().emit('backend://delta', { requestId: 'r-keepalive', threadId, text: 'partial ' });
+    mock().emit('backend://result', {
+      requestId: 'r-keepalive',
+      threadId,
+      content: 'partial final answer',
+    });
+    flushSync();
+
+    // Back to chat: the same screen is shown again with the answer applied.
+    window.location.hash = '#/chat';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    flushSync();
+    expect(document.body.querySelector('[data-testid="settings-screen"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="chat-slot"]')?.hasAttribute('hidden')).toBe(false);
+    expect(document.body.querySelector('[data-testid="chat-screen"]')).toBe(chatScreen);
+    await vi.waitFor(() => {
+      expect(
+        document.body.querySelector('[data-testid="msg-assistant"]')?.textContent,
+      ).toContain('partial final answer');
+    });
+    expect(document.body.querySelector('[data-testid="generating-pill"]')).toBeNull();
+
+    // The answer reached the thread snapshot, not just the view.
+    await vi.waitFor(() => {
+      const lastSave = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+      const stored = (lastSave?.args as { thread: { messages: { role: string; content: string }[] } })
+        .thread;
+      expect(
+        stored.messages.some(
+          (m) => m.role === 'assistant' && m.content === 'partial final answer',
+        ),
+      ).toBe(true);
+    });
+
+    // Real unmount (app close) still tears the chat screen down.
+    unmount(instance);
+    expect(splitView.panes).toHaveLength(0);
+    expect(document.body.querySelector('[data-testid="chat-screen"]')).toBeNull();
+  });
+
+  it('keeps the chat mounted (hidden) when onboarding is shown first and never mounts it twice', async () => {
+    await settle();
+    localStorage.removeItem(SPLIT_VIEW_STORAGE_KEY);
+    window.location.hash = '#/onboarding';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    flushSync();
+    resetPaneOwnership();
+    mock()
+      .respond('get_connection_state', { state: 'connected', mock: true })
+      .respond('get_ready_info', { protocolVersion: 1, commands: [], models: false })
+      .respond('get_app_settings', SHELL_SETTINGS)
+      .respond('thread_list', [])
+      .respond('voice_model_status', [])
+      .emit('backend://connection', { state: 'connected', mock: true });
+
+    const instance = mount(App, { target: target() });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="onboarding-screen"]')).not.toBeNull();
+    });
+    // Chat was never visited: it is not mounted yet.
+    expect(document.body.querySelectorAll('[data-testid="chat-screen"]').length).toBe(0);
+
+    window.location.hash = '#/chat';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('[data-testid="chat-screen"]').length).toBe(1);
+    });
+    expect(document.body.querySelector('[data-testid="onboarding-screen"]')).toBeNull();
+
+    // Going back to onboarding keeps the single chat instance hidden.
+    const chatScreen = document.body.querySelector('[data-testid="chat-screen"]');
+    window.location.hash = '#/onboarding';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    flushSync();
+    expect(document.body.querySelectorAll('[data-testid="chat-screen"]').length).toBe(1);
+    expect(document.body.querySelector('[data-testid="chat-screen"]')).toBe(chatScreen);
+    expect(document.body.querySelector('[data-testid="chat-slot"]')?.hasAttribute('hidden')).toBe(true);
 
     unmount(instance);
   });

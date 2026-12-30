@@ -25,6 +25,18 @@
   /** Any successful connect closes the auto-show window for good. */
   let everConnected = false;
 
+  /**
+   * Keep-alive for the chat route: ChatScreen mounts on the first visit and
+   * then stays mounted while Settings or Onboarding is shown. Navigating away
+   * only hides it, so a running turn keeps its transport listeners, pending
+   * request correlation and transcript. Unmounting the shell (app close)
+   * still tears the panes down through ChatScreen's own teardown effect.
+   */
+  let chatVisited = $state(router.current === 'chat');
+  $effect(() => {
+    if (router.current === 'chat') chatVisited = true;
+  });
+
   onMount(() => {
     void connection.init();
     void appSettings.init();
@@ -58,11 +70,24 @@
   {/if}
 
   <main>
-    {#if router.current === 'chat'}
-      <ChatScreen />
-    {:else if router.current === 'settings'}
+    <!--
+      The chat route is kept alive (hidden, not unmounted) while another
+      screen is active: a running agent turn keeps its listeners, pending
+      correlation and transcript across chat -> settings -> chat. `hidden`
+      also removes it from the tab order and the accessibility tree.
+    -->
+    {#if chatVisited || router.current === 'chat'}
+      <div
+        class="chat-slot"
+        hidden={router.current !== 'chat'}
+        data-testid="chat-slot"
+      >
+        <ChatScreen />
+      </div>
+    {/if}
+    {#if router.current === 'settings'}
       <SettingsScreen />
-    {:else}
+    {:else if router.current !== 'chat'}
       <OnboardingScreen />
     {/if}
   </main>
@@ -101,5 +126,20 @@
   main > :global(*) {
     flex: 1;
     min-height: 0;
+  }
+
+  /* The kept-alive chat host: a flex lane while chat is the active route.
+     `display: flex` would override the UA `[hidden] { display: none }` rule,
+     so the hidden state is declared explicitly; `display: none` also removes
+     the screen from the layout, the tab order and the accessibility tree. */
+  .chat-slot {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .chat-slot[hidden] {
+    display: none;
   }
 </style>
