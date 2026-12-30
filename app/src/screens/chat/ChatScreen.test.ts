@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ChatScreen from '../ChatScreen.svelte';
 import chatPaneSource from './ChatPane.svelte?raw';
@@ -15,6 +15,9 @@ import type { ModelsCatalog, StoredThread, ThreadMeta } from '../../transport/ty
 // Same conventions as App.test.ts: shared Svelte runtime + store singletons,
 // every test scripts the full seed set it depends on.
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 function target(): HTMLElement {
   document.body.innerHTML = '';

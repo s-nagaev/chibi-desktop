@@ -1,5 +1,5 @@
 import { flushSync } from 'svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
@@ -10,6 +10,9 @@ import type { AttachmentView } from './media';
 // Chat state wiring of the media feature: live/background attachment frame
 // routing and the get_attachments history recovery (plan decisions 3/11).
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 const SEED_SETTINGS = {
   theme: 'claude',

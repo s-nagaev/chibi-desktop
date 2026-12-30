@@ -58,6 +58,7 @@ function missingModel(): VoiceModelStatus {
 }
 
 beforeEach(() => {
+  mock().reset();
   // The transport (and with it the script table, the invocation log and the
   // error banner) is a per-file singleton: drop the leftovers every test.
   mock().invocations.length = 0;

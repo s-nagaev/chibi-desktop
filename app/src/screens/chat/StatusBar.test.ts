@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import StatusBar from './StatusBar.svelte';
 import { router } from '../../lib/router.svelte';
@@ -11,6 +11,9 @@ import type { AppSettings } from '../../transport/types';
 // Same conventions as App.test.ts: shared Svelte runtime + store singletons;
 // every test scripts the seed set it depends on.
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 function target(): HTMLElement {
   document.body.innerHTML = '';

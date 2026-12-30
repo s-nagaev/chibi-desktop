@@ -100,6 +100,7 @@ async function settle(): Promise<void> {
 }
 
 beforeEach(() => {
+  mock().reset();
   seedBase();
   seedSnapshot([]);
 });

@@ -1,10 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import { openExternal, openExternalLink } from './openExternal';
 import { transport } from '../transport';
 import type { MockTransport } from '../transport/mock';
 
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 describe('openExternal', () => {
   it('invokes open_external with the url as an argument', async () => {

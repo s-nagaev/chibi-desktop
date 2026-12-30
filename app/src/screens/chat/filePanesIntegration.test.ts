@@ -116,6 +116,7 @@ function persistLayout(layout: Record<string, unknown>): void {
 }
 
 beforeEach(() => {
+  mock().reset();
   localStorage.clear();
   splitView.teardown();
   resetPaneOwnership();

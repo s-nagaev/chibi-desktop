@@ -94,6 +94,7 @@ function persistedData(): {
 }
 
 beforeEach(() => {
+  mock().reset();
   resetPaneOwnership();
   localStorage.clear();
 });

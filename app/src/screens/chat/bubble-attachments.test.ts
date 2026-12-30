@@ -45,6 +45,7 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  mock().reset();
   mock().invocations.length = 0;
   mock().autoPump = true;
   mock()
@@ -106,6 +107,9 @@ describe('user bubble attachments', () => {
   });
 
   it('renders audio and file chips with name and size', async () => {
+    // Audio and file chips resolve their payload through the same asset-URI
+    // command as thumbnails before they render.
+    mock().respond('attachment_asset_uri', 'asset://localhost/encoded');
     const { message } = messageWith([
       view({ id: 'a2', kind: 'audio', mimeType: 'audio/x-m4a', filename: 'voice-note.m4a', size: 480 * 1024, payload: '/data/media/voice.m4a' }),
       view({ id: 'a3', kind: 'file', mimeType: 'application/pdf', filename: 'benchmark-report.pdf', size: 1.2 * 1024 * 1024, payload: '/data/media/report.pdf' }),

@@ -72,6 +72,25 @@ export class MockTransport implements ChibiTransport {
     this.dispatch(event, payload);
   }
 
+  /**
+   * Drop every subscriber, scripted responder, queued event and recorded
+   * invocation, restoring the just-constructed state (the inert command
+   * defaults stay). Test `beforeEach` hooks call this so each test starts
+   * against a clean transport instead of inheriting handlers left attached
+   * by finished tests.
+   */
+  reset(): this {
+    this.handlers.clear();
+    this.commandScripts.clear();
+    if (this.pumpTimer !== null) {
+      clearTimeout(this.pumpTimer);
+      this.pumpTimer = null;
+    }
+    this.queue = [];
+    this.invocations.length = 0;
+    return this;
+  }
+
   private dispatch(event: BackendEventName, payload: unknown): void {
     for (const handler of this.handlers.get(event) ?? []) handler(payload);
   }

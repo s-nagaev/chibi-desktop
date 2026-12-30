@@ -1,5 +1,5 @@
 import { flushSync } from 'svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
@@ -11,6 +11,9 @@ import { ChatState, mergeStash } from './state.svelte';
 import { loadHiddenMessageIds } from './hiddenMessages';
 
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 const SEED_SETTINGS = {
   theme: 'claude',
@@ -1293,34 +1296,20 @@ describe('Model catalog (capability-gated)', () => {
 
   it('the manual refresh replaces the catalog and dedupes in-flight rounds', async () => {
     const state = seededState({ models: true });
-    // Only this state's rounds count: earlier tests leave listener states
-    // behind whose re-fetches share the invocation log.
-    const ours = () =>
-      mock().invocations.filter(
-        (i) =>
-          i.cmd === 'list_models' &&
-          (i.args as { threadId: string } | undefined)?.threadId === state.threadId,
-      ).length;
+    const rounds = () => mock().invocations.filter((i) => i.cmd === 'list_models').length;
     let resolveFirst: (value: typeof CATALOG) => void = () => {};
-    // Only THIS state's round gets the deferred answer; any stray round gets
-    // the stale catalog and cannot hijack the resolver.
-    mock().respondWith(
-      'list_models',
-      ((args: unknown) => {
-        const threadId = (args as { threadId: string } | undefined)?.threadId;
-        if (threadId !== state.threadId) return CATALOG;
-        return new Promise<typeof CATALOG>((resolve) => {
-          resolveFirst = resolve;
-        });
-      }) as unknown as (args: unknown) => typeof CATALOG,
-    );
+    mock().respondWith('list_models', () => {
+      return new Promise<typeof CATALOG>((resolve) => {
+        resolveFirst = resolve;
+      });
+    });
     state.attach();
-    await vi.waitFor(() => expect(ours()).toBe(1));
-    const baseline = ours();
+    await vi.waitFor(() => expect(rounds()).toBe(1));
+    const baseline = rounds();
 
     // A second round started while the first is in flight is dropped.
     await state.refreshModels();
-    expect(ours()).toBe(baseline);
+    expect(rounds()).toBe(baseline);
     expect(state.modelsFetching).toBe(true);
     resolveFirst(CATALOG);
     await vi.waitFor(() => expect(state.modelsFetching).toBe(false));
@@ -2895,47 +2884,28 @@ describe('Order-preserving stash merge', () => {
     ).toEqual(['u1', 'a1', 'u2', 'a2']);
   });
 
-  // These tests emit `backend://message` frames, which every ChatState left
-  // attached by an earlier test in this file also receives (states from
-  // finished tests are never detached, and a background frame makes each of
-  // them run its own load-merge-save against the currently scripted thread
-  // store). Their ghost rows only ever append at the tail, so the
-  // assertions below check the relative order of the rows this test owns
-  // (unique contents) instead of exact whole-snapshot equality. Each test
-  // detaches its own state at the end so it cannot haunt later tests.
-
   /** Common wiring: one scripted request id, a second thread to switch to. */
   function scriptSwitch(): {
     state: ChatState;
-    detach: () => void;
     threadA: string;
     threadB: string;
     store: Map<string, StoredThread>;
   } {
     const state = seededState();
-    const detach = state.attach();
+    state.attach();
     const threadA = state.threadId;
     const { store } = scriptThreadStore();
-    // A unique companion id: ghost states left attached by earlier tests in
-    // this file react to every `backend://message` frame. The scripted
-    // thread store answers any thread_load, so each ghost still loads this
-    // test's snapshot and still writes it back via thread_save (last writer
-    // wins; this test's own state, attached last, wins that race, and the
-    // residual ghost rows land at the tail). What the unique id prevents is
-    // the open-thread branch: a ghost whose own threadId equals a shared
-    // literal id would take the frame as its own open-thread message (push
-    // + save) and write its stale list over the snapshot.
-    const threadB = `switch-b-${Math.random().toString(36).slice(2, 10)}`;
+    const threadB = 'switch-b';
     store.set(threadB, { id: threadB, title: 'B', createdAt: 2, messages: [] });
     mock().respond('send_request', { requestId: 'r-1' }).respond('get_cwd', undefined);
-    return { state, detach, threadA, threadB, store };
+    return { state, threadA, threadB, store };
   }
 
   it('appends a whole-new-turn stash at the tail, never before the first stored row', async () => {
     const state = seededState();
-    const detach = state.attach();
+    state.attach();
     const { store } = scriptThreadStore();
-    const threadB = `tail-b-${Math.random().toString(36).slice(2, 10)}`;
+    const threadB = 'tail-b';
     store.set(threadB, {
       id: threadB,
       title: 'B',
@@ -2962,12 +2932,10 @@ describe('Order-preserving stash merge', () => {
     expect(rows[0]).toBe('old q');
     expect(rows[1]).toBe('old a');
     expect(rows.indexOf('bg answer')).toBeGreaterThan(1);
-
-    detach();
   });
 
   it('keeps the streaming placeholder above later rows when a background turn persists', async () => {
-    const { state, detach, threadA, threadB, store } = scriptSwitch();
+    const { state, threadA, threadB, store } = scriptSwitch();
 
     const send1 = state.sendUserMessage('p1');
     await vi.waitFor(() => expect(state.pendingCount).toBe(1));
@@ -2999,12 +2967,10 @@ describe('Order-preserving stash merge', () => {
       expect(rows[1]).toBe('Hello, world.');
       expect(rows.indexOf('bg answer')).toBeGreaterThan(1);
     });
-
-    detach();
   });
 
   it('keeps the order when a background frame lands in the open thread mid-stream and the chat switches', async () => {
-    const { state, detach, threadA, threadB, store } = scriptSwitch();
+    const { state, threadA, threadB, store } = scriptSwitch();
 
     const send1 = state.sendUserMessage('p1');
     await vi.waitFor(() => expect(state.pendingCount).toBe(1));
@@ -3044,8 +3010,6 @@ describe('Order-preserving stash merge', () => {
       expect(rows[1]).toBe('Hello, world.');
       expect(rows.indexOf('bg answer')).toBeGreaterThan(1);
     });
-
-    detach();
   });
 });
 

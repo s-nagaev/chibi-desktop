@@ -68,6 +68,7 @@ function detachAll(states: ChatState[]): void {
 }
 
 beforeEach(() => {
+  mock().reset();
   resetPaneOwnership();
   localStorage.clear();
 });

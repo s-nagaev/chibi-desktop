@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
@@ -11,6 +11,9 @@ import ThreadSidebar from './ThreadSidebar.svelte';
 // singletons, scripted MockTransport replies. The sidebar is mounted directly
 // with a chat-state stub; the search modal only touches `openThread`.
 const mock = () => transport as MockTransport;
+beforeEach(() => {
+  mock().reset();
+});
 
 const DAY = 86_400_000;
 const NOW = Date.now();
