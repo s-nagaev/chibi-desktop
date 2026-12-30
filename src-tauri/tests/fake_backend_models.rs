@@ -201,3 +201,35 @@ async fn models_is_capability_gated_on_the_advertised_flag() {
 
     backend.shutdown().await;
 }
+
+/// A total listing outage: the real backend answers the `models` request's
+/// own `request_id` with a `request_failed` error frame. The
+/// `--models-listing-fails` flag makes the fake mirror that, so a client's
+/// error correlation can be proven against the wire.
+#[tokio::test]
+async fn models_listing_outage_answers_a_request_scoped_error() {
+    let mut backend = FakeBackend::start(&["--models-listing-fails"]).await;
+    let ready = backend.handshake().await;
+    assert_eq!(
+        ready["capabilities"]["models"],
+        json!(true),
+        "the capability is still advertised; only the listing is down: {ready}"
+    );
+
+    let error = backend.request_models("m-5", json!(3)).await;
+    assert_eq!(error["type"], json!("error"), "no catalog: {error}");
+    assert_eq!(error["code"], json!("request_failed"));
+    assert_eq!(
+        error["request_id"],
+        json!("m-5"),
+        "the outage error is correlated to the request that asked: {error}"
+    );
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("model listing is not available")),
+        "the real backend's message travels: {error}"
+    );
+
+    backend.shutdown().await;
+}

@@ -777,33 +777,26 @@ fn mock_models_catalog() -> ModelsCatalog {
     }
 }
 
-/// Wait for the `models_result` correlated to `request_id` on the models
-/// broadcast, bounded by `timeout`. Answers for other ids (a concurrent
-/// `list_models`, a second window) are skipped, a lagging broadcast is
-/// tolerated, and the deadline always wins over a backend that never answers.
+/// Wait for the outcome of one `models` request, bounded by `timeout`. The
+/// answer is the correlated outcome receiver the pipeline's `request_models`
+/// handed back, so the backend's own `error` frame for this request (a
+/// listing outage, say) resolves the wait immediately with the real error.
+/// A receiver dropped unresolved (session torn down mid-wait) is reported as
+/// a closed channel, and the deadline still wins over a backend that never
+/// answers at all.
 async fn await_models_answer(
-    rx: &mut broadcast::Receiver<chibi_client::request_pipeline::ModelsResultUpdate>,
-    request_id: &str,
+    rx: oneshot::Receiver<chibi_client::request_pipeline::ModelsOutcome>,
     timeout: Duration,
 ) -> Result<ModelsCatalog, String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Ok(update)) if update.request_id == request_id => {
-                return Ok(ModelsCatalog::from(update));
-            }
-            Ok(Ok(_)) => continue,
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(broadcast::error::RecvError::Closed)) => {
-                return Err("models answer channel closed".to_owned());
-            }
-            Err(_elapsed) => {
-                return Err(format!(
-                    "timed out after {} ms waiting for the models answer",
-                    timeout.as_millis()
-                ));
-            }
-        }
+    match tokio::time::timeout_at(deadline, rx).await {
+        Ok(Ok(Ok(update))) => Ok(ModelsCatalog::from(update)),
+        Ok(Ok(Err(e))) => Err(e.to_string()),
+        Ok(Err(_recv)) => Err("models answer channel closed".to_owned()),
+        Err(_elapsed) => Err(format!(
+            "timed out after {} ms waiting for the models answer",
+            timeout.as_millis()
+        )),
     }
 }
 
@@ -1507,9 +1500,10 @@ impl Actor {
     /// `capabilities.models` is refused locally: the backend rejects message
     /// types it never advertised with an error frame, so sending the request
     /// anyway would only produce noise. Otherwise the `models` frame goes out
-    /// and this waits, bounded by [`MODELS_ANSWER_TIMEOUT`], for the
-    /// `models_result` correlated to the request id it minted; the same answer
-    /// also reaches the UI as the `backend://models` event.
+    /// and this waits, bounded by [`MODELS_ANSWER_TIMEOUT`], for the outcome
+    /// correlated to the request id it minted: the `models_result` catalog or
+    /// the backend's own `error` frame for that request. The catalog also
+    /// reaches the UI as the `backend://models` event.
     ///
     /// Mock: no process exists, so the canned catalog is emitted on the same
     /// event contract and returned directly.
@@ -1529,22 +1523,22 @@ impl Actor {
                     if !session.pipeline.models_capability() {
                         Err(MODELS_UNSUPPORTED.to_owned())
                     } else {
-                        // Subscribe BEFORE sending: the answer is a broadcast,
-                        // so a subscription created afterwards could miss it
-                        // (subscribe-before-send rule of the session pumps).
-                        let mut rx = session.pipeline.subscribe_models();
+                        // The pipeline registers the request's correlation
+                        // entry BEFORE the frame goes out, so the outcome
+                        // receiver it hands back is the one answer this call
+                        // waits for: a `models_result` catalog OR the
+                        // backend's own `error` frame for this request id.
                         let request_id = uuid::Uuid::new_v4().to_string();
                         // The wire thread id is derived from the frontend UUID,
                         // exactly like every other request-scoped frame.
                         let wire_thread_id = thread_id.as_deref().map(wire_thread_id);
                         match session
                             .pipeline
-                            .request_models(request_id.clone(), wire_thread_id)
+                            .request_models(request_id, wire_thread_id)
                             .await
                         {
-                            Ok(()) => {
-                                await_models_answer(&mut rx, &request_id, MODELS_ANSWER_TIMEOUT)
-                                    .await
+                            Ok(outcome) => {
+                                await_models_answer(outcome, MODELS_ANSWER_TIMEOUT).await
                             }
                             Err(e) => Err(e.to_string()),
                         }
@@ -2792,12 +2786,13 @@ mod tests {
         assert_eq!(models_payload(&empty), json!({ "models": [] }));
     }
 
-    /// `list_models` waits for the answer it asked for: a catalog carrying
-    /// another request id (a second window, a concurrent call) is skipped
-    /// rather than returned, and a backend that never answers resolves as a
-    /// deadline instead of hanging the command forever.
+    /// `list_models` waits for the outcome of the one `models` request it
+    /// sent: the catalog is returned, the backend's own error frame for that
+    /// request surfaces as the real error instead of a deadline, a backend
+    /// that never answers resolves as a deadline, and a dropped outcome
+    /// sender (session torn down mid-wait) is reported as a closed channel.
     #[tokio::test]
-    async fn await_models_answer_skips_foreign_ids_and_respects_the_deadline() {
+    async fn await_models_answer_returns_the_catalog_and_the_real_error() {
         use chibi_client::request_pipeline::ModelsResultUpdate;
         use chibi_protocol::ModelEntry;
 
@@ -2808,39 +2803,53 @@ mod tests {
             active: true,
             image_generation: false,
         };
-        let (tx, mut rx) = broadcast::channel(4);
-        tx.send(ModelsResultUpdate {
-            request_id: "someone-else".to_owned(),
-            models: vec![entry("not-mine")],
-            default: None,
-        })
-        .unwrap();
-        tx.send(ModelsResultUpdate {
+
+        // The correlated catalog resolves the wait.
+        let (tx, rx) = oneshot::channel();
+        tx.send(Ok(ModelsResultUpdate {
             request_id: "mine".to_owned(),
             models: vec![entry("mine")],
             default: None,
-        })
+        }))
         .unwrap();
-
-        let catalog = await_models_answer(&mut rx, "mine", Duration::from_secs(5))
+        let catalog = await_models_answer(rx, Duration::from_secs(5))
             .await
             .expect("the correlated answer is returned");
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.models[0].name, "mine");
 
-        // A silent backend (sender alive, nothing sent): the deadline wins.
-        let (_silent_tx, mut silent) = broadcast::channel::<ModelsResultUpdate>(4);
+        // The backend's real error frame for this request surfaces as-is.
+        let (tx, rx) = oneshot::channel();
+        tx.send(Err(BackendError::RequestFailed {
+            request_id: Some("m1".to_owned()),
+            code: ErrorCode::RequestFailed,
+            message: "The model listing is not available right now.".to_owned(),
+        }))
+        .unwrap();
+        let err = await_models_answer(rx, Duration::from_secs(5))
+            .await
+            .expect_err("the backend's own refusal is a failure, not a catalog");
+        assert!(
+            err.contains("model listing is not available"),
+            "the real error reaches the caller, got {err}"
+        );
+
+        // A silent backend (outcome sender alive, nothing sent): the deadline
+        // wins instead of hanging the command.
+        let (_silent_tx, silent) = oneshot::channel();
         let started = std::time::Instant::now();
-        let err = await_models_answer(&mut silent, "mine", Duration::from_millis(30))
+        let err = await_models_answer(silent, Duration::from_millis(30))
             .await
             .expect_err("an answerless backend must not hang the command");
         assert!(err.contains("timed out"), "got {err}");
         assert!(started.elapsed() < Duration::from_secs(5));
 
-        // A dropped channel (session torn down mid-wait) is reported as such.
-        let (closed_tx, mut closed) = broadcast::channel::<ModelsResultUpdate>(4);
+        // A dropped outcome sender (session torn down mid-wait) is reported
+        // as a closed channel, not a hang.
+        let (closed_tx, closed_rx) =
+            oneshot::channel::<chibi_client::request_pipeline::ModelsOutcome>();
         drop(closed_tx);
-        let err = await_models_answer(&mut closed, "mine", Duration::from_secs(5))
+        let err = await_models_answer(closed_rx, Duration::from_secs(5))
             .await
             .expect_err("a closed channel is a failure, not a hang");
         assert!(err.contains("closed"), "got {err}");

@@ -867,7 +867,11 @@ export class ChatState {
    * Load the model catalog. Capability-gated (T4): the backend only answers a
    * `models` frame when its ready handshake advertised `capabilities.models`,
    * so an unadvertised backend is never asked, and the selector stays empty
-   * instead. Best effort: a failure leaves an empty catalog, no UI error.
+   * instead. Best effort, and failure-tolerant: a transient failure (a busy
+   * backend, a timeout, a backend error frame) keeps the previous non-empty
+   * catalog usable instead of wiping it, so the picker never goes empty on a
+   * hiccup. The list is cleared only when the ready info explicitly reports
+   * the capability as unadvertised.
    */
   async refreshModels(): Promise<void> {
     if (this.modelsFetching) return;
@@ -875,7 +879,15 @@ export class ChatState {
     try {
       const ready: ReadyInfo | null = await this.client.invoke('get_ready_info');
       this.applyCapabilities(ready);
-      if (ready?.models !== true) {
+      if (ready === null) {
+        // No handshake info right now (not connected yet, mid-reconnect):
+        // a transient state, keep the previous catalog instead of wiping it.
+        this.modelsLoaded = true;
+        return;
+      }
+      if (ready.models !== true) {
+        // The ready info explicitly reports the capability as unadvertised:
+        // this is the only case that clears the catalog.
         this.models = [];
         this.modelsLoaded = true;
         return;
@@ -888,7 +900,8 @@ export class ChatState {
       this.preselectDefault();
       this.modelsLoaded = true;
     } catch {
-      this.models = [];
+      // Transient failure: keep the previous non-empty list. An empty start
+      // still settles as loaded (the selector then reads unsupported).
       this.modelsLoaded = true;
     } finally {
       this.modelsFetching = false;
