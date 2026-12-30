@@ -16,6 +16,15 @@ const DATA_URL_PREFIX = 'data:image/';
 /** How long to wait for `seeked` and decoded frame data before giving up. */
 const SEEK_TIMEOUT_MS = 5000;
 
+/** Long-side cap of the encoded preview, so a 4K source does not become a multi-megabyte data URL. */
+const MAX_CAPTURE_SIZE_PX = 1920;
+
+/**
+ * Slack around the seek target one presented frame may drift by. One frame at
+ * the slowest common playback rate (24 fps) covers every faster frame step.
+ */
+const PRESENTED_FRAME_TOLERANCE_S = 1 / 24;
+
 /** The error messages surfaced by the viewer. */
 export const FRAME_ERRORS = {
   noMetadata: 'Video metadata is not available.',
@@ -49,7 +58,9 @@ export interface FrameCanvas {
   height: number;
   getContext(
     contextId: '2d',
-  ): { drawImage(image: CanvasImageSource, dx: number, dy: number): void } | null;
+  ): {
+    drawImage(image: CanvasImageSource, dx: number, dy: number, dw?: number, dh?: number): void;
+  } | null;
   toDataURL(type?: string, quality?: number): string;
 }
 
@@ -178,21 +189,27 @@ function waitForFrameData(
 }
 
 /**
- * Waits until the browser has presented a decoded frame to the renderer
+ * Waits until the browser has presented a decoded frame of the seek target
  * before the canvas reads it. `readyState >= HAVE_CURRENT_DATA` only promises
  * that frame data exists: WebKit (AVFoundation) decodes and presents the
  * frame asynchronously after a seek, so a canvas drawn right after `seeked`
  * reads an empty buffer and encodes a black image.
  *
  * `requestVideoFrameCallback` (WKWebView 15.4+) resolves exactly when a new
- * frame is presented. Without it the fallback waits two animation frames, so
- * a paint has happened between them. The same timeout bounds the wait, the
- * abort signal tears it down early, and an environment with neither mechanism
- * (or a hidden document, where animation frames never fire) resolves at once
- * so a capture in tests or in a hidden window cannot stall.
+ * frame is presented, and its `metadata.mediaTime` tells which frame that is.
+ * The first tick after a seek can still present the frame that was on screen
+ * before the seek (the stale buffer that painted black previews on 4K files),
+ * so only a tick reporting the target time (within one frame) is accepted and
+ * the callback is re-registered otherwise. Without `requestVideoFrameCallback`
+ * the fallback waits two animation frames, so a paint has happened between
+ * them. The same timeout bounds the wait, the abort signal tears it down
+ * early, and an environment with neither mechanism (or a hidden document,
+ * where animation frames never fire) resolves at once so a capture in tests
+ * or in a hidden window cannot stall.
  */
 function waitForPresentedFrame(
   video: HTMLVideoElement,
+  targetTime: number,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -249,7 +266,18 @@ function waitForPresentedFrame(
       reject(new Error(FRAME_ERRORS.timeout));
     }, timeoutMs);
     if (requestFrame !== null) {
-      frameHandle = requestFrame(() => onPresented());
+      const onFrame = (_now: number, metadata: VideoFrameCallbackMetadata): void => {
+        const reachedTarget =
+          Number.isFinite(metadata.mediaTime) &&
+          Math.abs(metadata.mediaTime - targetTime) <= PRESENTED_FRAME_TOLERANCE_S;
+        if (reachedTarget) {
+          onPresented();
+          return;
+        }
+        if (frameHandle !== null && cancelFrame !== null) cancelFrame(frameHandle);
+        frameHandle = requestFrame(onFrame);
+      };
+      frameHandle = requestFrame(onFrame);
       return;
     }
     const onTick = (): void => {
@@ -264,19 +292,24 @@ function waitForPresentedFrame(
   });
 }
 
-/** Draws the current video frame onto a canvas of the video's natural size. */
+/**
+ * Draws the current video frame onto a canvas capped at `MAX_CAPTURE_SIZE_PX`
+ * on the long side, so a 4K source is downscaled before it is encoded instead
+ * of kept as a 33 MB canvas and a multi-megabyte data URL in state.
+ */
 function drawFrame(video: HTMLVideoElement, canvasFactory: FrameCanvasFactory): string {
   const width = video.videoWidth;
   const height = video.videoHeight;
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
     throw new Error(FRAME_ERRORS.noSize);
   }
+  const scale = Math.min(1, MAX_CAPTURE_SIZE_PX / Math.max(width, height));
   const canvas = canvasFactory();
-  canvas.width = width;
-  canvas.height = height;
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
   const ctx = canvas.getContext('2d');
   if (ctx === null) throw new Error(FRAME_ERRORS.captureFailed);
-  ctx.drawImage(video, 0, 0);
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
   const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
   if (typeof dataUrl !== 'string' || !dataUrl.startsWith(DATA_URL_PREFIX)) {
     throw new Error(FRAME_ERRORS.captureFailed);
@@ -321,7 +354,7 @@ export async function captureVideoFrame(
   try {
     await seekVideo(video, time, timeoutMs, options.signal);
     await waitForFrameData(video, timeoutMs, options.signal);
-    await waitForPresentedFrame(video, timeoutMs, options.signal);
+    await waitForPresentedFrame(video, time, timeoutMs, options.signal);
     if (options.signal?.aborted) {
       return { ok: false, aborted: true, error: null };
     }
