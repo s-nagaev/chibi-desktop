@@ -2,9 +2,11 @@
   /**
    * One chat bubble (mockup `.msg`): markdown output for both roles (tables,
    * highlighted code, sanitised HTML), streaming caret, generating pill and
-   * inline terminal-error strip (`code: "cancelled"` renders as a clean
-   * "Cancelled", per design-doc §3.2). User input is untrusted just like model
-   * output, so it goes through the same sanitising pipeline. User text keeps
+   * inline terminal strip (`code: "cancelled"` renders as a clean
+   * "Cancelled" and `code: "superseded"` as "Interrupted by a newer prompt",
+   * both muted notices, per design-doc §3.2). User input is untrusted just
+   * like model output, so it goes through the same sanitising pipeline. User
+   * text keeps
    * its own line breaks through `renderUserMarkdown` (a single newline becomes a
    * `<br>`): the user bubble hugs its text instead of re-spacing it with
    * `white-space: pre-wrap`.
@@ -213,13 +215,19 @@
   {/if}
 
   {#if message.error}
-    <div class="msg-error" data-testid="msg-error" role="alert">
-      {#if message.error.code === 'cancelled'}
-        Cancelled
-      {:else}
+    <!-- Cancelled and superseded turns are not failures: both render as a
+         muted notice so a replaced turn never reads as an error. Real errors
+         keep the red alert strip with the raw code. The test id stays
+         `msg-error` for either kind. -->
+    {#if message.error.code === 'cancelled' || message.error.code === 'superseded'}
+      <div class="msg-notice" data-testid="msg-error" role="status">
+        {message.error.code === 'cancelled' ? 'Cancelled' : 'Interrupted by a newer prompt'}
+      </div>
+    {:else}
+      <div class="msg-error" data-testid="msg-error" role="alert">
         <b>{message.error.code}</b>: {message.error.message}
-      {/if}
-    </div>
+      </div>
+    {/if}
   {/if}
 
   {#if message.lost}
@@ -361,6 +369,19 @@
     border-radius: var(--r-md);
     background: var(--danger-bg);
     color: var(--text-primary);
+    font-size: var(--fs-sm);
+  }
+
+  /* Muted notice for the non-failure terminal states (cancelled, superseded):
+     the same slot as .msg-error without the red, so a replaced turn does not
+     read as an error. */
+  .msg-notice {
+    margin-top: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--bg-panel);
+    color: var(--text-muted);
     font-size: var(--fs-sm);
   }
 
