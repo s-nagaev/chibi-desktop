@@ -86,6 +86,11 @@ deterministic: three entries, exactly one of them ``active``.
 ``--without-models-capability``  withhold ``capabilities.models`` from the
                          ready frame, so the capability gate (client side) is
                          provable against a backend that lacks the feature
+``--models-listing-fails``  answer every ``models`` request with a request-scoped
+                         ``error`` frame (``request_failed``, carrying the
+                         request's own ``request_id``), mirroring the real
+                         backend's total-listing-outage answer, so a client's
+                         error correlation can be proven against the wire
 ``--result-delay`` seconds between a request's status running and its result
 
 ``--with-global-error``  one ``error`` frame with ``request_id: null``
@@ -459,6 +464,13 @@ def main() -> int:
         "client's capability gate (no `models` frame on the wire) is "
         "exercised against a backend that lacks the feature",
     )
+    parser.add_argument(
+        "--models-listing-fails",
+        action="store_true",
+        help="answer every `models` request with a request-scoped error "
+        "frame (request_failed, carrying the request's own request_id), "
+        "mirroring the real backend's total listing outage",
+    )
     args = parser.parse_args()
     if args.usage_windowless:
         args.with_usage = True
@@ -655,6 +667,19 @@ def main() -> int:
                     "request_id": None,
                     "code": "malformed_request",
                     "message": "Missing required request_id.",
+                }
+            )
+            return
+        if args.models_listing_fails:
+            # A total listing outage: the real backend answers the request's
+            # own request_id with a request_failed error frame (see
+            # `_emit_models_result` in chibi/interfaces/stdio_runner.py).
+            emit(
+                {
+                    "type": "error",
+                    "request_id": request_id,
+                    "code": "request_failed",
+                    "message": "The model listing is not available right now.",
                 }
             )
             return

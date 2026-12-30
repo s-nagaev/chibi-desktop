@@ -35,9 +35,13 @@
 //!   warnings surface in the UI (`backend://backend_error` in the shell).
 //! * **Structured model catalog (model selector)**: [`RequestPipeline`]
 //!   carries the `models` request frame (`models_result` answer) on a
-//!   dedicated broadcast ([`RequestPipeline::subscribe_models`]), which never
-//!   touches a request lifecycle: the frame answers the standalone `models`
-//!   request, which registers no correlation entry. The capability the ready
+//!   dedicated broadcast ([`RequestPipeline::subscribe_models`]) and resolves
+//!   the awaiting caller through its own correlation table
+//!   ([`RequestPipeline::request_models`] returns the answer receiver). That
+//!   table is kept apart from the chat-request one: the catalog frame is not
+//!   terminal for any chat request, yet an `error` frame carrying the models
+//!   `request_id` MUST resolve the models wait with the backend's real error
+//!   instead of leaving it to die on its deadline. The capability the ready
 //!   frame advertised is queryable through
 //!   [`RequestPipeline::models_capability`] so callers never put a `models`
 //!   frame on the wire unconditionally (an unadvertised message type is
@@ -211,10 +215,9 @@ pub struct ShowFileUpdate {
 }
 
 /// Answer to one `models` request, delivered from a `models_result` frame.
-/// Request-scoped by correlation only: the models request registers NO
-/// pending entry (nothing about it is terminal for a chat request), so the
-/// frame can never resolve or consume a request's final-outcome receiver:
-/// the `request_id` is what ties the answer to the caller that asked.
+/// Correlated by `request_id` in a table of its own (never the chat-request
+/// one): the catalog frame is not terminal for any chat request, yet the
+/// caller that asked MUST hear about an `error` frame carrying its id too.
 /// `models` is the structured catalog the backend also renders for the bare
 /// `/model` command, `default` the account-level fallback (`None` when no
 /// chat provider is configured).
@@ -224,6 +227,12 @@ pub struct ModelsResultUpdate {
     pub models: Vec<ModelEntry>,
     pub default: Option<DefaultModel>,
 }
+
+/// Outcome of one `models` request delivered through its dedicated oneshot
+/// ([`RequestPipeline::request_models`]): the structured catalog, or the
+/// backend's own error frame (`request_failed` when the listing is down),
+/// or [`BackendError::Broken`] when the pipe died mid-wait.
+pub type ModelsOutcome = Result<ModelsResultUpdate, BackendError>;
 
 /// Live-push media attachment delivered from an `attachment` frame
 /// (opt-in via `capabilities.media` at handshake). The full wire body is
@@ -388,12 +397,15 @@ enum Command {
         thread_id: i64,
         reply: oneshot::Sender<Result<(), BackendError>>,
     },
-    /// Fire-and-forget `models`: ask the backend for its structured model
-    /// catalog. The answer (`models_result`) arrives on the models broadcast,
-    /// correlated by `request_id`; never as this call's return value.
+    /// `models`: ask the backend for its structured model catalog. The
+    /// answer (`models_result`, or an `error` frame carrying the same
+    /// `request_id`) resolves the caller's own final-outcome receiver
+    /// ([`RequestPipeline::request_models`]); the catalog also fans out on
+    /// the models broadcast for the UI event.
     Models {
         request_id: String,
         thread_id: Option<i64>,
+        result_tx: oneshot::Sender<ModelsOutcome>,
         reply: oneshot::Sender<Result<(), BackendError>>,
     },
     /// Fire-and-forget `get_attachments`: ask the backend for one thread's
@@ -442,6 +454,12 @@ struct ActorState {
     reaper: Option<ReapHandle>,
     /// Correlation table: request_id → sender half of the final-outcome pair.
     pending: HashMap<String, oneshot::Sender<PipelineResult>>,
+    /// Correlation table for `models` requests: request_id → sender half of
+    /// the catalog outcome. Kept apart from `pending` so a catalog frame can
+    /// never resolve or consume a chat request's final-outcome receiver, yet
+    /// an `error` frame carrying the models `request_id` still reaches the
+    /// caller that asked instead of being dropped on the floor.
+    models_pending: HashMap<String, oneshot::Sender<ModelsOutcome>>,
     broken_reason: Option<String>,
 }
 
@@ -483,9 +501,14 @@ impl ActorState {
 
     /// Mark the pipeline broken and fail every pending request with
     /// [`BackendError::Broken`] (best-effort). The actor keeps running so
-    /// [`Command::Reconnect`] / [`Command::Shutdown`] stay serviceable.
+    /// [`Command::Reconnect`] / [`Command::Shutdown`] stay serviceable. A
+    /// `models` wait in flight is failed the same way: it hangs otherwise
+    /// until its caller-side deadline.
     fn broken_pipe(&mut self, reason: String) {
         for (_, tx) in self.pending.drain() {
+            let _ = tx.send(Err(BackendError::Broken(reason.clone())));
+        }
+        for (_, tx) in self.models_pending.drain() {
             let _ = tx.send(Err(BackendError::Broken(reason.clone())));
         }
         self.broken_reason = Some(reason);
@@ -824,9 +847,12 @@ impl RequestPipeline {
     }
 
     /// Ask the backend for its structured model catalog (the `models` frame
-    /// answered by one `models_result`). Fire-and-forget at the protocol
-    /// level: the answer arrives on [`RequestPipeline::subscribe_models`],
-    /// correlated by `request_id`, never as this call's return value.
+    /// answered by one `models_result`, or by an `error` frame carrying the
+    /// same `request_id`). Returns the dedicated outcome receiver for THIS
+    /// request: a correlated answer resolves it once, `error` frames included,
+    /// so the caller never learns about a backend refusal only when its own
+    /// deadline expires. The same catalog also fans out on
+    /// [`RequestPipeline::subscribe_models`] for the UI event.
     ///
     /// The caller MUST gate on [`RequestPipeline::models_capability`] first:
     /// the backend rejects message types it never advertised with an error
@@ -837,17 +863,22 @@ impl RequestPipeline {
         &self,
         request_id: impl Into<String>,
         thread_id: Option<i64>,
-    ) -> Result<(), BackendError> {
+    ) -> Result<oneshot::Receiver<ModelsOutcome>, BackendError> {
+        let (result_tx, result_rx) = oneshot::channel();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::Models {
                 request_id: request_id.into(),
                 thread_id,
+                result_tx,
                 reply: reply_tx,
             })
             .await
             .map_err(|_| actor_gone())?;
-        reply_rx.await.map_err(|_| actor_gone())?
+        reply_rx
+            .await
+            .map_err(|_| actor_gone())?
+            .map(|()| result_rx)
     }
 
     /// Ask the backend for one thread's persisted attachment history (the
@@ -1109,6 +1140,7 @@ async fn actor_loop(
         stdin: initial_parts.0,
         reaper: Some(initial_parts.2),
         pending: HashMap::new(),
+        models_pending: HashMap::new(),
         broken_reason: None,
     };
 
@@ -1138,9 +1170,11 @@ async fn actor_loop(
                     Command::Models {
                         request_id,
                         thread_id,
+                        result_tx,
                         reply,
                     } => {
-                        let res = handle_models(&mut state, request_id, thread_id).await;
+                        let res =
+                            handle_models(&mut state, request_id, thread_id, result_tx).await;
                         let _ = reply.send(res);
                     }
                     Command::GetAttachments {
@@ -1288,26 +1322,48 @@ async fn handle_get_cwd(state: &mut ActorState, thread_id: i64) -> Result<(), Ba
     state.send_frame(&ClientMessage::GetCwd { thread_id }).await
 }
 
-/// `Command::Models`: put a `models` frame on the wire. Fire-and-forget at
-/// the protocol level: the backend answers with a `models_result` frame that
-/// fans out on the models broadcast and is correlated there by
-/// `request_id`, so no pending entry is registered (a backend without the
-/// capability answers a global `unknown_message` error, which is exactly why
-/// callers gate on [`RequestPipeline::models_capability`] first).
+/// `Command::Models`: put a `models` frame on the wire and register its
+/// correlation entry in `models_pending` (never the chat-request `pending`
+/// table). The backend answers with either a `models_result` frame or an
+/// `error` frame carrying the same `request_id`; both resolve the caller's
+/// outcome receiver, and the catalog additionally fans out on the models
+/// broadcast for the UI event. A backend without the capability answers a
+/// global `unknown_message` error, which is exactly why callers gate on
+/// [`RequestPipeline::models_capability`] first.
 async fn handle_models(
     state: &mut ActorState,
     request_id: String,
     thread_id: Option<i64>,
+    result_tx: oneshot::Sender<ModelsOutcome>,
 ) -> Result<(), BackendError> {
     if let Some(reason) = &state.broken_reason {
-        return Err(BackendError::Broken(reason.clone()));
+        let broken = BackendError::Broken(reason.clone());
+        let _ = result_tx.send(Err(BackendError::Broken(reason.clone())));
+        return Err(broken);
     }
-    state
+    if state.models_pending.contains_key(&request_id) {
+        let message = format!("duplicate request id: {request_id}");
+        let _ = result_tx.send(Err(BackendError::Broken(message.clone())));
+        return Err(BackendError::Broken(message));
+    }
+    match state
         .send_frame(&ClientMessage::Models {
-            request_id,
+            request_id: request_id.clone(),
             thread_id,
         })
         .await
+    {
+        Ok(()) => {
+            state.models_pending.insert(request_id, result_tx);
+            Ok(())
+        }
+        Err(err) => {
+            // The pipe broke mid-write: resolve the caller's receiver with
+            // the same broken-pipe verdict `send_frame` just latched.
+            let _ = result_tx.send(Err(BackendError::Broken(err.to_string())));
+            Err(err)
+        }
+    }
 }
 
 /// `Command::GetAttachments`: put a `get_attachments` frame on the wire.
@@ -1682,20 +1738,24 @@ async fn dispatch_frame(
                 text,
             });
         }
-        // Structured model catalog: fan out to the models channel and leave
-        // every pending entry untouched: the frame answers a standalone
-        // `models` request (which registers no correlation entry), never a
-        // chat request, so it must never resolve anyone's lifecycle.
+        // Structured model catalog: fan out to the models channel and
+        // resolve the waiting `models` caller through its own correlation
+        // table. The chat-request `pending` table is never touched: the
+        // catalog frame is not terminal for any chat request.
         ServerMessage::ModelsResult {
             request_id,
             models,
             default,
         } => {
-            let _ = models_tx.send(ModelsResultUpdate {
-                request_id,
+            let update = ModelsResultUpdate {
+                request_id: request_id.clone(),
                 models,
                 default,
-            });
+            };
+            if let Some(tx) = state.models_pending.remove(&request_id) {
+                let _ = tx.send(Ok(update.clone()));
+            }
+            let _ = models_tx.send(update);
         }
         // Live-push media attachment: fan out to the attachment channel and
         // leave every pending entry untouched; the frame is NON-terminal
@@ -1745,6 +1805,15 @@ async fn dispatch_frame(
             ..
         } => {
             if let Some(tx) = state.pending.remove(&id) {
+                let _ = tx.send(Err(BackendError::RequestFailed {
+                    request_id: Some(id),
+                    code,
+                    message,
+                }));
+            } else if let Some(tx) = state.models_pending.remove(&id) {
+                // A `models` request the backend refused (e.g. `request_failed`
+                // on a listing outage): resolve the caller's wait with the
+                // real error instead of letting it time out.
                 let _ = tx.send(Err(BackendError::RequestFailed {
                     request_id: Some(id),
                     code,
@@ -2262,6 +2331,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("r1".to_owned(), result_tx);
@@ -2333,6 +2403,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("r1".to_owned(), result_tx);
@@ -2441,6 +2512,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
 
@@ -2494,6 +2566,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("r1".to_owned(), result_tx);
@@ -2565,6 +2638,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("r1".to_owned(), result_tx);
@@ -2631,6 +2705,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("r1".to_owned(), result_tx);
@@ -2700,6 +2775,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("r1".to_owned(), result_tx);
@@ -2803,6 +2879,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("r1".to_owned(), result_tx);
@@ -2871,6 +2948,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("r1".to_owned(), result_tx);
@@ -2961,9 +3039,9 @@ mod tests {
     }
 
     /// Non-terminal lifecycle: a `models_result` frame fans out to the models
-    /// channel and must NEVER resolve a pending request's final-outcome
-    /// receiver: it answers a standalone `models` request, which registers no
-    /// correlation entry at all.
+    /// channel and never resolves a chat request's pending final-outcome
+    /// receiver: the catalog answers the standalone `models` request, whose
+    /// correlation entry lives in its own table.
     #[tokio::test]
     async fn models_result_dispatch_never_resolves_pending() {
         let (status_tx, _status_rx) = broadcast::channel(4);
@@ -2983,6 +3061,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("r1".to_owned(), result_tx);
@@ -3055,6 +3134,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("m1".to_owned(), result_tx);
@@ -3091,6 +3171,142 @@ mod tests {
         assert_eq!(update.default, None, "a null default parses as absent");
     }
 
+    /// A `models` request whose backend answers with an `error` frame (a
+    /// listing outage, say) resolves its own wait with the real error
+    /// instead of being dropped until the caller's deadline. The chat-request
+    /// `pending` table stays untouched: the error belongs to the models
+    /// correlation entry, not to a chat request.
+    #[tokio::test]
+    async fn models_error_frame_resolves_the_models_wait() {
+        let (status_tx, _status_rx) = broadcast::channel(4);
+        let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
+        let (background_tx, _background_rx) = broadcast::channel(4);
+        let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
+        let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, _models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
+        let (global_tx, _global_rx) = broadcast::channel(4);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        let (models_tx_out, mut models_rx_out) = oneshot::channel::<ModelsOutcome>();
+        let mut state = ActorState {
+            stdin: None,
+            reaper: None,
+            pending: HashMap::new(),
+            models_pending: HashMap::new(),
+            broken_reason: None,
+        };
+        state.pending.insert("r1".to_owned(), result_tx);
+        state.models_pending.insert("m1".to_owned(), models_tx_out);
+
+        let frame: ServerMessage = serde_json::from_str(
+            r#"{"type":"error","request_id":"m1","code":"request_failed","message":"The model listing is not available right now."}"#,
+        )
+        .expect("error frame parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &show_file_tx,
+            &delta_tx,
+            &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
+            &global_tx,
+            frame,
+        )
+        .await;
+
+        assert!(
+            state.models_pending.is_empty(),
+            "the models error frame must consume the models correlation entry"
+        );
+        assert!(
+            state.pending.contains_key("r1"),
+            "a models error frame is not a chat request's terminal frame"
+        );
+        assert!(result_rx.try_recv().is_err());
+        match models_rx_out.try_recv().expect("the models wait resolved") {
+            Err(BackendError::RequestFailed { code, message, .. }) => {
+                assert_eq!(code, ErrorCode::RequestFailed);
+                assert!(
+                    message.contains("model listing is not available"),
+                    "the backend's own message travels, got {message}"
+                );
+            }
+            other => panic!("expected the backend's real error, got {other:?}"),
+        }
+    }
+
+    /// A `models_result` frame resolves the waiting `models` caller with the
+    /// catalog through its own correlation entry, and fans the same catalog
+    /// out on the broadcast (the UI event path).
+    #[tokio::test]
+    async fn models_result_frame_resolves_the_models_wait_and_fans_out() {
+        let (status_tx, _status_rx) = broadcast::channel(4);
+        let (agent_tx, _agent_rx) = broadcast::channel(4);
+        let (tool_tx, _tool_rx) = broadcast::channel(4);
+        let (background_tx, _background_rx) = broadcast::channel(4);
+        let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+        let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+        let (show_file_tx, _show_file_rx) = broadcast::channel(4);
+        let (delta_tx, _delta_rx) = broadcast::channel(4);
+        let (models_tx, mut models_rx) = broadcast::channel(4);
+        let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+        let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
+        let (global_tx, _global_rx) = broadcast::channel(4);
+        let (models_tx_out, mut models_rx_out) = oneshot::channel::<ModelsOutcome>();
+        let mut state = ActorState {
+            stdin: None,
+            reaper: None,
+            pending: HashMap::new(),
+            models_pending: HashMap::new(),
+            broken_reason: None,
+        };
+        state.models_pending.insert("m1".to_owned(), models_tx_out);
+
+        let frame: ServerMessage = serde_json::from_str(
+            r#"{"type":"models_result","request_id":"m1","models":[{"name":"gpt-example","provider":"openai","display_name":"GPT Example","active":true,"image_generation":false}],"default":{"provider":"openai","model":"gpt-example"}}"#,
+        )
+        .expect("models_result frame parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &show_file_tx,
+            &delta_tx,
+            &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
+            &global_tx,
+            frame,
+        )
+        .await;
+
+        assert!(state.models_pending.is_empty());
+        match models_rx_out.try_recv().expect("the models wait resolved") {
+            Ok(update) => {
+                assert_eq!(update.request_id, "m1");
+                assert_eq!(update.models.len(), 1);
+                assert_eq!(update.models[0].name, "gpt-example");
+            }
+            Err(err) => panic!("expected the catalog, got {err:?}"),
+        }
+        let broadcast = models_rx.try_recv().expect("catalog fanned out");
+        assert_eq!(broadcast.request_id, "m1");
+    }
+
     // -----------------------------------------------------------------------
     // Opt-in per-request hard deadline (design-doc section 9.1)
 
@@ -3121,6 +3337,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("r1".to_owned(), result_tx);
@@ -3207,6 +3424,7 @@ mod tests {
             stdin: None,
             reaper: None,
             pending: HashMap::new(),
+            models_pending: HashMap::new(),
             broken_reason: None,
         };
         state.pending.insert("ga1".to_owned(), result_tx);

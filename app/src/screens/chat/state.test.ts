@@ -1325,6 +1325,44 @@ describe('Model catalog (capability-gated)', () => {
     expect(state.models.map((m) => m.name)).toEqual(['deepseek-v4.1-flash']);
     expect(state.modelsFetching).toBe(false);
   });
+
+  it('keeps the previous catalog when a refresh fails transiently', async () => {
+    const state = seededState({ models: true });
+    mock().respond('list_models', CATALOG);
+    await state.refreshModels();
+    expect(state.models.map((m) => m.name)).toEqual(['glm-5.3-flash', 'deepseek-v4.1-flash']);
+
+    // A transient failure (a busy backend, a timeout, a backend error frame)
+    // surfaces as a rejected invoke: the prior catalog must stay usable
+    // instead of wiping the picker to empty.
+    mock().respond('list_models', new Error('timed out after 5000 ms waiting for the models answer'));
+    await state.refreshModels();
+
+    expect(state.models.map((m) => m.name)).toEqual(['glm-5.3-flash', 'deepseek-v4.1-flash']);
+    expect(state.modelsLoaded).toBe(true);
+    expect(state.modelsFetching).toBe(false);
+  });
+
+  it('keeps the previous catalog when the handshake info is momentarily unavailable', async () => {
+    const state = seededState({ models: true });
+    mock().respond('list_models', CATALOG);
+    await state.refreshModels();
+    expect(state.models).toHaveLength(2);
+
+    // No ready info right now (not connected yet, mid-reconnect): this is a
+    // transient state, so the catalog is kept, not cleared.
+    mock().respond('get_ready_info', null);
+    await state.refreshModels();
+    expect(state.models.map((m) => m.name)).toEqual(['glm-5.3-flash', 'deepseek-v4.1-flash']);
+    expect(state.modelsLoaded).toBe(true);
+
+    // A later handshake that explicitly reports the capability as
+    // unadvertised is the only signal that clears the list.
+    mock().respond('get_ready_info', { protocolVersion: 1, commands: [], models: false });
+    await state.refreshModels();
+    expect(state.models).toEqual([]);
+    expect(state.modelsLoaded).toBe(true);
+  });
 });
 
 describe('Model selection on the wire', () => {

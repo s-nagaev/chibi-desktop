@@ -472,9 +472,9 @@ async fn models_capability_and_catalog_request_round_trip() {
         "the fake backend advertises capabilities.models"
     );
 
-    // Subscribe BEFORE asking (the answer is a broadcast).
+    // Subscribe BEFORE asking (the answer also fans out as a broadcast).
     let mut sub = pipeline.subscribe_models();
-    tokio::time::timeout(
+    let outcome_rx = tokio::time::timeout(
         TIMEOUT,
         pipeline.request_models("01MODELSREQ00001", Some(4)),
     )
@@ -482,15 +482,23 @@ async fn models_capability_and_catalog_request_round_trip() {
     .expect("request_models within timeout")
     .expect("models frame accepted");
 
-    let update = loop {
-        let update = tokio::time::timeout(TIMEOUT, sub.recv())
-            .await
-            .expect("catalog within timeout")
-            .expect("models channel alive");
-        if update.request_id == "01MODELSREQ00001" {
-            break update;
-        }
-    };
+    // The correlated outcome resolves the caller's own wait with the catalog.
+    let update = tokio::time::timeout(TIMEOUT, outcome_rx)
+        .await
+        .expect("catalog outcome within timeout")
+        .expect("models outcome channel alive")
+        .expect("models request succeeds");
+    assert_eq!(update.request_id, "01MODELSREQ00001");
+
+    // The same catalog fans out on the models broadcast.
+    let broadcast = tokio::time::timeout(TIMEOUT, sub.recv())
+        .await
+        .expect("catalog fan-out within timeout")
+        .expect("models channel alive");
+    assert_eq!(broadcast.request_id, "01MODELSREQ00001");
+    assert_eq!(broadcast.models.len(), 3);
+    assert_eq!(broadcast.models[0].name, "gpt-example");
+
     assert_eq!(
         update.models.len(),
         3,

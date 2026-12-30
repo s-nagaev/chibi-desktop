@@ -1061,6 +1061,65 @@ async fn live_list_models_is_refused_when_the_capability_is_missing() {
     live.teardown().await;
 }
 
+/// A models listing outage (the backend answers the `models` request with an
+/// `error` frame carrying its own `request_id`) surfaces as the real error
+/// promptly instead of hanging until the 5 s models deadline: the pipeline
+/// resolves the waiting caller on the error frame, so `list_models` reports
+/// the backend's message and the connection stays up.
+#[tokio::test]
+async fn live_list_models_surfaces_a_backend_error_frame_instead_of_timing_out() {
+    let _serial = SERIAL.lock().await;
+    let live = Live::launch(
+        "models-error",
+        &["--models-listing-fails"],
+        BridgeConfig::DEFAULT_STALL_TIMEOUT,
+    )
+    .await;
+    live.ready().await;
+
+    let ready = live.bridge.ready_info().expect("ready info cached");
+    assert!(
+        ready.models,
+        "the backend still advertises the capability; only the listing is down"
+    );
+
+    let started = std::time::Instant::now();
+    let err = live
+        .bridge
+        .list_models(Some("11111111-2222-4333-8444-999999999999"))
+        .await
+        .expect_err("a listing outage must be reported, not hidden");
+    assert!(
+        err.contains("model listing is not available"),
+        "the backend's own error message travels, got {err}"
+    );
+    // The real error frame resolves the wait immediately: the fixed 5 s
+    // models deadline is not what ended the command.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the error frame must resolve the wait before the 5 s deadline, took {:?}",
+        started.elapsed()
+    );
+
+    // The listing outage is a failure, not a poison pill: the connection
+    // stays up and the session keeps serving requests.
+    assert_eq!(live.bridge.connection_state().state, connection::CONNECTED);
+    let thread_id = "44444444-5555-4666-8777-888888888888";
+    live.bridge
+        .send_request(spec(thread_id, "still works"))
+        .await
+        .expect("requests are unaffected by a listing outage");
+    wait_for_matching(
+        &live.sink,
+        EVENT_RESULT,
+        |p| p["threadId"] == json!(thread_id),
+        TIMEOUT,
+    )
+    .await;
+
+    live.teardown().await;
+}
+
 /// The selected model travels from the bridge spec into the request frame: the
 /// fake backend names the model it received on the result frame, so a green
 /// assertion proves the whole path (spec → RequestArgs → wire → answer label).
