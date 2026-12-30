@@ -550,7 +550,6 @@ struct Activity {
 /// The request/thread correlation state shared by the actor, the session
 /// pumps and the stall ticker. Every lock is held only for one map
 /// operation, so pumps can never block the actor.
-#[derive(Default)]
 struct Tables {
     /// request_id → thread UUID (filled at submit time, section 3.1).
     threads: Mutex<HashMap<String, String>>,
@@ -559,9 +558,43 @@ struct Tables {
     wire: Mutex<HashMap<i64, String>>,
     /// request_id → stall-tracker entry; presence means in-flight.
     activity: Mutex<HashMap<String, Activity>>,
+    /// The actor's connection snapshot. The pumps read it to report the real
+    /// current state when a stale stalled advisory clears: the bridge never
+    /// hardcodes `connected` into a clearing event.
+    public: Arc<RwLock<PublicState>>,
+}
+
+impl Default for Tables {
+    /// Tables with a private snapshot in the initial `connecting` state:
+    /// what the pump unit tests need, since they never run the connection
+    /// state machine.
+    fn default() -> Self {
+        Self::new(Arc::new(RwLock::new(PublicState {
+            connection: ConnectionState {
+                state: connection::CONNECTING.to_owned(),
+                detail: None,
+                mock: false,
+            },
+            ready: None,
+        })))
+    }
 }
 
 impl Tables {
+    fn new(public: Arc<RwLock<PublicState>>) -> Self {
+        Self {
+            threads: Mutex::new(HashMap::new()),
+            wire: Mutex::new(HashMap::new()),
+            activity: Mutex::new(HashMap::new()),
+            public,
+        }
+    }
+
+    /// The connection state the actor last published.
+    fn connection_snapshot(&self) -> ConnectionState {
+        self.public.read().unwrap().connection.clone()
+    }
+
     fn register(&self, request_id: &str, thread_id: &str) {
         let wire = wire_thread_id(thread_id);
         self.threads
@@ -578,9 +611,15 @@ impl Tables {
         );
     }
 
-    /// Forget a request entirely (send failure, terminal reached).
-    fn finish_request(&self, request_id: &str) {
-        self.activity.lock().unwrap().remove(request_id);
+    /// Forget a request entirely (send failure, terminal reached). Returns
+    /// `true` when the request was still under a stalled advisory, so the
+    /// caller can clear it in the UI.
+    fn finish_request(&self, request_id: &str) -> bool {
+        self.activity
+            .lock()
+            .unwrap()
+            .remove(request_id)
+            .is_some_and(|entry| entry.stalled)
     }
 
     /// Drop the thread mapping too (used when a send never reached the wire).
@@ -589,13 +628,15 @@ impl Tables {
         self.threads.lock().unwrap().remove(request_id);
     }
 
-    /// A status/delta/agent_event frame arrived: refresh the stall clock and
-    /// clear a previously-emitted stalled advisory.
-    fn note_activity(&self, request_id: &str) {
-        if let Some(entry) = self.activity.lock().unwrap().get_mut(request_id) {
-            entry.last_activity = Instant::now();
-            entry.stalled = false;
-        }
+    /// A status/delta/agent_event frame arrived: refresh the stall clock.
+    /// Returns `true` when this clears a previously-emitted stalled advisory.
+    fn note_activity(&self, request_id: &str) -> bool {
+        let mut guard = self.activity.lock().unwrap();
+        let Some(entry) = guard.get_mut(request_id) else {
+            return false;
+        };
+        entry.last_activity = Instant::now();
+        std::mem::replace(&mut entry.stalled, false)
     }
 
     fn thread_of(&self, request_id: &str) -> Option<String> {
@@ -612,6 +653,30 @@ impl Tables {
         self.threads.lock().unwrap().clear();
         self.wire.lock().unwrap().clear();
         self.activity.lock().unwrap().clear();
+    }
+}
+
+/// End a stalled advisory in the UI: the connection store is last-event-wins,
+/// so without this event the status pill would keep showing `stalled` forever
+/// after the request resumed or ended. The event carries the connection state
+/// the actor last published, never a hardcoded `connected`: a request waking
+/// up on a dead connection must report the dead connection.
+fn clear_stalled_advisory(sink: &dyn EventSink, tables: &Tables) {
+    let snapshot = tables.connection_snapshot();
+    sink.emit(
+        EVENT_CONNECTION,
+        no_nulls(json!({
+            "state": snapshot.state,
+            "detail": snapshot.detail,
+        })),
+    );
+}
+
+/// Retire an in-flight request; if it was under a stalled advisory, clear it
+/// in the UI with the real connection state.
+fn end_request(sink: &dyn EventSink, tables: &Tables, request_id: &str) {
+    if tables.finish_request(request_id) {
+        clear_stalled_advisory(sink, tables);
     }
 }
 
@@ -813,7 +878,7 @@ impl Bridge {
             },
             ready: None,
         }));
-        let tables = Arc::new(Tables::default());
+        let tables = Arc::new(Tables::new(Arc::clone(&state)));
         tokio::spawn(run_actor(Actor {
             mode: config.mode,
             stall_timeout: config.stall_timeout,
@@ -1376,7 +1441,7 @@ impl Actor {
                     let thread = self.tables.thread_of(&request_id);
                     if let Some(thread) = thread {
                         session.cancelled.lock().unwrap().insert(request_id.clone());
-                        self.tables.finish_request(&request_id);
+                        end_request(self.sink.as_ref(), &self.tables, &request_id);
                         self.sink.emit(
                             EVENT_ERROR,
                             json!({
@@ -1747,7 +1812,9 @@ fn status_pump(
             match rx.recv().await {
                 Ok(update) => {
                     let request_id = update.request_id.0.clone();
-                    tables.note_activity(&request_id);
+                    if tables.note_activity(&request_id) {
+                        clear_stalled_advisory(sink.as_ref(), &tables);
+                    }
                     let Some(thread_id) = tables.thread_of(&request_id) else {
                         chibi_client::diag::append_client_event(format!(
                             "status for unroutable request {request_id} dropped"
@@ -1781,7 +1848,9 @@ fn delta_pump(
         loop {
             match rx.recv().await {
                 Ok(update) => {
-                    tables.note_activity(&update.request_id);
+                    if tables.note_activity(&update.request_id) {
+                        clear_stalled_advisory(sink.as_ref(), &tables);
+                    }
                     let Some(thread_id) = tables
                         .thread_by_wire(update.thread_id)
                         .or_else(|| tables.thread_of(&update.request_id))
@@ -1821,7 +1890,9 @@ fn agent_pump(
         loop {
             match rx.recv().await {
                 Ok(update) => {
-                    tables.note_activity(&update.request_id);
+                    if tables.note_activity(&update.request_id) {
+                        clear_stalled_advisory(sink.as_ref(), &tables);
+                    }
                     let Some(thread_id) = tables.thread_of(&update.request_id) else {
                         chibi_client::diag::append_client_event(format!(
                             "agent_event for unroutable request {} dropped",
@@ -1865,7 +1936,9 @@ fn tool_pump(
         loop {
             match rx.recv().await {
                 Ok(update) => {
-                    tables.note_activity(&update.request_id);
+                    if tables.note_activity(&update.request_id) {
+                        clear_stalled_advisory(sink.as_ref(), &tables);
+                    }
                     let Some(thread_id) = tables.thread_of(&update.request_id) else {
                         chibi_client::diag::append_client_event(format!(
                             "tool_event for unroutable request {} dropped",
@@ -2074,7 +2147,9 @@ fn attachment_pump(
                 Ok(attachment) => {
                     let thread_id = match &attachment.request_id {
                         Some(request_id) => {
-                            tables.note_activity(request_id);
+                            if tables.note_activity(request_id) {
+                                clear_stalled_advisory(sink.as_ref(), &tables);
+                            }
                             tables.thread_of(request_id)
                         }
                         None => tables.thread_by_wire(attachment.thread_id),
@@ -2199,7 +2274,7 @@ async fn forward_terminal(glue: TerminalGlue) {
         deadline,
     )
     .await;
-    tables.finish_request(&request_id);
+    end_request(sink.as_ref(), &tables, &request_id);
     let payload = match outcome {
         Ok(ServerMessage::Result {
             content,
@@ -2294,7 +2369,9 @@ async fn mock_pump(
     while let Some(event) = rx.recv().await {
         match event {
             BackendEvent::Queued { request_id, .. } => {
-                tables.note_activity(&request_id);
+                if tables.note_activity(&request_id) {
+                    clear_stalled_advisory(sink.as_ref(), &tables);
+                }
                 let Some(thread_id) = tables.thread_of(&request_id) else {
                     continue;
                 };
@@ -2308,7 +2385,9 @@ async fn mock_pump(
                 );
             }
             BackendEvent::Running { request_id, .. } => {
-                tables.note_activity(&request_id);
+                if tables.note_activity(&request_id) {
+                    clear_stalled_advisory(sink.as_ref(), &tables);
+                }
                 let Some(thread_id) = tables.thread_of(&request_id) else {
                     continue;
                 };
@@ -2328,7 +2407,7 @@ async fn mock_pump(
                 thoughts,
                 ..
             } => {
-                tables.finish_request(&request_id);
+                end_request(sink.as_ref(), &tables, &request_id);
                 if cancelled.lock().unwrap().contains(&request_id) {
                     continue;
                 }
@@ -2366,6 +2445,12 @@ async fn mock_pump(
 /// one `backend://connection` stalled advisory naming the request; the
 /// advisory clears on the next activity. Warning only: silence is legal
 /// during long tool calls, so no request is ever auto-cancelled here.
+///
+/// The advisory goes out while the activity lock is still held. Releasing it
+/// first would let a resume slip in between the mark and the emit: the
+/// resume would clear the flag and emit its clearing event, then this emit
+/// would land last and leave the pill on `stalled` for good (the connection
+/// store is last-event-wins).
 async fn stall_ticker(tables: Arc<Tables>, sink: Arc<dyn EventSink>, timeout: Duration) {
     let tick = timeout
         .div_f64(4.0)
@@ -2373,36 +2458,30 @@ async fn stall_ticker(tables: Arc<Tables>, sink: Arc<dyn EventSink>, timeout: Du
     let mut interval = tokio::time::interval(tick);
     loop {
         interval.tick().await;
-        let mut stalled = Vec::new();
-        {
-            let now = Instant::now();
-            let mut guard = tables.activity.lock().unwrap();
-            for (request_id, entry) in guard.iter_mut() {
-                let idle = now.saturating_duration_since(entry.last_activity);
-                if idle >= timeout && !entry.stalled {
-                    entry.stalled = true;
-                    stalled.push((request_id.clone(), idle));
-                }
+        let now = Instant::now();
+        let mut guard = tables.activity.lock().unwrap();
+        for (request_id, entry) in guard.iter_mut() {
+            let idle = now.saturating_duration_since(entry.last_activity);
+            if idle >= timeout && !entry.stalled {
+                entry.stalled = true;
+                let thread_id = tables.thread_of(request_id).unwrap_or_default();
+                // `detail` stays a string for every connection state (a
+                // frontend type may render it verbatim); the machine-readable
+                // bits ride alongside as explicit fields.
+                sink.emit(
+                    EVENT_CONNECTION,
+                    json!({
+                        "state": connection::STALLED,
+                        "detail": format!(
+                            "no output for {:.1}s while the request was running",
+                            idle.as_secs_f64()
+                        ),
+                        "requestId": request_id,
+                        "threadId": thread_id,
+                        "idleSeconds": idle.as_secs_f64(),
+                    }),
+                );
             }
-        }
-        for (request_id, idle) in stalled {
-            let thread_id = tables.thread_of(&request_id).unwrap_or_default();
-            // `detail` stays a string for every connection state (a frontend
-            // type may render it verbatim); the machine-readable bits ride
-            // alongside as explicit fields.
-            sink.emit(
-                EVENT_CONNECTION,
-                json!({
-                    "state": connection::STALLED,
-                    "detail": format!(
-                        "no output for {:.1}s while the request was running",
-                        idle.as_secs_f64()
-                    ),
-                    "requestId": request_id,
-                    "threadId": thread_id,
-                    "idleSeconds": idle.as_secs_f64(),
-                }),
-            );
         }
     }
 }
@@ -3293,6 +3372,129 @@ mod tests {
         assert_eq!(events[1]["threadId"], json!(known));
         assert_eq!(events[1]["kind"], json!("audio"));
         assert_eq!(events[1]["caption"], json!("Made for you"));
+    }
+
+    /// Tables whose published connection snapshot is the given state: the
+    /// clearing events must report THIS, never a hardcoded `connected`.
+    fn tables_in(state: &str, detail: Option<&str>) -> Arc<Tables> {
+        Arc::new(Tables::new(Arc::new(RwLock::new(PublicState {
+            connection: ConnectionState {
+                state: state.to_owned(),
+                detail: detail.map(str::to_owned),
+                mock: false,
+            },
+            ready: None,
+        }))))
+    }
+
+    /// Mark the request as already under a stalled advisory, the way the stall
+    /// ticker leaves it after emitting one.
+    fn mark_stalled(tables: &Tables, request_id: &str) {
+        let mut guard = tables.activity.lock().unwrap();
+        let entry = guard.get_mut(request_id).expect("registered request");
+        entry.stalled = true;
+    }
+
+    /// The connection store is last-event-wins, so a stalled advisory must be
+    /// cleared by a fresh `backend://connection` event once the request talks
+    /// again. The clearing event repeats the real connection snapshot instead
+    /// of a hardcoded `connected`: here the connection is reconnecting, and
+    /// that is exactly what the UI must be told.
+    #[tokio::test]
+    async fn status_pump_clears_the_stalled_advisory_with_the_real_state() {
+        let sink = RecordingSink::new();
+        let tables = tables_in(connection::RECONNECTING, Some("auto-retry 1/2"));
+        let thread = "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071";
+        tables.register("r1", thread);
+        mark_stalled(&tables, "r1");
+
+        let (tx, _rx) = broadcast::channel::<chibi_client::request_pipeline::StatusUpdate>(8);
+        let handle = status_pump(tx.subscribe(), Arc::new(sink.clone()), tables);
+        tx.send(chibi_client::request_pipeline::StatusUpdate {
+            request_id: chibi_client::request_pipeline::StatusRequestId("r1".to_owned()),
+            state: StatusState::Running,
+        })
+        .expect("status is delivered");
+        drop(tx);
+        handle
+            .await
+            .expect("the pump exits when the channel closes");
+
+        let clearing = sink.payloads(EVENT_CONNECTION);
+        assert_eq!(
+            clearing.len(),
+            1,
+            "exactly one clearing event for one advisory: {clearing:?}"
+        );
+        assert_eq!(clearing[0]["state"], json!(connection::RECONNECTING));
+        assert_eq!(clearing[0]["detail"], json!("auto-retry 1/2"));
+        assert_eq!(
+            sink.payloads(EVENT_STATUS).len(),
+            1,
+            "the status frame itself still goes out"
+        );
+    }
+
+    /// A request that never tripped the stall advisory resumes silently: no
+    /// clearing event, the status pill was never told `stalled`.
+    #[tokio::test]
+    async fn status_pump_stays_silent_when_no_advisory_was_emitted() {
+        let sink = RecordingSink::new();
+        let tables = tables_in(connection::CONNECTED, None);
+        tables.register("r1", "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071");
+
+        let (tx, _rx) = broadcast::channel::<chibi_client::request_pipeline::StatusUpdate>(8);
+        let handle = status_pump(tx.subscribe(), Arc::new(sink.clone()), tables);
+        tx.send(chibi_client::request_pipeline::StatusUpdate {
+            request_id: chibi_client::request_pipeline::StatusRequestId("r1".to_owned()),
+            state: StatusState::Running,
+        })
+        .expect("status is delivered");
+        drop(tx);
+        handle
+            .await
+            .expect("the pump exits when the channel closes");
+
+        assert!(
+            sink.payloads(EVENT_CONNECTION).is_empty(),
+            "no advisory was ever emitted, so there is nothing to clear"
+        );
+    }
+
+    /// Retiring a stalled request (its terminal frame arrived) clears the
+    /// advisory too, carrying the real connection snapshot. A request that
+    /// was never stalled retires without any connection event.
+    #[test]
+    fn end_request_clears_the_advisory_only_when_the_request_was_stalled() {
+        let sink = RecordingSink::new();
+        let tables = tables_in(connection::CONNECTED, None);
+        tables.register("r1", "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071");
+        mark_stalled(&tables, "r1");
+
+        end_request(&sink, &tables, "r1");
+        let clearing = sink.payloads(EVENT_CONNECTION);
+        assert_eq!(clearing.len(), 1, "one clearing event: {clearing:?}");
+        assert_eq!(clearing[0]["state"], json!(connection::CONNECTED));
+        assert!(
+            clearing[0].get("detail").is_none(),
+            "a null detail stays off the payload: {:?}",
+            clearing[0]
+        );
+
+        // The retired request is gone from the tracker; a second end is a no-op.
+        end_request(&sink, &tables, "r1");
+        // A never-stalled request retires silently.
+        tables.register("r2", "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6072");
+        end_request(&sink, &tables, "r2");
+        assert_eq!(
+            sink.payloads(EVENT_CONNECTION).len(),
+            1,
+            "only the stalled request produced a clearing event"
+        );
+        assert!(
+            !tables.activity.lock().unwrap().contains_key("r2"),
+            "the tracker entry is retired regardless"
+        );
     }
 
     /// The agent pump forwards the backend's per-instance `id` and omits it
