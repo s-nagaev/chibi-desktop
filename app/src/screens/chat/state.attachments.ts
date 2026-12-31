@@ -6,7 +6,7 @@
  * Stateless by design: the parks, the correlation map and the recovery
  * promise live on the `ChatState` host.
  */
-import type { AttachmentEvent, AttachmentWire } from '../../transport/types';
+import type { AttachmentEvent, AttachmentWire, ChibiTransport } from '../../transport/types';
 import {
   attachmentViewFromWire,
   mergeAttachmentViews,
@@ -22,7 +22,10 @@ import type { ChatMessage, PendingEntry } from './state.types';
 const BACKGROUND_ATTACHMENT_LIMIT = 50;
 
 export class AttachmentRegistry {
-  constructor(private readonly host: ChatStateHost) {}
+  constructor(
+    private readonly host: ChatStateHost,
+    private readonly client: ChibiTransport,
+  ) {}
 
   /** Merge views onto a message through a fresh array (reactivity rules). */
   attachViews(message: ChatMessage, views: readonly AttachmentView[]): void {
@@ -121,7 +124,7 @@ export class AttachmentRegistry {
     if (!this.host.mediaEnabled || threadId === '' || threadId !== this.host.threadId) return;
     let entries: AttachmentWire[];
     try {
-      entries = await this.host.client.invoke('get_attachments', { threadId });
+      entries = await this.client.invoke('get_attachments', { threadId });
     } catch {
       return;
     }

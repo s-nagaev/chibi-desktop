@@ -6,13 +6,17 @@
  * record and the orphan maps live on the `ChatState` host.
  */
 import type { ChatStateHost } from './state.host';
+import type { ChibiTransport } from '../../transport/types';
 import { freshSubagentPanel, type ChatMessage, type PendingEntry } from './state.types';
 
 /** Supersede cap (requests whose late frames can still recover). */
 const SUPERSEDED_LIMIT = 200;
 
 export class TurnRegistry {
-  constructor(private readonly host: ChatStateHost) {}
+  constructor(
+    private readonly host: ChatStateHost,
+    private readonly client: ChibiTransport,
+  ) {}
 
   entry(requestId: string): { entry: PendingEntry; message: ChatMessage } | null {
     const entry = this.host.pending.get(requestId);
@@ -97,7 +101,7 @@ export class TurnRegistry {
       // already finished replies `error{unknown_request}`, which the error
       // path swallows; a still-running one replies `error{cancelled}`, which
       // settles the placeholder below through the late-terminal path.
-      void this.host.client.invoke('cancel_request', { requestId }).catch(() => {});
+      void this.client.invoke('cancel_request', { requestId }).catch(() => {});
       this.settleSuperseded(requestId, entry);
     }
     this.host.syncInFlight();
