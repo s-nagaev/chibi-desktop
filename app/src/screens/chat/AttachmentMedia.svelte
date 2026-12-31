@@ -18,13 +18,16 @@
    * frame (past 0 s) with a store-driven progress bar; real playback happens
    * in the channel or in the lightbox pane.
    */
+
   import { errors } from '../../stores/errors.svelte';
   import { playback } from '../../stores/playback.svelte';
+  import { transport } from '../../transport';
   import type { AttachmentView } from './media';
   import { lightbox } from './lightbox.svelte';
-  import { captureVideoFrame, DEFAULT_FRAME_TIME } from './videoFrame';
-  import { viewfileUrl } from './fileViewers';
   import { resolveAttachmentFilename } from './attachmentNames';
+  import { resolveAssetUri, formatSize, formatTime } from './attachmentMediaCaches';
+  import AttachmentMediaVideo from './AttachmentMediaVideo.svelte';
+  import AttachmentMediaFile from './AttachmentMediaFile.svelte';
 
   let {
     view,
@@ -167,20 +170,6 @@
     }
   }
 
-  function formatSize(bytes: number): string {
-    if (bytes <= 0) return '';
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
-  /** `m:ss` clock label for the media rows. */
-  function formatTime(totalSeconds: number): string {
-    if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '0:00';
-    const total = Math.floor(totalSeconds);
-    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
-  }
-
   const sizeLabel = $derived(formatSize(view.size));
   const broken = $derived(src === undefined || imageBroken);
 
@@ -196,117 +185,6 @@
   const videoFill = $derived(
     active && shownDuration > 0 ? Math.min(100, (shownPosition / shownDuration) * 100) : 0,
   );
-
-  /**
-   * The poster video element only lives while the block is on screen: every
-   * mounted `<video>` registers a WebKit media session, so a media-heavy
-   * thread would otherwise hold dozens of live elements (interrupted as a
-   * storm on window occlusion). Offscreen blocks render a plain black
-   * placeholder instead. Environments without IntersectionObserver (tests)
-   * keep the poster always mounted.
-   */
-  let videoStage = $state<HTMLElement | null>(null);
-  let stageVisible = $state(false);
-
-  $effect(() => {
-    const stage = videoStage;
-    if (stage === null) {
-      stageVisible = false;
-      return;
-    }
-    if (typeof IntersectionObserver === 'undefined') {
-      stageVisible = true;
-      return;
-    }
-    const observer = new IntersectionObserver((entries) => {
-      stageVisible = entries.some((entry) => entry.isIntersecting);
-    });
-    observer.observe(stage);
-    return () => observer.disconnect();
-  });
-
-  /**
-   * Data URL of the frame captured past 0 s, shown over the poster video.
-   * `null` until a capture succeeds (or after a `src` change); a failed
-   * capture leaves it null so the plain first frame stays visible with no
-   * error UI.
-   */
-  let posterFrame = $state<string | null>(null);
-  /**
-   * URI of the poster `<video>` element itself: the `viewfile://` protocol,
-   * not `asset://`. Both serve the same bytes, but only the custom protocol
-   * answers every response with `Access-Control-Allow-Origin: *`, and the
-   * frame capture needs a canvas `toDataURL` over the loaded media in
-   * WKWebView. `null` while the approval round trip is in flight, `undefined`
-   * when it failed (the poster falls back to the asset URI).
-   */
-  let posterSrc = $state<string | null | undefined>(null);
-  /** Sequence guard: only the latest capture may update the frame state. */
-  let captureSeq = 0;
-  /** Aborts the in-flight seek when the capture is superseded or torn down. */
-  let captureController: AbortController | null = null;
-
-  function cancelCapture(): void {
-    captureSeq += 1;
-    captureController?.abort();
-    captureController = null;
-  }
-
-  // A new src starts from a clean poster: the old frame belongs to the old
-  // media, and the cleanup aborts any in-flight capture on src change and
-  // on unmount.
-  $effect(() => {
-    src;
-    posterFrame = null;
-    cancelCapture();
-    return () => {
-      cancelCapture();
-    };
-  });
-
-  // The poster element loads through `viewfile://` (see `posterSrc`): the
-  // payload path is approved once per payload, shared by every bubble that
-  // mounts the same attachment (same cache pattern as the asset URI above).
-  $effect(() => {
-    if (view.kind !== 'video' || view.source !== 'file') return;
-    const payload = view.payload;
-    let stale = false;
-    posterSrc = null;
-    resolveVideoUri(payload).then((uri) => {
-      if (stale || view.payload !== payload) return;
-      posterSrc = uri ?? undefined;
-    });
-    return () => {
-      stale = true;
-    };
-  });
-
-  /**
-   * Captures one frame at DEFAULT_FRAME_TIME (half the duration when the
-   * video is shorter) as soon as the metadata is loaded. `captureVideoFrame`
-   * never throws: a failure keeps the plain first frame, and a capture
-   * superseded by a newer one or by teardown is dropped.
-   */
-  function onPosterMetadata(event: Event): void {
-    const video = event.currentTarget as HTMLVideoElement;
-    cancelCapture();
-    const seq = ++captureSeq;
-    const controller = new AbortController();
-    captureController = controller;
-    void captureVideoFrame(video, DEFAULT_FRAME_TIME, { signal: controller.signal }).then(
-      (result) => {
-        if (seq !== captureSeq) return;
-        captureController = null;
-        if (result.ok) {
-          posterFrame = result.dataUrl;
-        } else if (!result.aborted) {
-          // Observable in tests and in dev only: the UI keeps the silent
-          // fallback to the plain first frame, no error state on purpose.
-          console.warn('frame capture failed', result.error);
-        }
-      },
-    );
-  }
 </script>
 
 {#if broken}
@@ -399,75 +277,15 @@
       <figcaption>{displayName}{sizeLabel ? ` · ${sizeLabel}` : ''}</figcaption>
     </figure>
   {:else if view.kind === 'video' && src}
-    <div class="att-video" data-testid="att-video">
-      <!-- Static preview: the poster element never plays (no controls, no
-           autoplay); it only loads metadata so one frame past 0 s can be
-           captured. Real playback lives in the channel or the pane. -->
-      <button
-        type="button"
-        class="att-video-stage"
-        title="Open in fullscreen"
-        aria-label="Open video {displayName} in fullscreen"
-        onclick={openLightbox}
-        bind:this={videoStage}
-        data-testid="att-video-open"
-      >
-        {#if stageVisible}
-          {#if posterSrc !== null}
-            <!-- crossorigin: the viewfile:// protocol answers with
-                 Access-Control-Allow-Origin, without it the canvas would be
-                 tainted and toDataURL would throw. The poster element holds
-                 the frame the capture reads, so it must be CORS-readable. -->
-            <video
-              class="att-poster"
-              src={posterSrc ?? src}
-              preload="metadata"
-              crossorigin="anonymous"
-              poster={posterFrame ?? undefined}
-              muted
-              playsinline
-              aria-hidden="true"
-              tabindex="-1"
-              onplay={() => playback.noteVideoStart()}
-              onloadedmetadata={onPosterMetadata}
-              data-testid="att-video-poster"
-            ></video>
-            {#if posterFrame}
-              <img
-                class="att-poster att-frame"
-                src={posterFrame}
-                alt=""
-                aria-hidden="true"
-                data-testid="att-video-frame"
-              />
-            {/if}
-          {/if}
-        {:else}
-          <span class="att-poster att-poster-idle" aria-hidden="true"></span>
-        {/if}
-        <span class="att-video-veil" aria-hidden="true"><span class="badge"><svg width="14" height="14" viewBox="0 0 12 12" fill="none"><path d="M4 2.5v7l5.5-3.5L4 2.5z" fill="currentColor"/></svg></span></span>
-        {#if activePlaying}
-          <span class="att-eq" data-testid="att-playing" aria-label="Playing"><i></i><i></i><i></i></span>
-        {/if}
-      </button>
-      <div class="att-video-bar" data-testid="att-video-progress" aria-hidden="true">
-        <span class="att-video-fill" style="width: {videoFill}%"></span>
-      </div>
-      <div class="att-video-foot">
-        <span class="att-name">{displayName}</span>
-        {#if sizeLabel}<span class="att-size">{sizeLabel}</span>{/if}
-        <button
-          type="button"
-          class="att-expand"
-          title="Open in fullscreen"
-          aria-label="Open video {displayName} in fullscreen"
-          onclick={openLightbox}
-          data-testid="att-video-expand"
-        >
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M1.5 4V1.5H4M8 1.5h2.5V4M10.5 8v2.5H8M4 10.5H1.5V8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-      </div>
-    </div>
+    <AttachmentMediaVideo
+      {src}
+      {view}
+      {displayName}
+      {sizeLabel}
+      {activePlaying}
+      {videoFill}
+      onopen={openLightbox}
+    />
   {:else if view.kind === 'audio' && src}
     <div class="att-audio" data-testid="att-audio">
       <button
@@ -505,36 +323,14 @@
         <span class="att-eq" data-testid="att-playing" aria-label="Playing"><i></i><i></i><i></i></span>
       {/if}
     </div>
-  {:else if view.source === 'file'}
-    <div class="att-file-row" data-testid="att-file">
-      <span class="att-ico" aria-hidden="true">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4 1.5h5l3 3v10H4v-13z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9 1.5v3h3" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M6 8h4M6 10.5h4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
-      </span>
-      <span class="att-fileinfo">
-        <span class="att-name">{displayName}</span>
-        {#if sizeLabel}<span class="att-size">{sizeLabel}</span>{/if}
-      </span>
-      <button
-        type="button"
-        class="att-dl-btn"
-        disabled={downloading}
-        onclick={() => void download()}
-        data-testid="att-download"
-      >
-        <svg width="12" height="12" viewBox="0 0 14 14" fill="none"><path d="M7 2v7M7 9L3.8 5.8M7 9l3.2-3.2M2.5 12h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        Download
-      </button>
-    </div>
   {:else}
-    <div class="att-file-row" data-testid="att-file">
-      <span class="att-ico" aria-hidden="true">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4 1.5h5l3 3v10H4v-13z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9 1.5v3h3" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
-      </span>
-      <span class="att-fileinfo">
-        <span class="att-name">{displayName}</span>
-        {#if view.caption}<span class="att-size">{view.caption}</span>{/if}
-      </span>
-    </div>
+    <AttachmentMediaFile
+      {view}
+      {displayName}
+      {sizeLabel}
+      {downloading}
+      ondownload={() => void download()}
+    />
   {/if}
 {/if}
 
@@ -770,112 +566,6 @@
     color: var(--text-faint);
   }
 
-  .att-video {
-    margin: var(--sp-3) 0;
-    max-width: 420px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
-    overflow: hidden;
-    background: #000;
-  }
-
-  .att-video-stage {
-    display: block;
-    position: relative;
-    width: 100%;
-    height: 220px;
-    padding: 0;
-    border: none;
-    background: #000;
-    cursor: zoom-in;
-  }
-
-  .att-video-stage .att-poster {
-    display: block;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    background: #000;
-    pointer-events: none;
-  }
-
-  /* Offscreen placeholder: a plain black frame, no live media element. */
-  .att-video-stage .att-poster-idle {
-    object-fit: fill;
-  }
-
-  /* Captured preview frame: covers the poster video once capture succeeds. */
-  .att-video-stage .att-frame {
-    position: absolute;
-    inset: 0;
-  }
-
-  .att-video-veil {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    background: rgba(0, 0, 0, 0.22);
-  }
-
-  .att-video-veil .badge {
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
-    background: rgba(20, 18, 15, 0.78);
-    border: 1px solid rgba(255, 255, 255, 0.28);
-    display: grid;
-    place-items: center;
-    color: #fff;
-  }
-
-  .att-video-stage .att-eq {
-    position: absolute;
-    left: 8px;
-    bottom: 8px;
-    height: 14px;
-  }
-
-  .att-video-bar {
-    height: 3px;
-    background: rgba(255, 255, 255, 0.14);
-  }
-
-  .att-video-fill {
-    display: block;
-    height: 100%;
-    background: var(--accent);
-    transition: width 0.2s linear;
-  }
-
-  .att-video-foot {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    padding: 5px 10px;
-    background: var(--bg-panel);
-    border-top: 1px solid var(--border);
-  }
-
-  .att-expand {
-    margin-left: auto;
-    flex: none;
-    width: 24px;
-    height: 24px;
-    display: grid;
-    place-items: center;
-    border-radius: var(--r-sm);
-    color: var(--text-muted);
-    background: transparent;
-    border: none;
-    cursor: pointer;
-  }
-
-  .att-expand:hover {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-  }
-
   /* Audio row: play button, name + seek bar stack, clock, playing indicator. */
   .att-audio {
     display: flex;
@@ -980,87 +670,4 @@
     color: var(--text-faint);
     white-space: nowrap;
   }
-
-  .att-file-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: var(--sp-3) 0;
-    max-width: 420px;
-    padding: 8px 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
-    background: var(--bg-panel);
-  }
-
-  .att-dl-btn {
-    margin-left: auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: var(--r-full);
-    border: 1px solid var(--border-strong);
-    font-size: var(--fs-xs);
-    color: var(--text-secondary);
-    background: transparent;
-    cursor: pointer;
-    flex: none;
-  }
-
-  .att-dl-btn:hover:not(:disabled) {
-    border-color: var(--accent-ring);
-    color: var(--accent-text);
-    background: var(--accent-dim);
-  }
-
-  .att-dl-btn:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
 </style>
-<script module lang="ts">
-  import { transport } from '../../transport';
-
-  /**
-   * Asset-URI cache shared by every bubble instance: one command round trip
-   * per stored payload path per session. The cached promise resolves to the
-   * URI, or to `null` when the resolution failed (missing file, path outside
-   * the storage root): the placeholder stays, never a broken image and never
-   * a pending hang.
-   */
-  const assetUriCache = new Map<string, Promise<string | null>>();
-
-  function resolveAssetUri(payload: string): Promise<string | null> {
-    let pending = assetUriCache.get(payload);
-    if (pending === undefined) {
-      pending = transport
-        .invoke('attachment_asset_uri', { path: payload })
-        .then((uri) => uri)
-        .catch(() => null);
-      assetUriCache.set(payload, pending);
-    }
-    return pending;
-  }
-
-  /**
-   * Poster-URI cache shared by every bubble instance, same shape as the asset
-   * cache: one `approve_view_file` round trip per video payload path per
-   * session. The cached promise resolves to the `viewfile://` URL of the
-   * canonical path the shell approved, or to `null` when the approval failed
-   * (the poster then falls back to the asset URI, capture stays silent).
-   */
-  const videoUriCache = new Map<string, Promise<string | null>>();
-
-  function resolveVideoUri(payload: string): Promise<string | null> {
-    let pending = videoUriCache.get(payload);
-    if (pending === undefined) {
-      pending = transport
-        .invoke('approve_view_file', { path: payload })
-        .then((canonical) => viewfileUrl(canonical))
-        .catch(() => null);
-      videoUriCache.set(payload, pending);
-    }
-    return pending;
-  }
-</script>
