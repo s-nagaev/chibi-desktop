@@ -6,11 +6,26 @@
    * URI approval and its viewport visibility gate here; the parent
    * attachment resolves the asset URI, the playback store coupling and the
    * fullscreen click that arrives through `onopen`.
+   *
+   * The poster `<video>` is a short-lived capture device, not a resident
+   * player: once the capture reaches a final outcome the element leaves the
+   * DOM and its src is detached, so no WebKit media session outlives the
+   * capture. An element left parked mid-seek keeps a decoder and a fetch
+   * window alive for as long as the bubble is on screen, and those parked
+   * sessions are what starves a 4K playback of decode resources. Opening the
+   * fullscreen pane for this same file releases the poster the same way: the
+   * lightbox player is then the only media session on the bytes.
    */
   import { playback } from '../../stores/playback.svelte';
+  import { createMediaScheduler } from '../../lib/mediaScheduler';
+  import { lightbox } from './lightbox.svelte';
   import type { AttachmentView } from './media';
   import { captureVideoFrame, DEFAULT_FRAME_TIME } from './videoFrame';
-  import { resolveVideoUri } from './attachmentMediaCaches';
+  import {
+    cachedPosterFrame,
+    cachePosterFrame,
+    resolveVideoUri,
+  } from './attachmentMediaCaches';
 
   let {
     src,
@@ -59,12 +74,51 @@
   });
 
   /**
-   * Data URL of the frame captured past 0 s, shown over the poster video.
-   * `null` until a capture succeeds (or after a `src` change); a failed
-   * capture leaves it null so the plain first frame stays visible with no
-   * error UI.
+   * Data URL of the frame captured past 0 s. `null` until a capture
+   * succeeds (or after a `src` change) so the placeholder shows with no
+   * error UI; a cached frame is restored by the src effect below.
    */
   let posterFrame = $state<string | null>(null);
+
+  /**
+   * The mounted poster element, `null` while none is in the DOM. Boundary
+   * binding only: the element exists to be captured from and leaves the tree
+   * as soon as the capture is over.
+   */
+  let posterVideo = $state<HTMLVideoElement | null>(null);
+
+  /**
+   * True once the poster's media session is gone for good: the element left
+   * the DOM and its src was detached. Terminal for this component lifetime,
+   * so a superseded capture, an offscreen round trip or a closed lightbox
+   * never resurrects it; only a remount or a `src` prop change starts a new
+   * poster. A cached frame starts released: no element is ever mounted.
+   */
+  let posterReleased = $state(false);
+
+  /**
+   * Media calls of the poster element are scheduled, never synchronous: a
+   * `pause()` / `removeAttribute('src')` entered from inside an $effect flush
+   * or a media event handler can wedge the WebKit media teardown and freeze
+   * the app (same pattern as AttachmentLightbox and PlaybackChannel). Only
+   * the capture-promise continuation runs outside any flush and releases
+   * directly.
+   */
+  const media = createMediaScheduler();
+
+  /** Poster elements that already left the DOM and still owe a src detach. */
+  const pendingDetach = new Set<HTMLVideoElement>();
+
+  /**
+   * A mounted poster element must produce `loadedmetadata`; without it no
+   * capture ever starts and the element sits parked with a live media
+   * session. Stuck-session safety net only, not a capture budget: reading
+   * the metadata of a local file is a fraction of a second.
+   */
+  const POSTER_METADATA_TIMEOUT_MS = 10_000;
+
+  /** Armed while a poster element waits for its metadata. */
+  let metadataWatchdog: ReturnType<typeof setTimeout> | null = null;
   /**
    * URI of the poster `<video>` element itself: the `viewfile://` protocol,
    * not `asset://`. Both serve the same bytes, but only the custom protocol
@@ -78,23 +132,108 @@
   let captureSeq = 0;
   /** Aborts the in-flight seek when the capture is superseded or torn down. */
   let captureController: AbortController | null = null;
+  /** Element the in-flight capture belongs to, `null` when none is running. */
+  let captureElement: HTMLVideoElement | null = null;
 
   function cancelCapture(): void {
     captureSeq += 1;
     captureController?.abort();
     captureController = null;
+    captureElement = null;
+  }
+
+  /** Disarms the metadata watchdog once metadata landed or the element left. */
+  function disarmWatchdog(): void {
+    if (metadataWatchdog !== null) clearTimeout(metadataWatchdog);
+    metadataWatchdog = null;
+  }
+
+  /** Detaches the element: nothing of the media session is left to decode. */
+  function detachPoster(video: HTMLVideoElement): void {
+    if (!video.paused) video.pause();
+    if (video.hasAttribute('src')) video.removeAttribute('src');
+  }
+
+  /**
+   * Releases an element that already left the DOM on the next macrotask,
+   * never synchronously: this runs from effect cleanups, i.e. inside a
+   * reactive flush or a teardown. Every element it collected is released in
+   * that one callback, so a newer element leaving the tree cannot drop the
+   * release still owed to an older one.
+   */
+  function scheduleDetach(video: HTMLVideoElement): void {
+    pendingDetach.add(video);
+    media.schedule(() => {
+      for (const stale of pendingDetach) detachPoster(stale);
+      pendingDetach.clear();
+    });
+  }
+
+  /**
+   * Ends the poster's media life through a render, never synchronously: the
+   * element leaves the DOM and the leave-effect below detaches its src on a
+   * macrotask. Safe to call from an effect, a timer or a media event.
+   */
+  function releasePoster(): void {
+    posterReleased = true;
   }
 
   // A new src starts from a clean poster: the old frame belongs to the old
   // media, and the cleanup aborts any in-flight capture on src change and
-  // on unmount.
+  // on unmount. The frame cache is checked here and not after the metadata
+  // arrived: a cached frame IS the poster, so the block starts released, no
+  // element is mounted and no capture runs a second time. The effect lands
+  // in the mount flush, while the poster src still needs an approval round
+  // trip, so the element can never mount before the cache was consulted.
   $effect(() => {
     src;
-    posterFrame = null;
+    const cached = cachedPosterFrame(view.payload);
+    posterFrame = cached;
+    posterReleased = cached !== null;
     cancelCapture();
     return () => {
       cancelCapture();
     };
+  });
+
+  // Fullscreen playback owns the file's single media session: while the
+  // lightbox plays THIS file the poster must hold no decoder, so an
+  // in-flight capture is cancelled and the poster element is released. The
+  // release is terminal, so closing the lightbox never resurrects the
+  // poster or restarts the capture; the pane's `<video>` plays alone. The
+  // trigger compares the `src` prop, the URI the parent opened the lightbox
+  // with, never the `viewfile://` poster URI.
+  $effect(() => {
+    if (lightbox.kind !== 'video' || lightbox.src !== src) return;
+    cancelCapture();
+    releasePoster();
+  });
+
+  // The element owns the media session only while it is on screen and the
+  // capture is unfinished: as soon as it leaves the DOM (capture over,
+  // release, src change, scroll offscreen, unmount) the session is released
+  // on a macrotask. The element is captured in the closure, so a release
+  // can never reach a newer element.
+  $effect(() => {
+    const video = posterVideo;
+    if (video === null) return;
+    return () => {
+      if (captureElement === video) cancelCapture();
+      scheduleDetach(video);
+    };
+  });
+
+  // A poster element whose metadata never arrives would sit parked with a
+  // live session forever: the watchdog releases it into the placeholder.
+  $effect(() => {
+    const video = posterVideo;
+    if (video === null || posterReleased) return;
+    disarmWatchdog();
+    metadataWatchdog = setTimeout(() => {
+      metadataWatchdog = null;
+      releasePoster();
+    }, POSTER_METADATA_TIMEOUT_MS);
+    return disarmWatchdog;
   });
 
   // The poster element loads through `viewfile://` (see `posterSrc`): the
@@ -115,30 +254,61 @@
   });
 
   /**
+   * Releases the poster from the capture continuation: a promise callback
+   * runs outside any reactive flush, which is the one place where the
+   * element may be detached directly.
+   */
+  function releaseCaptured(video: HTMLVideoElement): void {
+    detachPoster(video);
+    posterReleased = true;
+  }
+
+  /**
    * Captures one frame at DEFAULT_FRAME_TIME (half the duration when the
    * video is shorter) as soon as the metadata is loaded. `captureVideoFrame`
-   * never throws: a failure keeps the plain first frame, and a capture
-   * superseded by a newer one or by teardown is dropped.
+   * never throws. Every final outcome releases the poster: success shows the
+   * captured frame, a failure the placeholder, and either way the parked
+   * element and its media session are gone.
    */
   function onPosterMetadata(event: Event): void {
     const video = event.currentTarget as HTMLVideoElement;
+    disarmWatchdog();
     cancelCapture();
     const seq = ++captureSeq;
     const controller = new AbortController();
     captureController = controller;
+    captureElement = video;
     void captureVideoFrame(video, DEFAULT_FRAME_TIME, { signal: controller.signal }).then(
       (result) => {
+        // A superseded capture owns nothing: the newer capture, the element
+        // that replaced it or the teardown decide, so a stale resolution
+        // must never release a newer element.
         if (seq !== captureSeq) return;
         captureController = null;
+        captureElement = null;
         if (result.ok) {
           posterFrame = result.dataUrl;
-        } else if (!result.aborted) {
+          cachePosterFrame(view.payload, result.dataUrl);
+        } else if (result.aborted) {
+          return;
+        } else {
           // Observable in tests and in dev only: the UI keeps the silent
-          // fallback to the plain first frame, no error state on purpose.
+          // fallback to the placeholder, no error state on purpose.
           console.warn('frame capture failed', result.error);
         }
+        releaseCaptured(video);
       },
     );
+  }
+
+  /**
+   * Media element failure (unsupported stream, refused protocol, decode
+   * error): no capture can ever start, so the session is released into the
+   * placeholder instead of staying parked.
+   */
+  function onPosterError(): void {
+    disarmWatchdog();
+    releasePoster();
   }
 </script>
 
@@ -155,38 +325,42 @@
     bind:this={videoStage}
     data-testid="att-video-open"
   >
-    {#if stageVisible}
-      {#if posterSrc !== null}
-        <!-- crossorigin: the viewfile:// protocol answers with
-             Access-Control-Allow-Origin, without it the canvas would be
-             tainted and toDataURL would throw. The poster element holds
-             the frame the capture reads, so it must be CORS-readable. -->
-        <video
-          class="att-poster"
-          src={posterSrc ?? src}
-          preload="metadata"
-          crossorigin="anonymous"
-          poster={posterFrame ?? undefined}
-          muted
-          playsinline
-          aria-hidden="true"
-          tabindex="-1"
-          onplay={() => playback.noteVideoStart()}
-          onloadedmetadata={onPosterMetadata}
-          data-testid="att-video-poster"
-        ></video>
-        {#if posterFrame}
-          <img
-            class="att-poster att-frame"
-            src={posterFrame}
-            alt=""
-            aria-hidden="true"
-            data-testid="att-video-frame"
-          />
-        {/if}
-      {/if}
-    {:else}
+    {#if !stageVisible}
       <span class="att-poster att-poster-idle" aria-hidden="true"></span>
+    {:else if posterReleased}
+      {#if posterFrame}
+        <img
+          class="att-poster att-frame"
+          src={posterFrame}
+          alt=""
+          aria-hidden="true"
+          data-testid="att-video-frame"
+        />
+      {:else}
+        <!-- Released without a frame (capture failed, element errored, never
+             captured): the plain black placeholder, no live media element. -->
+        <span class="att-poster att-poster-idle" aria-hidden="true"></span>
+      {/if}
+    {:else if posterSrc !== null}
+      <!-- crossorigin: the viewfile:// protocol answers with
+           Access-Control-Allow-Origin, without it the canvas would be
+           tainted and toDataURL would throw. The poster element holds the
+           frame the capture reads, so it must be CORS-readable. -->
+      <video
+        class="att-poster"
+        src={posterSrc ?? src}
+        preload="metadata"
+        crossorigin="anonymous"
+        muted
+        playsinline
+        aria-hidden="true"
+        tabindex="-1"
+        bind:this={posterVideo}
+        onplay={() => playback.noteVideoStart()}
+        onloadedmetadata={onPosterMetadata}
+        onerror={onPosterError}
+        data-testid="att-video-poster"
+      ></video>
     {/if}
     <span class="att-video-veil" aria-hidden="true"><span class="badge"><svg width="14" height="14" viewBox="0 0 12 12" fill="none"><path d="M4 2.5v7l5.5-3.5L4 2.5z" fill="currentColor"/></svg></span></span>
     {#if activePlaying}
@@ -264,7 +438,7 @@
     object-fit: fill;
   }
 
-  /* Captured preview frame: covers the poster video once capture succeeds. */
+  /* Captured preview frame: the whole stage once the poster element is gone. */
   .att-video-stage .att-frame {
     position: absolute;
     inset: 0;

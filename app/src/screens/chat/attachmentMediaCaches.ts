@@ -43,6 +43,48 @@ export function resolveVideoUri(payload: string): Promise<string | null> {
   return pending;
 }
 
+/**
+ * How many captured poster frames stay cached. A data URL is hundreds of
+ * kilobytes, so the cache is bounded by entry count: a long thread with more
+ * distinct videos evicts the least recently shown frames instead of growing
+ * without limit.
+ */
+const POSTER_FRAME_CACHE_LIMIT = 32;
+
+/**
+ * Poster-frame cache shared by every bubble instance, keyed by the attachment
+ * payload path. A hit lets a remounted bubble show the frame as a plain image:
+ * no poster `<video>` is mounted and no capture runs again for a frame that
+ * was already captured in this session.
+ */
+const posterFrameCache = new Map<string, string>();
+
+/** The captured frame of `payload`, or `null` when it was never captured. */
+export function cachedPosterFrame(payload: string): string | null {
+  const cached = posterFrameCache.get(payload);
+  if (cached === undefined) return null;
+  // Re-inserting moves the entry to the young end of the Map order.
+  posterFrameCache.delete(payload);
+  posterFrameCache.set(payload, cached);
+  return cached;
+}
+
+/** Remembers the captured frame of `payload`, evicting the oldest entries. */
+export function cachePosterFrame(payload: string, dataUrl: string): void {
+  posterFrameCache.delete(payload);
+  posterFrameCache.set(payload, dataUrl);
+  while (posterFrameCache.size > POSTER_FRAME_CACHE_LIMIT) {
+    const oldest = posterFrameCache.keys().next();
+    if (oldest.done === true) break;
+    posterFrameCache.delete(oldest.value);
+  }
+}
+
+/** Drops every cached poster frame (test seam: the cache is session state). */
+export function clearPosterFrameCache(): void {
+  posterFrameCache.clear();
+}
+
 export function formatSize(bytes: number): string {
   if (bytes <= 0) return '';
   if (bytes < 1024) return `${bytes} B`;

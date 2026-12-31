@@ -6,6 +6,8 @@ import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { AttachmentView } from './media';
 import type { FrameResult } from './videoFrame';
+import { clearPosterFrameCache } from './attachmentMediaCaches';
+import { lightbox } from './lightbox.svelte';
 
 // jsdom decodes no media: the capture helper is mocked, so the tests drive
 // the FrameResult directly instead of relying on real video decoding.
@@ -52,6 +54,12 @@ async function settle(): Promise<void> {
   }
 }
 
+/** Lets the scheduled media releases land: they run on macrotasks. */
+async function flushDeferred(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 async function mountVideo(payload?: string): Promise<void> {
   instance = mount(AttachmentMedia, {
     target: target(),
@@ -68,14 +76,26 @@ function posterVideo(): HTMLVideoElement {
   return video!;
 }
 
+function posterFrame(): HTMLImageElement | null {
+  return document.body.querySelector('[data-testid="att-video-frame"]') as HTMLImageElement | null;
+}
+
+/** The plain black placeholder: the state of a block without any poster. */
+function posterPlaceholder(): HTMLElement | null {
+  return document.body.querySelector('.att-poster-idle') as HTMLElement | null;
+}
+
 afterEach(() => {
   if (instance !== null) unmount(instance);
   instance = null;
   document.body.innerHTML = '';
+  lightbox.close();
   vi.clearAllMocks();
 });
 
 beforeEach(() => {
+  clearPosterFrameCache();
+  lightbox.close();
   mock().reset();
   mock().invocations.length = 0;
   mock().autoPump = true;
@@ -102,16 +122,16 @@ describe('chat video attachment preview frame', () => {
       videoFrame.DEFAULT_FRAME_TIME,
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
-    const preview = document.body.querySelector(
-      '[data-testid="att-video-frame"]',
-    ) as HTMLImageElement | null;
+    const preview = posterFrame();
     expect(preview).not.toBeNull();
     expect(preview?.getAttribute('src')).toBe(FRAME_URL);
-    // The poster attribute carries the same frame: the 0 s frame is gone.
-    expect(video.getAttribute('poster')).toBe(FRAME_URL);
+    // The captured frame IS the poster now: the element and its media
+    // session are gone instead of sitting parked at the captured position.
+    expect(document.body.querySelector('[data-testid="att-video-poster"]')).toBeNull();
+    expect(video.hasAttribute('src')).toBe(false);
   });
 
-  it('keeps the plain first frame with no error UI when the capture fails', async () => {
+  it('falls back to the placeholder with no error UI when the capture fails', async () => {
     videoFrame.captureVideoFrame.mockResolvedValue({
       ok: false,
       aborted: false,
@@ -123,12 +143,13 @@ describe('chat video attachment preview frame', () => {
     video.dispatchEvent(new Event('loadedmetadata'));
     await settle();
 
-    expect(document.body.querySelector('[data-testid="att-video-frame"]')).toBeNull();
-    expect(video.hasAttribute('poster')).toBe(false);
+    expect(posterFrame()).toBeNull();
     expect(document.body.querySelector('[role="alert"]')).toBeNull();
     expect(document.body.textContent).not.toContain('Could not capture the frame.');
-    // The plain video element is still the preview.
-    expect(document.body.querySelector('video')).not.toBeNull();
+    // A failed capture releases the element too: no live media session is
+    // left parked, the plain black placeholder takes the stage.
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
   });
 
   it('aborts an in-flight capture on unmount', async () => {
@@ -153,7 +174,205 @@ describe('chat video attachment preview frame', () => {
     // A late resolution of the aborted capture leaves the preview untouched.
     finish({ ok: true, dataUrl: FRAME_URL });
     await settle();
-    expect(document.body.querySelector('[data-testid="att-video-frame"]')).toBeNull();
+    expect(posterFrame()).toBeNull();
+  });
+
+  it('releases the poster session on a macrotask, never synchronously inside a flush', async () => {
+    await mountVideo();
+    const video = posterVideo();
+    const removeSpy = vi.spyOn(video, 'removeAttribute');
+
+    // A media element error ends the poster: no capture can ever start.
+    video.dispatchEvent(new Event('error'));
+    flushSync();
+
+    // The element left the tree, but its src is still attached: the release
+    // lands on a later macrotask, never inside the reactive flush.
+    expect(document.body.querySelector('[data-testid="att-video-poster"]')).toBeNull();
+    expect(removeSpy).not.toHaveBeenCalled();
+
+    await flushDeferred();
+    expect(removeSpy).toHaveBeenCalledWith('src');
+    expect(video.getAttribute('src')).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
+  });
+
+  it('releases the poster session on a macrotask after unmount', async () => {
+    await mountVideo();
+    const video = posterVideo();
+    const removeSpy = vi.spyOn(video, 'removeAttribute');
+
+    unmount(instance!);
+    instance = null;
+
+    expect(removeSpy).not.toHaveBeenCalled();
+    await flushDeferred();
+    expect(removeSpy).toHaveBeenCalledWith('src');
+  });
+
+  it('releases a poster whose metadata never arrives', async () => {
+    vi.useFakeTimers();
+    try {
+      instance = mount(AttachmentMedia, {
+        target: target(),
+        props: { view: videoView(), role: 'assistant' },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      flushSync();
+      expect(document.body.querySelector('[data-testid="att-video-poster"]')).not.toBeNull();
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      flushSync();
+
+      // No metadata, no capture: the stuck session is released instead of
+      // sitting parked in the middle of a seek forever.
+      expect(document.body.querySelector('[data-testid="att-video-poster"]')).toBeNull();
+      expect(posterPlaceholder()).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows the cached frame after a remount without mounting the poster video', async () => {
+    videoFrame.captureVideoFrame.mockResolvedValue({ ok: true, dataUrl: FRAME_URL });
+    await mountVideo();
+    posterVideo().dispatchEvent(new Event('loadedmetadata'));
+    await settle();
+    expect(posterFrame()).not.toBeNull();
+
+    unmount(instance!);
+    instance = null;
+    await mountVideo();
+
+    // Cache hit: the frame is the whole poster, no element is mounted and no
+    // capture runs a second time.
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(posterFrame()?.getAttribute('src')).toBe(FRAME_URL);
+    expect(videoFrame.captureVideoFrame).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the poster mounted when a superseded capture resolves aborted', async () => {
+    let finish: (result: FrameResult) => void = () => {};
+    videoFrame.captureVideoFrame.mockReturnValueOnce(
+      new Promise<FrameResult>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await mountVideo();
+    const video = posterVideo();
+    video.dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+
+    // A second metadata event supersedes the first capture.
+    videoFrame.captureVideoFrame.mockReturnValueOnce(new Promise<FrameResult>(() => {}));
+    video.dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+
+    // The superseded capture owns nothing: it must not release the element
+    // the newer capture is working on.
+    finish({ ok: false, aborted: true, error: null });
+    await settle();
+
+    expect(document.body.querySelector('[data-testid="att-video-poster"]')).toBe(video);
+    expect(posterPlaceholder()).toBeNull();
+  });
+});
+
+describe('lightbox open cancels the poster capture and releases the poster', () => {
+  // The URI the parent opens the lightbox with is the attachment display
+  // URI, the same `src` it passes to the video block.
+  const SRC = 'asset://localhost/clip';
+
+  it('cancels an in-flight capture and releases the poster when this file opens fullscreen', async () => {
+    let finish: (result: FrameResult) => void = () => {};
+    videoFrame.captureVideoFrame.mockReturnValue(
+      new Promise<FrameResult>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await mountVideo();
+    const video = posterVideo();
+    video.dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+    const options = videoFrame.captureVideoFrame.mock.calls[0][2] as { signal: AbortSignal };
+    const removeSpy = vi.spyOn(video, 'removeAttribute');
+
+    lightbox.open(videoView(), SRC);
+    flushSync();
+
+    // The capture is cancelled and the element left the tree, but the media
+    // release itself never runs inside the reactive flush.
+    expect(options.signal.aborted).toBe(true);
+    expect(document.body.querySelector('[data-testid="att-video-poster"]')).toBeNull();
+    expect(removeSpy).not.toHaveBeenCalled();
+
+    await flushDeferred();
+    expect(removeSpy).toHaveBeenCalledWith('src');
+    expect(video.hasAttribute('src')).toBe(false);
+
+    // The cancelled capture owns nothing: its late resolution changes nothing.
+    finish({ ok: false, aborted: true, error: null });
+    await settle();
+    expect(posterFrame()).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
+
+    // Closing the pane does not bring the poster back either.
+    lightbox.close();
+    flushSync();
+    await settle();
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(videoFrame.captureVideoFrame).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the poster released after the lightbox closes, with no recapture', async () => {
+    await mountVideo();
+    expect(posterVideo()).not.toBeNull();
+
+    lightbox.open(videoView(), SRC);
+    flushSync();
+    await settle();
+    // The release lands on open, before the pane starts playing.
+    expect(document.body.querySelector('video')).toBeNull();
+
+    lightbox.close();
+    flushSync();
+    await settle();
+    await flushDeferred();
+
+    // Closing the pane neither remounts the poster element nor restarts the
+    // capture: the block stays on the plain placeholder.
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
+    expect(videoFrame.captureVideoFrame).not.toHaveBeenCalled();
+  });
+
+  it('ignores a lightbox opened for another file', async () => {
+    let finish: (result: FrameResult) => void = () => {};
+    videoFrame.captureVideoFrame.mockReturnValue(
+      new Promise<FrameResult>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await mountVideo();
+    const video = posterVideo();
+    video.dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+    const options = videoFrame.captureVideoFrame.mock.calls[0][2] as { signal: AbortSignal };
+
+    lightbox.open(videoView('/data/media/other-clip.mov'), 'asset://localhost/other');
+    flushSync();
+    await settle();
+    await flushDeferred();
+
+    // A different file in the fullscreen pane says nothing about this one:
+    // its capture keeps running and its poster element stays mounted.
+    expect(options.signal.aborted).toBe(false);
+    expect(document.body.querySelector('[data-testid="att-video-poster"]')).toBe(video);
+    expect(video.hasAttribute('src')).toBe(true);
+    expect(posterPlaceholder()).toBeNull();
+
+    finish({ ok: false, aborted: true, error: null });
+    await settle();
   });
 });
 
@@ -193,9 +412,11 @@ describe('chat video poster URI and capture failure logging', () => {
     await settle();
 
     expect(warn).toHaveBeenCalledWith('frame capture failed', 'Could not capture the frame.');
-    expect(document.body.querySelector('[data-testid="att-video-frame"]')).toBeNull();
+    expect(posterFrame()).toBeNull();
     expect(document.body.querySelector('[role="alert"]')).toBeNull();
-    expect(document.body.querySelector('video')).not.toBeNull();
+    // The released element leaves the placeholder, no error UI either.
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
     warn.mockRestore();
   });
 
