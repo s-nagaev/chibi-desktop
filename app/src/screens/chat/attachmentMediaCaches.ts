@@ -99,7 +99,9 @@ export function resolvePosterCapture(payload: string): Promise<PosterCaptureResu
  * no poster `<video>` is mounted and no capture runs again for a frame that
  * was already captured in this session.
  */
-const posterFrameCache = new Map<string, string>();/** The captured frame of `payload`, or `null` when it was never captured. */
+const posterFrameCache = new Map<string, string>();
+
+/** The captured frame of `payload`, or `null` when it was never captured. */
 export function cachedPosterFrame(payload: string): string | null {
   const cached = posterFrameCache.get(payload);
   if (cached === undefined) return null;
