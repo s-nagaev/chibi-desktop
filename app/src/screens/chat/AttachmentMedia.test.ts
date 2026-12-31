@@ -6,7 +6,7 @@ import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { AttachmentView } from './media';
 import type { FrameResult } from './videoFrame';
-import { clearPosterFrameCache } from './attachmentMediaCaches';
+import { clearPosterCaptureCache, clearPosterFrameCache } from './attachmentMediaCaches';
 import { lightbox } from './lightbox.svelte';
 import { playback } from '../../stores/playback.svelte';
 
@@ -97,6 +97,7 @@ afterEach(() => {
 
 beforeEach(() => {
   clearPosterFrameCache();
+  clearPosterCaptureCache();
   lightbox.close();
   mock().reset();
   mock().invocations.length = 0;
@@ -513,6 +514,68 @@ describe('chat video poster URI and capture failure logging', () => {
 
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+describe('tiered poster capture (heavy files)', () => {
+  it('shows the shell frame for a heavy file and never mounts the poster video', async () => {
+    const heavyUrl = 'data:image/jpeg;base64,HEAVY';
+    mock().respond('capture_video_poster', heavyUrl);
+    await mountVideo();
+
+    // The shell's ffmpeg frame IS the poster: no WebKit media session is
+    // ever mounted for a heavy file, no WebKit capture runs.
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(posterFrame()?.getAttribute('src')).toBe(heavyUrl);
+    expect(videoFrame.captureVideoFrame).not.toHaveBeenCalled();
+    expect(mock().invocations).toContainEqual({
+      cmd: 'capture_video_poster',
+      args: { path: '/data/media/crash-clip.mov' },
+    });
+  });
+
+  it('proceeds to the WebKit poster path for a light file', async () => {
+    // A payload no other test touched: the module-level poster-URI cache is
+    // shared, and a reused payload would answer from it without a fresh
+    // approval round trip.
+    const payload = '/data/media/light-clip.mov';
+    mock().respond('capture_video_poster', null);
+    await mountVideo(payload);
+
+    // `null` means light: the block falls back to the existing WebKit
+    // seek+capture path, the viewfile:// approval included.
+    expect(posterVideo()).not.toBeNull();
+    expect(mock().invocations).toContainEqual({
+      cmd: 'approve_view_file',
+      args: { path: payload },
+    });
+  });
+
+  it('keeps the placeholder and shows the install hint when ffmpeg is missing', async () => {
+    mock().respondWith('capture_video_poster', () => {
+      throw { code: 'ffmpeg_missing', message: 'ffmpeg is not installed' };
+    });
+    await mountVideo();
+
+    // A heavy file without ffmpeg keeps the silent placeholder plus the soft
+    // hint; it never falls back to the WebKit session the tiering exists to
+    // avoid.
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
+    expect(document.body.textContent).toContain('для превью 4K установите ffmpeg');
+    expect(videoFrame.captureVideoFrame).not.toHaveBeenCalled();
+  });
+
+  it('keeps the placeholder without the hint when the capture fails otherwise', async () => {
+    mock().respondWith('capture_video_poster', () => {
+      throw { code: 'failed', message: 'ffmpeg produced no frame' };
+    });
+    await mountVideo();
+
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
+    expect(document.body.textContent).not.toContain('установите ffmpeg');
+    expect(videoFrame.captureVideoFrame).not.toHaveBeenCalled();
   });
 });
 

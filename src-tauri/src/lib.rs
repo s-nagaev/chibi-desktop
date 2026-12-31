@@ -155,6 +155,7 @@ pub fn run() {
             commands::save_describe_copy,
             commands::discard_upload,
             commands::attachment_asset_uri,
+            commands::capture_video_poster,
             commands::shutdown_backend,
             commands::reconnect,
             commands::get_connection_state,

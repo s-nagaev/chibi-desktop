@@ -19,6 +19,7 @@
 mod attachments;
 mod core;
 mod external;
+mod poster;
 #[cfg(test)]
 mod tests;
 mod threads;
@@ -39,6 +40,7 @@ pub use core::{
     install_status, list_models, reconnect, send_request, set_app_settings, shutdown_backend,
 };
 pub use external::{app_version, open_external};
+pub use poster::capture_video_poster;
 pub use threads::{
     collection_delete, collection_list, collection_load, collection_save, fork_thread,
     group_create, group_delete, group_list, group_rename, rename_thread, thread_delete,
@@ -68,6 +70,7 @@ pub use wire::{
 pub(crate) use attachments::*;
 pub(crate) use core::*;
 pub(crate) use external::*;
+pub(crate) use poster::*;
 pub(crate) use threads::*;
 pub(crate) use uploads::*;
 pub(crate) use view::*;
@@ -158,6 +161,10 @@ pub mod codes {
     pub const IO: &str = "io";
     /// Anything else: the message carries the detail.
     pub const FAILED: &str = "failed";
+    /// A heavy-video poster capture could not run because the system ffmpeg
+    /// is absent (deliberately not bundled). The UI answers with the
+    /// placeholder and a soft install hint.
+    pub const FFMPEG_MISSING: &str = "ffmpeg_missing";
 }
 
 impl CmdError {

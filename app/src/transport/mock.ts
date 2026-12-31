@@ -25,6 +25,9 @@ export class MockTransport implements ChibiTransport {
    */
   private commandDefaults = new Map<BackendCommand, ScriptedCommand>([
     ['approve_view_file', (args) => (args as { path?: string } | undefined)?.path ?? ''],
+    // A light video: the WebKit poster path proceeds, browser-only dev and
+    // tests that do not care about the tiering keep the old behavior.
+    ['capture_video_poster', () => null],
     [
       'read_text_file',
       () => ({ kind: 'text', content: '', truncated: false, size: 0, mtime: null }),

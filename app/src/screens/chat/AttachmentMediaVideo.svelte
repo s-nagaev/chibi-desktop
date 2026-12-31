@@ -24,6 +24,7 @@
   import {
     cachedPosterFrame,
     cachePosterFrame,
+    resolvePosterCapture,
     resolveVideoUri,
   } from './attachmentMediaCaches';
 
@@ -128,6 +129,12 @@
    * when it failed (the poster falls back to the asset URI).
    */
   let posterSrc = $state<string | null | undefined>(null);
+  /**
+   * True when the tiered capture answered `ffmpeg_missing` for a heavy file:
+   * the placeholder takes the stage and the foot carries the soft install
+   * hint. Any other capture failure keeps the placeholder with no hint.
+   */
+  let ffmpegHint = $state(false);
   /** Sequence guard: only the latest capture may update the frame state. */
   let captureSeq = 0;
   /** Aborts the in-flight seek when the capture is superseded or torn down. */
@@ -257,17 +264,46 @@
     return disarmWatchdog;
   });
 
-  // The poster element loads through `viewfile://` (see `posterSrc`): the
-  // payload path is approved once per payload, shared by every bubble that
-  // mounts the same attachment (same cache pattern as the asset URI above).
+  // The tiered poster capture decides how this block gets its preview. The
+  // shell parses the video dimensions from the mp4 header and either grabs
+  // the frame with the system ffmpeg (a true-4K file, `captured`) or hands
+  // the file back (`light`): only then does the WebKit path start, with its
+  // `viewfile://` approval round trip and its short-lived poster element. A
+  // heavy file never mounts a WebKit poster session, which is the structural
+  // fix for the 4K freeze: the poster capture and the playback would hold a
+  // second heavy media session each and starve each other of decode
+  // resources. The failure shapes keep the placeholder (the ffmpeg-missing
+  // one with the soft hint), never a WebKit fallback for a file the shell
+  // already knows is heavy. A cached frame IS the poster: no command round
+  // trip, no capture. The effect lands in the mount flush, while both the
+  // capture and the poster src still need their round trips, so the element
+  // can never mount before the tiering decision arrived.
   $effect(() => {
     if (view.kind !== 'video' || view.source !== 'file') return;
+    if (cachedPosterFrame(view.payload) !== null) return;
     const payload = view.payload;
     let stale = false;
     posterSrc = null;
-    resolveVideoUri(payload).then((uri) => {
+    ffmpegHint = false;
+    resolvePosterCapture(payload).then((capture) => {
       if (stale || view.payload !== payload) return;
-      posterSrc = uri ?? undefined;
+      if (capture.status === 'captured') {
+        posterFrame = capture.dataUrl;
+        cachePosterFrame(payload, capture.dataUrl);
+        posterReleased = true;
+      } else if (capture.status === 'light') {
+        // The poster element loads through `viewfile://` (see `posterSrc`):
+        // the payload path is approved once per payload, shared by every
+        // bubble that mounts the same attachment (same cache pattern as the
+        // asset URI).
+        resolveVideoUri(payload).then((uri) => {
+          if (stale || view.payload !== payload) return;
+          posterSrc = uri ?? undefined;
+        });
+      } else {
+        ffmpegHint = capture.status === 'ffmpeg_missing';
+        posterReleased = true;
+      }
     });
     return () => {
       stale = true;
@@ -394,6 +430,9 @@
   <div class="att-video-foot">
     <span class="att-name">{displayName}</span>
     {#if sizeLabel}<span class="att-size">{sizeLabel}</span>{/if}
+    {#if ffmpegHint}
+      <span class="att-video-hint" data-testid="att-video-hint">для превью 4K установите ffmpeg</span>
+    {/if}
     <button
       type="button"
       class="att-expand"
@@ -420,6 +459,14 @@
 
   .att-size {
     font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-faint);
+    white-space: nowrap;
+  }
+
+  /* Soft install hint of a heavy file whose ffmpeg is absent (R6): the
+     placeholder stays, the user learns what would bring the preview back. */
+  .att-video-hint {
     font-size: 10px;
     color: var(--text-faint);
     white-space: nowrap;

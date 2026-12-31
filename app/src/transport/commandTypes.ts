@@ -322,6 +322,17 @@ export interface CommandMap {
    */
   attachment_asset_uri: [{ path: string }, string];
   /**
+   * Tiered poster capture for a video attachment: the shell parses the video
+   * dimensions from the mp4 header and answers `null` for a light file (the
+   * frontend keeps its WebKit seek+capture poster path) or the captured
+   * preview frame as a jpeg data URL for a true-4K file, grabbed with the
+   * system ffmpeg. A heavy file whose ffmpeg is missing fails with
+   * `ffmpeg_missing` (the UI answers with the placeholder and a soft hint);
+   * any other failure keeps the placeholder too, so a heavy file never
+   * mounts a second WebKit media session.
+   */
+  capture_video_poster: [{ path: string }, string | null];
+  /**
    * Approve one persisted file-pane path for viewing (store restore): the
    * path must exist (`not_found` otherwise); the answer is its canonical
    * form.

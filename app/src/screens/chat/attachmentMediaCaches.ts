@@ -1,4 +1,5 @@
 import { transport } from '../../transport';
+import { asCmdError } from '../../transport/types';
 import { viewfileUrl } from './fileViewers';
 
 /**
@@ -52,14 +53,53 @@ export function resolveVideoUri(payload: string): Promise<string | null> {
 const POSTER_FRAME_CACHE_LIMIT = 32;
 
 /**
+ * Outcome of the tiered poster capture (`capture_video_poster`), already
+ * flattened for the video block: `light` sends the block down its existing
+ * WebKit seek+capture path, `captured` carries the finished frame, and the
+ * two failure shapes keep the placeholder (a heavy file never mounts a
+ * WebKit poster session, which is the point of the tiering), the
+ * `ffmpeg_missing` one with a soft install hint.
+ */
+export type PosterCaptureResult =
+  | { status: 'light' }
+  | { status: 'captured'; dataUrl: string }
+  | { status: 'ffmpeg_missing' }
+  | { status: 'failed' };
+
+/**
+ * Tiered-capture cache shared by every bubble instance, same shape as the
+ * URI caches: one `capture_video_poster` round trip per video payload path
+ * per session (an ffmpeg run must never repeat for a remounted bubble). The
+ * command never rejects: every failure flattens into the matching failure
+ * shape, so a caller cannot miss the placeholder fallback.
+ */
+const posterCaptureCache = new Map<string, Promise<PosterCaptureResult>>();
+
+export function resolvePosterCapture(payload: string): Promise<PosterCaptureResult> {
+  let pending = posterCaptureCache.get(payload);
+  if (pending === undefined) {
+    pending = transport
+      .invoke('capture_video_poster', { path: payload })
+      .then((dataUrl): PosterCaptureResult =>
+        dataUrl === null ? { status: 'light' } : { status: 'captured', dataUrl },
+      )
+      .catch((err: unknown): PosterCaptureResult =>
+        asCmdError(err)?.code === 'ffmpeg_missing'
+          ? { status: 'ffmpeg_missing' }
+          : { status: 'failed' },
+      );
+    posterCaptureCache.set(payload, pending);
+  }
+  return pending;
+}
+
+/**
  * Poster-frame cache shared by every bubble instance, keyed by the attachment
  * payload path. A hit lets a remounted bubble show the frame as a plain image:
  * no poster `<video>` is mounted and no capture runs again for a frame that
  * was already captured in this session.
  */
-const posterFrameCache = new Map<string, string>();
-
-/** The captured frame of `payload`, or `null` when it was never captured. */
+const posterFrameCache = new Map<string, string>();/** The captured frame of `payload`, or `null` when it was never captured. */
 export function cachedPosterFrame(payload: string): string | null {
   const cached = posterFrameCache.get(payload);
   if (cached === undefined) return null;
@@ -83,6 +123,11 @@ export function cachePosterFrame(payload: string, dataUrl: string): void {
 /** Drops every cached poster frame (test seam: the cache is session state). */
 export function clearPosterFrameCache(): void {
   posterFrameCache.clear();
+}
+
+/** Drops the tiered-capture cache (test seam: the cache is session state). */
+export function clearPosterCaptureCache(): void {
+  posterCaptureCache.clear();
 }
 
 export function formatSize(bytes: number): string {
