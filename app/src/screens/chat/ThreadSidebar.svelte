@@ -5,6 +5,12 @@
    * background, rename and delete on a header), new chat, open, delete
    * (context menu + modal confirm) and rename (context menu + inline edit).
    * The stores own persistence CRUD; this component only calls them.
+   *
+   * The shell renders the header, the scroll container, the resize handle,
+   * the split toast and the four context menus; the rows render through
+   * ThreadSidebarRow, the folder groups through ThreadSidebarFolder, the
+   * resize drag state lives in threadSidebarResize and the menu state
+   * machines in threadSidebarMenus.
    */
   import { onMount } from 'svelte';
 
@@ -13,19 +19,17 @@
   import { groupThreadsByAge } from '../../stores/groupThreads';
   import { collections } from '../../stores/collections.svelte';
   import { groups } from '../../stores/groups.svelte';
-  import { playback } from '../../stores/playback.svelte';
   import { threads } from '../../stores/threads.svelte';
-  import type { CollectionMeta, ThreadMeta } from '../../transport/types';
-  import {
-    clampSidebarWidth,
-    loadSidebarWidth,
-    saveSidebarWidth,
-    SIDEBAR_WIDTH_DEFAULT,
-  } from './sidebarWidth';
+  import type { ThreadMeta } from '../../transport/types';
   import type { ChatState } from './state.svelte';
   import { splitView } from './splitView.svelte';
   import StatusBar from './StatusBar.svelte';
   import ThreadSearchModal from './ThreadSearchModal.svelte';
+  import ThreadSidebarFolder from './ThreadSidebarFolder.svelte';
+  import { ThreadSidebarMenus, type CollectionTarget } from './threadSidebarMenus.svelte';
+  import { createSidebarResize } from './threadSidebarResize.svelte';
+  import ThreadSidebarRow from './ThreadSidebarRow.svelte';
+  import type { SidebarRow } from './ThreadSidebarRow.svelte';
 
   let { chat }: { chat: ChatState } = $props();
 
@@ -37,12 +41,8 @@
     collections.refresh().catch(() => {});
   });
 
-  /**
-   * One sidebar row: a chat thread or a collection. Collections share the
-   * thread projection shape (so one grouping pass covers both) plus a `kind`
-   * discriminator that drives the row rendering and the context menu.
-   */
-  type SidebarRow = ThreadMeta & { kind: 'thread' | 'collection' };
+  /** The four sidebar context menus: their state, coordinates and handlers. */
+  const menus = new ThreadSidebarMenus(() => chat);
 
   const threadRows = $derived<SidebarRow[]>(
     threads.list.map((thread) => ({ ...thread, kind: 'thread' as const })),
@@ -105,55 +105,49 @@
       typing ||
       searchOpen ||
       pendingDelete !== null ||
-      pendingGroupDelete !== null ||
-      pendingCollectionDelete !== null
+      menus.pendingGroupDelete !== null ||
+      menus.pendingCollectionDelete !== null
     )
       return;
     event.preventDefault();
     openSearch();
   }
 
+  /**
+   * Row callbacks: the row components report their clicks, right-clicks and
+   * inline rename events back here, where the row's kind picks the thread or
+   * the collection flow.
+   */
+  function rowEditing(row: SidebarRow): boolean {
+    return row.kind === 'collection'
+      ? menus.editingCollectionId === row.id
+      : menus.editingId === row.id;
+  }
+
+  function rowOpen(row: SidebarRow): void {
+    if (row.kind === 'collection') openCollection(row.id);
+    else void open(row.id);
+  }
+
+  function rowMenu(row: SidebarRow, event: MouseEvent): void {
+    if (row.kind === 'collection') menus.openCollectionMenu(row, event);
+    else menus.openMenu(row, event);
+  }
+
+  function rowCommitRename(row: SidebarRow): void {
+    if (row.kind === 'collection') void menus.commitCollectionRename(row.id);
+    else void menus.commitRename(row.id);
+  }
+
+  function rowCancelRename(row: SidebarRow): void {
+    if (row.kind === 'collection') menus.cancelCollectionRename();
+    else menus.cancelRename();
+  }
 
   async function open(id: string): Promise<void> {
     // The store routes the open through the active pane and dedupes: a
     // thread already shown in a pane is activated, never duplicated.
     await splitView.openInActivePane(id);
-  }
-
-  /** The collection shown by the active pane, or null when it is not a collection pane. */
-  function activeCollectionId(): string | null {
-    const pane = splitView.activePane;
-    return pane !== null && pane.kind === 'collection' ? pane.collectionId : null;
-  }
-
-  /** True when the collection is open in a pane other than the active one. */
-  function isCollectionInBackgroundPane(collectionId: string): boolean {
-    const pane = splitView.paneOfCollection(collectionId);
-    return pane !== null && pane.id !== splitView.activePaneId;
-  }
-
-  // --- Split view rewiring (plan task 3) ------------------------------------
-
-  /** The thread the ACTIVE pane shows, or null while the shell is restoring. */
-  function activeThreadId(): string | null {
-    return splitView.activeChatPane()?.chat.threadId ?? null;
-  }
-
-  /** True when the thread is open in a pane other than the active one. */
-  function isInBackgroundPane(threadId: string): boolean {
-    const pane = splitView.paneOfThread(threadId);
-    return pane !== null && pane.id !== splitView.activePaneId;
-  }
-
-  /**
-   * Working status of a row: the pane chat is authoritative when the thread
-   * is open in any pane (its own live turn state); otherwise the active
-   * pane's chat keeps the pre-split background-stash behavior.
-   */
-  function rowStatus(threadId: string): 'streaming' | 'working' | null {
-    const pane = splitView.paneOfThread(threadId);
-    if (pane !== null) return pane.chat.workingStatus(threadId);
-    return chat.workingStatus(threadId);
   }
 
   /** Non-modal split view feedback (no dialog): one toast, auto-dismissed. */
@@ -172,7 +166,7 @@
    * through the toast instead of a dialog.
    */
   async function openInSplitView(thread: ThreadMeta): Promise<void> {
-    closeMenu();
+    menus.closeMenu();
     const result = await splitView.openInSplit(thread.id);
     if (!result.ok) {
       showSplitToast(
@@ -206,7 +200,7 @@
    * through the toast instead of a dialog.
    */
   function openCollectionInSplitView(collection: CollectionTarget): void {
-    closeCollectionMenu();
+    menus.closeCollectionMenu();
     const result = splitView.openCollection(collection.id);
     if (!result.ok) {
       showSplitToast(
@@ -222,7 +216,7 @@
   let pendingDelete = $state<ThreadMeta | null>(null);
 
   function askDelete(thread: ThreadMeta): void {
-    closeMenu();
+    menus.closeMenu();
     pendingDelete = thread;
   }
 
@@ -247,207 +241,21 @@
     if (chat.threadId === id) chat.newThread();
   }
 
-  // --- Context menu + inline rename ---------------------------------------
-
-  let menuFor = $state<ThreadMeta | null>(null);
-  let menuX = $state(0);
-  let menuY = $state(0);
-  let editingId = $state<string | null>(null);
-  let editValue = $state('');
-
-  function openMenu(thread: ThreadMeta, event: MouseEvent): void {
-    menuFor = thread;
-    moveFor = null;
-    enteringNewGroup = false;
-    newGroupValue = '';
-    closeBackgroundMenu();
-    closeGroupMenu();
-    menuX = event.clientX;
-    menuY = event.clientY;
-  }
-
-  function closeMenu(): void {
-    menuFor = null;
-    moveFor = null;
-    enteringNewGroup = false;
-    newGroupValue = '';
-  }
-
-  function startRename(thread: ThreadMeta): void {
-    closeMenu();
-    editingId = thread.id;
-    editValue = effectiveTitle(thread);
-  }
-
-  /** Fork this thread's context into a new thread (roadmap item 5). */
-  function fork(thread: ThreadMeta): void {
-    closeMenu();
-    // The fork opens inside the pane that shows the source thread (plan
-    // risk R2); a thread open in no pane forks through the active pane's
-    // chat, the same live path the pre-split screen used.
-    const pane = splitView.paneOfThread(thread.id);
-    const target = pane !== null ? pane.chat : chat;
-    void target.fork(thread.id);
-  }
-
-  function cancelRename(): void {
-    editingId = null;
-  }
-
-  /**
-   * The visible title of a row: every row, open or not, reads the sidebar
-   * list, the single source the rename events patch. The chat state's title
-   * copy stays persistence-only, so a stale override can never show here.
-   */
-  function effectiveTitle(thread: ThreadMeta): string {
-    return thread.title;
-  }
-
-  async function commitRename(id: string): Promise<void> {
-    // Enter already committed (the input unmounted): the trailing blur of the
-    // removal must be a no-op.
-    if (editingId !== id) return;
-    editingId = null;
-    const thread = threads.list.find((t) => t.id === id);
-    const title = editValue.trim();
-    if (!thread || title === '' || title === effectiveTitle(thread)) return;
-    // A thread open in any pane renames through THAT pane's live ChatState
-    // (plan risk R2): the threads-store snapshot copy must never be mutated
-    // behind an open pane. Only a thread open in no pane keeps the
-    // background load-mutate-save path.
-    const pane = splitView.paneOfThread(id);
-    if (pane !== null) {
-      await pane.chat.rename(title);
-      return;
-    }
-    if (id === chat.threadId) {
-      await chat.rename(title);
-      return;
-    }
-    try {
-      // The load-modify-save runs under the thread's store lock, so a
-      // concurrent save of the same thread can never interleave between the
-      // read and the write.
-      await threads.serialize(id, async ({ load, save }) => {
-        const stored = await load(id);
-        await save({ ...stored, title });
-      });
-    } catch {
-      // Transport failure keeps the previous title; nothing to undo locally.
-      return;
-    }
-    // The backend stores its own name (the first request of a session echoes
-    // it back): a background rename must converge it too, best-effort.
-    void threads.persistBackendRename(id, title);
-  }
-
   /** jsdom has no real focus events: focus and select on mount. */
   function autofocus(node: HTMLInputElement): void {
     node.focus();
     node.select();
   }
 
-  // --- Move to group (roadmap item 9) ---------------------------------------
-
-  /** The thread the move flow targets; non-null switches the menu content. */
-  let moveFor = $state<ThreadMeta | null>(null);
-  let enteringNewGroup = $state(false);
-  let newGroupValue = $state('');
-
-  function startMove(thread: ThreadMeta): void {
-    moveFor = thread;
-    enteringNewGroup = false;
-    newGroupValue = '';
-  }
-
-  function commitNewGroup(): void {
-    const name = newGroupValue.trim();
-    if (name === '') return;
-    void commitGroup(name);
-  }
-
-  /**
-   * Assign (or clear with `null`) the folder group. The open thread goes
-   * through the chat state (its snapshot is authoritative and refreshed on
-   * every turn); every other row through a load-mutate-save round trip.
-   */
-  async function commitGroup(name: string | null): Promise<void> {
-    const thread = moveFor;
-    moveFor = null;
-    enteringNewGroup = false;
-    newGroupValue = '';
-    if (thread === null) return;
-    // A thread open in any pane moves through THAT pane's live ChatState
-    // (plan risk R2); background threads keep the threads-store round trip.
-    const pane = splitView.paneOfThread(thread.id);
-    if (pane !== null) {
-      await pane.chat.moveToGroup(name);
-      return;
-    }
-    if (thread.id === chat.threadId) {
-      await chat.moveToGroup(name);
-      return;
-    }
-    try {
-      await threads.setGroup(thread.id, name);
-    } catch {
-      // Transport failure keeps the previous placement.
-    }
-  }
-
-  /**
-   * Compact count label for the row badge: the raw number, capped at "99+"
-   * so the pill's width stays bounded. The full wording stays on the badge's
-   * accessible label.
-   */
-  function countLabel(count: number): string {
-    return count > 99 ? '99+' : String(count);
-  }
-
   // --- Resizable width -------------------------------------------------------
 
   /**
-   * The sidebar's right edge is a drag handle. The width starts at the
-   * persisted value (or the `--sidebar-w` default), stays inside
-   * [SIDEBAR_WIDTH_MIN, window / 3] and the clamp is recomputed on every
-   * window resize, so an already-dragged width can never outgrow the window.
+   * The sidebar's right edge is a drag handle; see threadSidebarResize for
+   * the width state, the clamp and the drag handlers. The inline style of the
+   * sidebar binds to the width, the handle starts the drag and the window
+   * resize re-clamps it.
    */
-  let sidebarWidth = $state(loadSidebarWidth(window.innerWidth) ?? SIDEBAR_WIDTH_DEFAULT);
-  let dragging = $state(false);
-  let dragStartX = 0;
-  let dragStartWidth = 0;
-
-  function startResize(event: PointerEvent): void {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    dragging = true;
-    dragStartX = event.clientX;
-    dragStartWidth = sidebarWidth;
-    document.body.classList.add('sidebar-resizing');
-  }
-
-  $effect(() => {
-    if (!dragging) return;
-    const move = (event: PointerEvent): void => {
-      sidebarWidth = clampSidebarWidth(dragStartWidth + (event.clientX - dragStartX), window.innerWidth);
-    };
-    const stop = (): void => {
-      dragging = false;
-      document.body.classList.remove('sidebar-resizing');
-      saveSidebarWidth(sidebarWidth);
-    };
-    document.addEventListener('pointermove', move);
-    document.addEventListener('pointerup', stop);
-    return () => {
-      document.removeEventListener('pointermove', move);
-      document.removeEventListener('pointerup', stop);
-    };
-  });
-
-  /** A shrunken window must never leave a wider sidebar behind. */
-  function reclamp(): void {
-    sidebarWidth = clampSidebarWidth(sidebarWidth, window.innerWidth);
-  }
+  const resize = createSidebarResize();
 
   // --- Row state markers (working / unread, per the approved mockup) --------
 
@@ -479,321 +287,37 @@
     const seen = lastSeen[thread.id];
     return seen !== undefined && thread.messageCount > seen;
   }
-
-  // --- Group management (roadmap item 9 follow-up) --------------------------
-
-  /** The thread-list background menu ("New group"), at its own coordinates. */
-  let bgMenuOpen = $state(false);
-  let bgMenuX = $state(0);
-  let bgMenuY = $state(0);
-  /** The background menu is showing its inline name entry. */
-  let creatingGroup = $state(false);
-  let newGroupName = $state('');
-
-  /** The group whose header menu (Rename / Delete) is open. */
-  let groupMenuFor = $state<string | null>(null);
-  let groupMenuX = $state(0);
-  let groupMenuY = $state(0);
-  /** The group being renamed inline in its header row. */
-  let renamingGroup = $state<string | null>(null);
-  let groupRenameValue = $state('');
-  /** The group whose delete confirmation modal is open. */
-  let pendingGroupDelete = $state<string | null>(null);
-
-  /**
-   * Right-click on the thread-list background opens the "New group" menu. A
-   * right-click on a thread row or on a group header belongs to that target:
-   * those elements carry their own handler and this guard leaves their event
-   * alone, so the three targets never overlap.
-   */
-  function openBackgroundMenu(event: MouseEvent): void {
-    const target = event.target as Element | null;
-    if (target?.closest('.thread') || target?.closest('[data-testid="folder-header"]')) return;
-    event.preventDefault();
-    closeMenu();
-    closeGroupMenu();
-    bgMenuOpen = true;
-    creatingGroup = false;
-    newGroupName = '';
-    creatingCollection = false;
-    newCollectionName = '';
-    bgMenuX = event.clientX;
-    bgMenuY = event.clientY;
-  }
-
-  function closeBackgroundMenu(): void {
-    bgMenuOpen = false;
-    creatingGroup = false;
-    newGroupName = '';
-    creatingCollection = false;
-    newCollectionName = '';
-  }
-
-  /** The "New group" item switches the menu into its inline name entry. */
-  function startNewGroup(): void {
-    creatingGroup = true;
-    newGroupName = '';
-  }
-
-  /**
-   * Commit the background "New group" entry. A blank name is dropped. A name
-   * that already exists (case-insensitive, after trimming) is not duplicated:
-   * the persisted list is deduplicated, so the entry simply closes and the
-   * existing group stays as it is.
-   */
-  async function commitNewGroupFromBackground(): Promise<void> {
-    const name = newGroupName.trim();
-    closeBackgroundMenu();
-    if (name === '') return;
-    try {
-      await groups.create(name);
-    } catch {
-      // A transport failure leaves the previous group list in place.
-    }
-  }
-
-  function openGroupMenu(name: string, event: MouseEvent): void {
-    event.preventDefault();
-    event.stopPropagation();
-    closeMenu();
-    closeBackgroundMenu();
-    groupMenuFor = name;
-    groupMenuX = event.clientX;
-    groupMenuY = event.clientY;
-  }
-
-  function closeGroupMenu(): void {
-    groupMenuFor = null;
-  }
-
-  function startGroupRename(name: string): void {
-    closeGroupMenu();
-    renamingGroup = name;
-    groupRenameValue = name;
-  }
-
-  /** Escape and blur cancel the inline rename; nothing is persisted. */
-  function cancelGroupRename(): void {
-    renamingGroup = null;
-  }
-
-  /**
-   * Commit the inline group rename. Enter saves; Escape and blur cancel. A
-   * blank name is rejected and a name equal to the current one
-   * (case-insensitively) is a no-op. The shell renames the group and re-files
-   * its threads, then the sidebar list is refreshed so the rows follow.
-   */
-  async function commitGroupRename(name: string): Promise<void> {
-    // Enter already committed (the input unmounted): the trailing blur of the
-    // removal must be a no-op.
-    if (renamingGroup !== name) return;
-    renamingGroup = null;
-    const next = groupRenameValue.trim();
-    if (next === '' || next.toLowerCase() === name.toLowerCase()) return;
-    try {
-      await groups.rename(name, next);
-      // Every pane chat carrying the old group override must follow the
-      // rename: a stale override would resurrect the dropped name on that
-      // pane's next regular snapshot save.
-      for (const pane of splitView.chatPanes()) pane.chat.applyGroupRename(name, next);
-      // Collections share the folder namespace: re-file them so a renamed
-      // group never strands a collection under a name the group list dropped.
-      await collections.renameGroup(name, next);
-      await threads.refresh();
-    } catch {
-      // A transport failure keeps the previous name everywhere.
-    }
-  }
-
-  function askGroupDelete(name: string): void {
-    closeGroupMenu();
-    pendingGroupDelete = name;
-  }
-
-  function cancelGroupDelete(): void {
-    pendingGroupDelete = null;
-  }
-
-  /**
-   * Confirm the group delete: the group leaves the persisted list and its
-   * threads lose their group, so they reappear ungrouped. No chat is deleted;
-   * the thread list is refreshed so the sidebar shows the ungrouped rows.
-   */
-  async function removeGroup(): Promise<void> {
-    const name = pendingGroupDelete;
-    pendingGroupDelete = null;
-    if (name === null) return;
-    try {
-      await groups.remove(name);
-      // The group override must leave every pane chat showing a thread of
-      // the deleted group, so no pane's next snapshot save resurrects it.
-      for (const pane of splitView.chatPanes()) pane.chat.clearGroup(name);
-      // Collections share the folder namespace: ungroup them so a deleted
-      // group never resurrects as a phantom folder header.
-      await collections.clearGroup(name);
-      await threads.refresh();
-    } catch {
-      // The group and its threads stay as they were.
-    }
-  }
-
-  // --- Collections (desktop-local forwarded-message canvases) ---------------
-
-  /** The collection fields the sidebar menus need (a row carries no more). */
-  type CollectionTarget = Pick<CollectionMeta, 'id' | 'title'>;
-
-  /** The collection whose context menu is open. */
-  let collectionMenuFor = $state<CollectionTarget | null>(null);
-  let collectionMenuX = $state(0);
-  let collectionMenuY = $state(0);
-  /** The collection the "Move to group" flow targets; non-null switches the menu. */
-  let collectionMoveFor = $state<CollectionTarget | null>(null);
-  /** The collection being renamed inline. */
-  let editingCollectionId = $state<string | null>(null);
-  /** The collection whose delete confirmation modal is open. */
-  let pendingCollectionDelete = $state<CollectionTarget | null>(null);
-  /** The background menu is showing its inline "New collection" name entry. */
-  let creatingCollection = $state(false);
-  let newCollectionName = $state('');
-
-  function openCollectionMenu(meta: CollectionTarget, event: MouseEvent): void {
-    event.preventDefault();
-    menuFor = null;
-    moveFor = null;
-    closeBackgroundMenu();
-    closeGroupMenu();
-    collectionMoveFor = null;
-    enteringNewGroup = false;
-    newGroupValue = '';
-    collectionMenuFor = meta;
-    collectionMenuX = event.clientX;
-    collectionMenuY = event.clientY;
-  }
-
-  function closeCollectionMenu(): void {
-    collectionMenuFor = null;
-    collectionMoveFor = null;
-    enteringNewGroup = false;
-    newGroupValue = '';
-  }
-
-  function startCollectionRename(meta: CollectionTarget): void {
-    closeCollectionMenu();
-    editingCollectionId = meta.id;
-    editValue = meta.title;
-  }
-
-  function cancelCollectionRename(): void {
-    editingCollectionId = null;
-  }
-
-  async function commitCollectionRename(id: string): Promise<void> {
-    // Enter already committed (the input unmounted): the trailing blur of the
-    // removal must be a no-op.
-    if (editingCollectionId !== id) return;
-    editingCollectionId = null;
-    const meta = collections.list.find((c) => c.id === id);
-    const title = editValue.trim();
-    if (!meta || title === '' || title === meta.title) return;
-    try {
-      await collections.rename(id, title);
-    } catch {
-      // Transport failure keeps the previous title.
-    }
-  }
-
-  function startCollectionMove(meta: CollectionTarget): void {
-    collectionMoveFor = meta;
-    enteringNewGroup = false;
-    newGroupValue = '';
-  }
-
-  function commitNewCollectionGroup(): void {
-    const name = newGroupValue.trim();
-    if (name === '') return;
-    void commitCollectionGroup(name);
-  }
-
-  async function commitCollectionGroup(name: string | null): Promise<void> {
-    const meta = collectionMoveFor;
-    collectionMoveFor = null;
-    enteringNewGroup = false;
-    newGroupValue = '';
-    if (meta === null) return;
-    try {
-      await collections.setGroup(meta.id, name);
-    } catch {
-      // Transport failure keeps the previous placement.
-    }
-  }
-
-  function askCollectionDelete(meta: CollectionTarget): void {
-    closeCollectionMenu();
-    pendingCollectionDelete = meta;
-  }
-
-  function cancelCollectionDelete(): void {
-    pendingCollectionDelete = null;
-  }
-
-  async function removeCollection(): Promise<void> {
-    const meta = pendingCollectionDelete;
-    pendingCollectionDelete = null;
-    if (meta === null) return;
-    try {
-      await collections.remove(meta.id);
-    } catch {
-      // Deletion failed: keep the row as-is.
-    }
-  }
-
-  /** The background menu's "New collection" item switches into its name entry. */
-  function startNewCollection(): void {
-    creatingCollection = true;
-    newCollectionName = '';
-  }
-
-  async function commitNewCollection(): Promise<void> {
-    const name = newCollectionName.trim();
-    closeBackgroundMenu();
-    if (name === '') return;
-    try {
-      await collections.create(name);
-    } catch {
-      // A transport failure leaves the previous list in place.
-    }
-  }
 </script>
 
 <svelte:window
-  onresize={reclamp}
+  onresize={resize.reclamp}
   onpointerdown={(event) => {
     const target = event.target as Element | null;
-    if (menuFor !== null && !target?.closest('[data-thread-menu]')) {
-      closeMenu();
+    if (menus.menuFor !== null && !target?.closest('[data-thread-menu]')) {
+      menus.closeMenu();
     }
-    if (bgMenuOpen && !target?.closest('[data-sidebar-menu]')) {
-      closeBackgroundMenu();
+    if (menus.bgMenuOpen && !target?.closest('[data-sidebar-menu]')) {
+      menus.closeBackgroundMenu();
     }
-    if (groupMenuFor !== null && !target?.closest('[data-group-menu]')) {
-      closeGroupMenu();
+    if (menus.groupMenuFor !== null && !target?.closest('[data-group-menu]')) {
+      menus.closeGroupMenu();
     }
-    if (collectionMenuFor !== null && !target?.closest('[data-collection-menu]')) {
-      closeCollectionMenu();
+    if (menus.collectionMenuFor !== null && !target?.closest('[data-collection-menu]')) {
+      menus.closeCollectionMenu();
     }
   }}
   onkeydown={(event) => {
-    if (event.key === 'Escape' && editingId === null && editingCollectionId === null) {
-      closeMenu();
-      closeBackgroundMenu();
-      closeGroupMenu();
-      closeCollectionMenu();
+    if (event.key === 'Escape' && menus.editingId === null && menus.editingCollectionId === null) {
+      menus.closeMenu();
+      menus.closeBackgroundMenu();
+      menus.closeGroupMenu();
+      menus.closeCollectionMenu();
     }
     handleShortcut(event);
   }}
 />
 
-<aside class="sidebar" aria-label="Threads" style="width: {sidebarWidth}px;">
+<aside class="sidebar" aria-label="Threads" style="width: {resize.width}px;">
   <div class="sidebar-header">
     <!-- The new chat starts in the ACTIVE chat pane, or in the nearest one
          when a file pane is active (plan task 3). -->
@@ -834,210 +358,42 @@
     </button>
   </div>
 
-  <nav class="thread-scroll" data-testid="thread-scroll" oncontextmenu={openBackgroundMenu}>
-    {#snippet threadRow(thread: ThreadMeta)}
-      {@const status = rowStatus(thread.id)}
-      {@const unread = isUnread(thread)}
-      <div
-        class="thread"
-        class:active={thread.id === activeThreadId()}
-        class:in-pane={isInBackgroundPane(thread.id)}
-        class:working={status !== null}
-        class:unread={unread}
-        class:has-count={thread.messageCount > 0}
-        class:has-flags={playback.ownerChatId === thread.id || status !== null || unread}
-      >
-        <button
-          type="button"
-          class="thread-open"
-          onclick={() => open(thread.id)}
-          oncontextmenu={(event) => openMenu(thread, event)}
-          data-testid="thread-item"
-        >
-          {#if editingId === thread.id}
-            <input
-              class="t-edit"
-              data-testid="thread-rename-input"
-              bind:value={editValue}
-              use:autofocus
-              onkeydown={(event) => {
-                if (event.key === 'Enter') {
-                  event.preventDefault();
-                  void commitRename(thread.id);
-                } else if (event.key === 'Escape') {
-                  cancelRename();
-                }
-              }}
-              onblur={() => void commitRename(thread.id)}
-            />
-          {:else}
-            <span class="t-title">{effectiveTitle(thread)}</span>
-          {/if}
-          <span class="t-meta">
-            {#if thread.lastModel}<span class="t-model">{thread.lastModel}</span>{/if}
-            {#if status !== null}<span class="t-work" data-testid="thread-working-status"
-                >{status === 'streaming' ? 'streaming' : 'working'}</span
-              >{/if}
-          </span>
-        </button>
-        {#if playback.ownerChatId === thread.id || thread.messageCount > 0 || status !== null || unread}
-          <span class="t-flags">
-            {#if playback.ownerChatId === thread.id}
-              <!-- Sound anchor (approved mockup): marks the chat that owns the
-                   global playback channel. Purely store-driven, it follows the
-                   channel on take-over and disappears on stop; dimmed while
-                   the channel is paused. -->
-              <span
-                class="t-sound"
-                class:paused={!playback.playing}
-                aria-hidden="true"
-                title={playback.playing ? 'Playing audio' : 'Playback paused'}
-                data-testid="thread-sound-anchor"
-              >
-                <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-                  <path
-                    d="M1.5 4.5h1.8L6 2v8L3.3 7.5H1.5z"
-                    fill="currentColor"
-                  />
-                  <path
-                    d="M8 4a2.6 2.6 0 010 4M9.6 2.8a4.6 4.6 0 010 6.4"
-                    stroke="currentColor"
-                    stroke-width="1.1"
-                    stroke-linecap="round"
-                  />
-                </svg>
-              </span>
-            {/if}
-            {#if thread.messageCount > 0}
-              <span
-                class="t-count"
-                title="{thread.messageCount} unread messages"
-                aria-label="{thread.messageCount} unread messages"
-                data-testid="thread-count"
-              >{countLabel(thread.messageCount)}</span>
-            {/if}
-            {#if status !== null}
-              <span
-                class="t-working"
-                aria-hidden="true"
-                title={status === 'streaming' ? 'Turn in progress' : 'Working in background'}
-                data-testid="thread-working-ring"
-              ></span>
-            {/if}
-            {#if unread}
-              <span
-                class="t-unread"
-                aria-hidden="true"
-                title="Unread content"
-                data-testid="thread-unread-dot"
-              ></span>
-            {/if}
-          </span>
-        {/if}
-      </div>
-    {/snippet}
-
-    {#snippet collectionRow(row: SidebarRow)}
-      <div
-        class="thread"
-        class:active={activeCollectionId() === row.id}
-        class:in-pane={isCollectionInBackgroundPane(row.id)}
-      >
-        <button
-          type="button"
-          class="thread-open"
-          onclick={() => openCollection(row.id)}
-          oncontextmenu={(event) => openCollectionMenu(row, event)}
-          data-testid="collection-item"
-        >
-          {#if editingCollectionId === row.id}
-            <input
-              class="t-edit"
-              data-testid="collection-rename-input"
-              bind:value={editValue}
-              use:autofocus
-              onkeydown={(event) => {
-                if (event.key === 'Enter') {
-                  event.preventDefault();
-                  void commitCollectionRename(row.id);
-                } else if (event.key === 'Escape') {
-                  cancelCollectionRename();
-                }
-              }}
-              onblur={() => void commitCollectionRename(row.id)}
-            />
-          {:else}
-            <span class="t-title">{row.title}</span>
-          {/if}
-          <span class="t-meta">
-            <span class="t-model" data-testid="collection-subtitle">collection</span>
-          </span>
-        </button>
-      </div>
+  <nav class="thread-scroll" data-testid="thread-scroll" oncontextmenu={(event) => menus.openBackgroundMenu(event)}>
+    {#snippet rowItem(row: SidebarRow)}
+      <ThreadSidebarRow
+        {chat}
+        {row}
+        editing={rowEditing(row)}
+        unread={isUnread(row)}
+        bind:editValue={menus.editValue}
+        onopen={rowOpen}
+        onmenu={rowMenu}
+        oncommitrename={rowCommitRename}
+        oncancelrename={rowCancelRename}
+      />
     {/snippet}
 
     {#each partition.folders as folder (folder.name)}
-      {#if renamingGroup === folder.name}
-        <div class="thread-group folder-header">
-          <input
-            class="g-edit"
-            data-testid="group-rename-input"
-            bind:value={groupRenameValue}
-            use:autofocus
-            onkeydown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault();
-                void commitGroupRename(folder.name);
-              } else if (event.key === 'Escape') {
-                cancelGroupRename();
-              }
-            }}
-            onblur={cancelGroupRename}
-          />
-        </div>
-      {:else}
-        <button
-          type="button"
-          class="thread-group folder-header"
-          onclick={() => toggleFolder(folder.name)}
-          oncontextmenu={(event) => openGroupMenu(folder.name, event)}
-          aria-expanded={!collapsedFolders[folder.name]}
-          data-testid="folder-header"
-        >
-          <svg
-            class="chev"
-            class:collapsed={collapsedFolders[folder.name]}
-            width="8"
-            height="8"
-            viewBox="0 0 8 8"
-            fill="none"
-            aria-hidden="true"
-          ><path d="M2 1l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span class="folder-name">{folder.name}</span>
-          <span class="folder-count">{folder.threads.length}</span>
-        </button>
-      {/if}
-      {#if !collapsedFolders[folder.name]}
-        <div class="thread-group-items" role="group" aria-label="{folder.name} group">
-          {#each folder.threads as row (row.id)}
-            {#if row.kind === 'collection'}
-              {@render collectionRow(row)}
-            {:else}
-              {@render threadRow(row)}
-            {/if}
-          {/each}
-        </div>
-      {/if}
+      <ThreadSidebarFolder
+        {folder}
+        collapsed={!!collapsedFolders[folder.name]}
+        renaming={menus.renamingGroup === folder.name}
+        bind:renameValue={menus.groupRenameValue}
+        ontoggle={() => toggleFolder(folder.name)}
+        onmenu={(event) => menus.openGroupMenu(folder.name, event)}
+        onrenamecommit={() => void menus.commitGroupRename(folder.name)}
+        onrenamecancel={() => menus.cancelGroupRename()}
+      >
+        {#each folder.threads as row (row.id)}
+          {@render rowItem(row)}
+        {/each}
+      </ThreadSidebarFolder>
     {/each}
     {#each ageGroups as group (group.key)}
       <div class="thread-group" id="thread-group-{group.key}">{group.label}</div>
       <div class="thread-group-items" role="group" aria-labelledby="thread-group-{group.key}">
         {#each group.threads as row (row.id)}
-          {#if row.kind === 'collection'}
-            {@render collectionRow(row)}
-          {:else}
-            {@render threadRow(row)}
-          {/if}
+          {@render rowItem(row)}
         {/each}
       </div>
     {/each}
@@ -1054,27 +410,27 @@
     aria-orientation="vertical"
     aria-label="Resize sidebar"
     data-testid="sidebar-resize-handle"
-    onpointerdown={startResize}
+    onpointerdown={resize.startResize}
     oncontextmenu={(event) => event.preventDefault()}
   ></div>
 </aside>
 
-{#if menuFor !== null}
+{#if menus.menuFor !== null}
   <div
     class="ctx-menu"
     role="menu"
     data-thread-menu=""
     data-testid="thread-context-menu"
-    style="left: {menuX}px; top: {menuY}px;"
+    style="left: {menus.menuX}px; top: {menus.menuY}px;"
   >
-    {#if moveFor === null}
+    {#if menus.moveFor === null}
       <!-- Split view entry (plan task 3, owner follow-up): first item,
            accented, with a separator below it. -->
       <button
         type="button"
         class="ctx-item is-new"
         role="menuitem"
-        onclick={() => menuFor !== null && void openInSplitView(menuFor)}
+        onclick={() => menus.menuFor !== null && void openInSplitView(menus.menuFor)}
         data-testid="thread-split-action"
       >
         Open in split view
@@ -1084,7 +440,7 @@
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={() => menuFor !== null && startRename(menuFor)}
+        onclick={() => menus.menuFor !== null && menus.startRename(menus.menuFor)}
         data-testid="thread-rename-action"
       >
         Rename
@@ -1093,7 +449,7 @@
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={() => menuFor !== null && startMove(menuFor)}
+        onclick={() => menus.menuFor !== null && menus.startMove(menus.menuFor)}
         data-testid="thread-move-action"
       >
         Move to group
@@ -1103,7 +459,7 @@
         class="ctx-item"
         role="menuitem"
         disabled={chat.forking}
-        onclick={() => menuFor !== null && fork(menuFor)}
+        onclick={() => menus.menuFor !== null && menus.fork(menus.menuFor)}
         data-testid="thread-fork-action"
       >
         {chat.forking ? 'Forking…' : 'Fork'}
@@ -1112,7 +468,7 @@
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={() => menuFor !== null && askDelete(menuFor)}
+        onclick={() => menus.menuFor !== null && askDelete(menus.menuFor)}
         data-testid="thread-delete-action"
       >
         Delete thread
@@ -1123,25 +479,25 @@
           type="button"
           class="ctx-item"
           role="menuitem"
-          onclick={() => void commitGroup(folder.name)}
+          onclick={() => void menus.commitGroup(folder.name)}
           data-testid="folder-option"
         >
           {folder.name}
         </button>
       {/each}
-      {#if enteringNewGroup}
+      {#if menus.enteringNewGroup}
         <input
           class="g-edit"
           placeholder="New group name"
           data-testid="new-group-input"
-          bind:value={newGroupValue}
+          bind:value={menus.newGroupValue}
           use:autofocus
           onkeydown={(event) => {
             if (event.key === 'Enter') {
               event.preventDefault();
-              commitNewGroup();
+              menus.commitNewGroup();
             } else if (event.key === 'Escape') {
-              closeMenu();
+              menus.closeMenu();
             }
           }}
         />
@@ -1150,7 +506,7 @@
           type="button"
           class="ctx-item"
           role="menuitem"
-          onclick={() => (enteringNewGroup = true)}
+          onclick={() => (menus.enteringNewGroup = true)}
           data-testid="new-group-action"
         >
           New group…
@@ -1160,7 +516,7 @@
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={() => void commitGroup(null)}
+        onclick={() => void menus.commitGroup(null)}
         data-testid="no-group-action"
       >
         No group
@@ -1169,43 +525,43 @@
   </div>
 {/if}
 
-{#if bgMenuOpen}
+{#if menus.bgMenuOpen}
   <div
     class="ctx-menu"
     role="menu"
     data-sidebar-menu=""
     data-testid="sidebar-context-menu"
-    style="left: {bgMenuX}px; top: {bgMenuY}px;"
+    style="left: {menus.bgMenuX}px; top: {menus.bgMenuY}px;"
   >
-    {#if creatingGroup}
+    {#if menus.creatingGroup}
       <input
         class="g-edit"
         placeholder="New group name"
         data-testid="new-group-input"
-        bind:value={newGroupName}
+        bind:value={menus.newGroupName}
         use:autofocus
         onkeydown={(event) => {
           if (event.key === 'Enter') {
             event.preventDefault();
-            void commitNewGroupFromBackground();
+            void menus.commitNewGroupFromBackground();
           } else if (event.key === 'Escape') {
-            closeBackgroundMenu();
+            menus.closeBackgroundMenu();
           }
         }}
       />
-    {:else if creatingCollection}
+    {:else if menus.creatingCollection}
       <input
         class="g-edit"
         placeholder="New collection name"
         data-testid="new-collection-input"
-        bind:value={newCollectionName}
+        bind:value={menus.newCollectionName}
         use:autofocus
         onkeydown={(event) => {
           if (event.key === 'Enter') {
             event.preventDefault();
-            void commitNewCollection();
+            void menus.commitNewCollection();
           } else if (event.key === 'Escape') {
-            closeBackgroundMenu();
+            menus.closeBackgroundMenu();
           }
         }}
       />
@@ -1214,7 +570,7 @@
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={startNewGroup}
+        onclick={() => menus.startNewGroup()}
         data-testid="sidebar-new-group-action"
       >
         New group
@@ -1223,7 +579,7 @@
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={startNewCollection}
+        onclick={() => menus.startNewCollection()}
         data-testid="sidebar-new-collection-action"
       >
         New collection
@@ -1232,19 +588,19 @@
   </div>
 {/if}
 
-{#if groupMenuFor !== null}
+{#if menus.groupMenuFor !== null}
   <div
     class="ctx-menu"
     role="menu"
     data-group-menu=""
     data-testid="group-context-menu"
-    style="left: {groupMenuX}px; top: {groupMenuY}px;"
+    style="left: {menus.groupMenuX}px; top: {menus.groupMenuY}px;"
   >
     <button
       type="button"
       class="ctx-item"
       role="menuitem"
-      onclick={() => groupMenuFor !== null && startGroupRename(groupMenuFor)}
+      onclick={() => menus.groupMenuFor !== null && menus.startGroupRename(menus.groupMenuFor)}
       data-testid="group-rename-action"
     >
       Rename
@@ -1253,7 +609,7 @@
       type="button"
       class="ctx-item"
       role="menuitem"
-      onclick={() => groupMenuFor !== null && askGroupDelete(groupMenuFor)}
+      onclick={() => menus.groupMenuFor !== null && menus.askGroupDelete(menus.groupMenuFor)}
       data-testid="group-delete-action"
     >
       Delete
@@ -1261,20 +617,20 @@
   </div>
 {/if}
 
-{#if collectionMenuFor !== null}
+{#if menus.collectionMenuFor !== null}
   <div
     class="ctx-menu"
     role="menu"
     data-collection-menu=""
     data-testid="collection-context-menu"
-    style="left: {collectionMenuX}px; top: {collectionMenuY}px;"
+    style="left: {menus.collectionMenuX}px; top: {menus.collectionMenuY}px;"
   >
-    {#if collectionMoveFor === null}
+    {#if menus.collectionMoveFor === null}
       <button
         type="button"
         class="ctx-item is-new"
         role="menuitem"
-        onclick={() => collectionMenuFor !== null && openCollectionInSplitView(collectionMenuFor)}
+        onclick={() => menus.collectionMenuFor !== null && openCollectionInSplitView(menus.collectionMenuFor)}
         data-testid="collection-split-action"
       >
         Open in split view
@@ -1284,7 +640,7 @@
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={() => collectionMenuFor !== null && startCollectionRename(collectionMenuFor)}
+        onclick={() => menus.collectionMenuFor !== null && menus.startCollectionRename(menus.collectionMenuFor)}
         data-testid="collection-rename-action"
       >
         Rename
@@ -1293,7 +649,7 @@
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={() => collectionMenuFor !== null && startCollectionMove(collectionMenuFor)}
+        onclick={() => menus.collectionMenuFor !== null && menus.startCollectionMove(menus.collectionMenuFor)}
         data-testid="collection-move-action"
       >
         Move to group
@@ -1302,7 +658,7 @@
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={() => collectionMenuFor !== null && askCollectionDelete(collectionMenuFor)}
+        onclick={() => menus.collectionMenuFor !== null && menus.askCollectionDelete(menus.collectionMenuFor)}
         data-testid="collection-delete-action"
       >
         Delete collection
@@ -1313,25 +669,25 @@
           type="button"
           class="ctx-item"
           role="menuitem"
-          onclick={() => void commitCollectionGroup(folder.name)}
+          onclick={() => void menus.commitCollectionGroup(folder.name)}
           data-testid="folder-option"
         >
           {folder.name}
         </button>
       {/each}
-      {#if enteringNewGroup}
+      {#if menus.enteringNewGroup}
         <input
           class="g-edit"
           placeholder="New group name"
           data-testid="new-group-input"
-          bind:value={newGroupValue}
+          bind:value={menus.newGroupValue}
           use:autofocus
           onkeydown={(event) => {
             if (event.key === 'Enter') {
               event.preventDefault();
-              commitNewCollectionGroup();
+              menus.commitNewCollectionGroup();
             } else if (event.key === 'Escape') {
-              closeCollectionMenu();
+              menus.closeCollectionMenu();
             }
           }}
         />
@@ -1340,7 +696,7 @@
           type="button"
           class="ctx-item"
           role="menuitem"
-          onclick={() => (enteringNewGroup = true)}
+          onclick={() => (menus.enteringNewGroup = true)}
           data-testid="new-group-action"
         >
           New group…
@@ -1350,7 +706,7 @@
         type="button"
         class="ctx-item"
         role="menuitem"
-        onclick={() => void commitCollectionGroup(null)}
+        onclick={() => void menus.commitCollectionGroup(null)}
         data-testid="no-group-action"
       >
         No group
@@ -1359,15 +715,15 @@
   </div>
 {/if}
 
-{#if pendingGroupDelete !== null}
+{#if menus.pendingGroupDelete !== null}
   <ConfirmDialog
     title="Delete group"
-    onconfirm={() => void removeGroup()}
-    oncancel={cancelGroupDelete}
+    onconfirm={() => void menus.removeGroup()}
+    oncancel={() => menus.cancelGroupDelete()}
   >
     <p class="del-text">
       Delete group
-      <span class="del-title" title={pendingGroupDelete}>"{pendingGroupDelete}"</span>?
+      <span class="del-title" title={menus.pendingGroupDelete}>"{menus.pendingGroupDelete}"</span>?
     </p>
     <p>
       The chats in this group are not deleted: they stay in your sidebar and simply become
@@ -1376,16 +732,16 @@
   </ConfirmDialog>
 {/if}
 
-{#if pendingCollectionDelete !== null}
+{#if menus.pendingCollectionDelete !== null}
   <ConfirmDialog
     title="Delete collection"
-    onconfirm={() => void removeCollection()}
-    oncancel={cancelCollectionDelete}
+    onconfirm={() => void menus.removeCollection()}
+    oncancel={() => menus.cancelCollectionDelete()}
   >
     <p class="del-text">
       Delete collection
-      <span class="del-title" title={pendingCollectionDelete.title}
-        >"{pendingCollectionDelete.title}"</span
+      <span class="del-title" title={menus.pendingCollectionDelete.title}
+        >"{menus.pendingCollectionDelete.title}"</span
       >?
     </p>
     <p>This action cannot be undone.</p>
@@ -1511,43 +867,6 @@
     padding: var(--sp-3) var(--sp-2) var(--sp-1);
   }
 
-  /* Collapsible folder header (roadmap item 9): same look as the age labels,
-     plus the chevron and thread count. */
-  .folder-header {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    width: 100%;
-    border: none;
-    background: none;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .folder-header .chev {
-    flex: none;
-    transform: rotate(90deg);
-    transition: transform 120ms ease;
-  }
-
-  .folder-header .chev.collapsed {
-    transform: rotate(0deg);
-  }
-
-  .folder-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .folder-count {
-    flex: none;
-    margin-left: auto;
-    font-weight: 400;
-    letter-spacing: 0;
-    text-transform: none;
-  }
-
   .g-edit {
     display: block;
     width: 100%;
@@ -1562,182 +881,6 @@
 
   .g-edit:focus {
     outline: none;
-  }
-
-  .thread {
-    display: flex;
-    align-items: center;
-    border-radius: var(--r-md);
-    color: var(--text-secondary);
-  }
-
-  .thread:hover {
-    background: var(--bg-panel);
-    color: var(--text-primary);
-  }
-
-  .thread.active {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-  }
-
-  .thread-open {
-    flex: 1;
-    min-width: 0;
-    text-align: left;
-    padding: 8px 10px;
-  }
-
-  .thread.active .t-title {
-    color: var(--accent-text);
-  }
-
-  .t-title {
-    display: block;
-    font-size: var(--fs-sm);
-    font-weight: 500;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .t-edit {
-    display: block;
-    width: 100%;
-    min-width: 0;
-    padding: 1px 4px;
-    border: 1px solid var(--accent);
-    border-radius: var(--r-sm);
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    font-size: var(--fs-sm);
-    font-weight: 500;
-  }
-
-  .t-edit:focus {
-    outline: none;
-  }
-
-  /* Row state markers (count pill / working / unread), per the approved
-     ui-mockup: one flags row at the right edge, vertically centered. */
-  .thread {
-    position: relative;
-  }
-
-  .t-flags {
-    position: absolute;
-    top: 50%;
-    right: 10px;
-    transform: translateY(-50%);
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    pointer-events: none;
-  }
-
-  .t-unread {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--accent);
-    box-shadow: 0 0 6px var(--accent-shadow);
-  }
-
-  .thread.unread .t-title {
-    color: var(--text-primary);
-    font-weight: 600;
-  }
-
-  .t-working {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    border: 2px solid var(--accent-dim);
-    border-top-color: var(--accent);
-    animation: t-spin 0.9s linear infinite;
-  }
-
-  @keyframes t-spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  /* Reserve space so ellipsized titles never slide under the flags. */
-  .thread.has-flags .t-title {
-    padding-right: 24px;
-  }
-
-  /* The count badge lives in the flags row at the right edge; the widest
-     combo (99+ pill + spinner + dot) reserves room so neither the title nor
-     the meta line slides under the flags on a 268px sidebar. */
-  .thread.has-count .t-title,
-  .thread.has-count .t-meta {
-    padding-right: 58px;
-  }
-
-  /* The meta lane shares the same reserve: the model ellipsizes before the
-     row's flags instead of running under them. */
-  .thread.has-flags .t-meta {
-    padding-right: 24px;
-  }
-
-  /* The meta lane: model, then the working status. The lane shrinks as a
-     whole (min-width 0) so a long model name ellipsizes instead of pushing
-     the row wide. */
-  .t-meta {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-width: 0;
-    font-size: var(--fs-xs);
-    color: var(--text-faint);
-  }
-
-  .t-model {
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-  }
-
-  .t-count {
-    flex: none;
-    min-width: 20px;
-    padding: 1px 5px;
-    border-radius: var(--r-full);
-    background: var(--accent-dim);
-    border: 1px solid var(--accent-ring);
-    color: var(--accent-text);
-    font-size: 10px;
-    font-weight: 600;
-    line-height: 1.4;
-    text-align: center;
-    font-variant-numeric: tabular-nums;
-    box-sizing: border-box;
-  }
-
-  .t-work {
-    flex: none;
-    color: var(--accent-text);
-    font-weight: 500;
-  }
-
-  /* Sound anchor icon (global playback channel owner): sits at the front of
-     the flags lane, dimmed while the channel is paused. */
-  .t-sound {
-    flex: none;
-    display: flex;
-    align-items: center;
-    color: var(--accent);
-  }
-
-  .t-sound.paused {
-    opacity: 0.45;
-  }
-
-  .t-work::before {
-    content: '\00b7 ';
-    color: var(--text-faint);
   }
 
   .del-text {
@@ -1800,13 +943,6 @@
     height: 1px;
     margin: 4px 2px;
     background: var(--border);
-  }
-
-  /* A thread open in a NON-active pane (plan task 3): a subtle left accent
-     bar via an inset box shadow, so the row's layout never shifts. The
-     active pane's row keeps the .active fill instead. */
-  .thread.in-pane {
-    box-shadow: inset 2px 0 0 var(--accent-dim);
   }
 
   /* Non-modal toast for split view limits and load failures. */
