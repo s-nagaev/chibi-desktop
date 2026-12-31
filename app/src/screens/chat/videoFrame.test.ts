@@ -1,10 +1,14 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   captureVideoFrame,
   DEFAULT_FRAME_TIME,
   FRAME_ERRORS,
+  MIN_PRESENTED_FRAME_RATE,
+  presentedFrameTolerance,
+  resolveCaptureBudgets,
   resolveFrameTime,
+  type CaptureStageLog,
   type FrameCanvas,
 } from './videoFrame';
 
@@ -56,8 +60,15 @@ function makeCanvas(dataUrl = 'data:image/jpeg;base64,FRAME'): FakeCanvas {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+beforeEach(() => {
+  // The default stage logger writes a line per capture stage; the suite keeps
+  // its output readable, and the dedicated test reads this spy back.
+  vi.spyOn(console, 'info').mockImplementation(() => {});
 });
 
 interface PresentedFrameStub {
@@ -469,5 +480,304 @@ describe('captureVideoFrame', () => {
     } finally {
       delete (document as { hidden?: unknown }).hidden;
     }
+  });
+});
+
+describe('presentedFrameTolerance', () => {
+  it('covers a whole 23.976 fps frame, which the old 1/24 s window did not', () => {
+    const frameDuration = 1 / MIN_PRESENTED_FRAME_RATE;
+    // The deterministic bug: 23.976 fps frames last longer than 1/24 s.
+    expect(frameDuration).toBeGreaterThan(1 / 24);
+    expect(presentedFrameTolerance()).toBeGreaterThanOrEqual(frameDuration);
+    expect(presentedFrameTolerance(23.976)).toBeGreaterThanOrEqual(1 / 23.976);
+  });
+
+  it('keeps the 1/24 s window for faster frame rates', () => {
+    expect(presentedFrameTolerance(30)).toBeCloseTo(1 / 24, 10);
+    expect(presentedFrameTolerance(60)).toBeCloseTo(1 / 24, 10);
+  });
+
+  it('widens the window past one frame for a slow frame rate', () => {
+    expect(presentedFrameTolerance(12)).toBeGreaterThan(1 / 12);
+  });
+
+  it('falls back to the slowest common frame rate for an unusable one', () => {
+    const fallback = presentedFrameTolerance();
+    expect(presentedFrameTolerance(0)).toBe(fallback);
+    expect(presentedFrameTolerance(Number.NaN)).toBe(fallback);
+    expect(presentedFrameTolerance(Number.POSITIVE_INFINITY)).toBe(fallback);
+  });
+});
+
+describe('resolveCaptureBudgets', () => {
+  it('keeps a 720p video on the baseline five seconds per stage', () => {
+    expect(resolveCaptureBudgets(1280, 720)).toEqual({ stageMs: 5000, totalMs: 15000, scale: 1 });
+  });
+
+  it('doubles the stage budget for 1080p', () => {
+    expect(resolveCaptureBudgets(1920, 1080)).toEqual({
+      stageMs: 10000,
+      totalMs: 20000,
+      scale: 2,
+    });
+  });
+
+  it('caps a 1440p or 4K stage at fifteen seconds and the capture at twenty', () => {
+    expect(resolveCaptureBudgets(2560, 1440)).toEqual({
+      stageMs: 15000,
+      totalMs: 20000,
+      scale: 3,
+    });
+    expect(resolveCaptureBudgets(3840, 2160)).toEqual({
+      stageMs: 15000,
+      totalMs: 20000,
+      scale: 3,
+    });
+  });
+
+  it('falls back to the baseline when the frame size is unknown', () => {
+    expect(resolveCaptureBudgets(0, 0)).toEqual({ stageMs: 5000, totalMs: 15000, scale: 1 });
+    expect(resolveCaptureBudgets(Number.NaN, 1080)).toEqual({
+      stageMs: 5000,
+      totalMs: 15000,
+      scale: 1,
+    });
+  });
+
+  it('treats an explicit timeout as an absolute override with no tier scaling', () => {
+    expect(resolveCaptureBudgets(3840, 2160, 50)).toEqual({
+      stageMs: 50,
+      totalMs: 150,
+      scale: 1,
+    });
+  });
+});
+
+describe('captureVideoFrame stage timings', () => {
+  it('logs every stage with its elapsed time, frame size, duration and budget', async () => {
+    const video = makeVideo({ width: 1280, height: 720, duration: 42 });
+    const entries: CaptureStageLog[] = [];
+    const pending = captureVideoFrame(video, 10, {
+      canvasFactory: () => makeCanvas().canvas,
+      logger: (entry) => entries.push(entry),
+    });
+    video.dispatchEvent(new Event('seeked'));
+    await pending;
+
+    expect(entries).toEqual([
+      {
+        stage: 'seek',
+        elapsedMs: expect.any(Number),
+        videoWidth: 1280,
+        videoHeight: 720,
+        duration: 42,
+        budgetMs: 5000,
+      },
+      {
+        stage: 'frameData',
+        elapsedMs: expect.any(Number),
+        videoWidth: 1280,
+        videoHeight: 720,
+        duration: 42,
+        budgetMs: 5000,
+      },
+      {
+        stage: 'presentedFrame',
+        elapsedMs: expect.any(Number),
+        videoWidth: 1280,
+        videoHeight: 720,
+        duration: 42,
+        budgetMs: 5000,
+      },
+    ]);
+    for (const entry of entries) expect(entry.elapsedMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it('reports the time a stage actually took', async () => {
+    vi.useFakeTimers();
+    const video = makeVideo();
+    const frames = stubPresentedFrame(video);
+    const entries: CaptureStageLog[] = [];
+    const pending = captureVideoFrame(video, 10, {
+      canvasFactory: () => makeCanvas().canvas,
+      logger: (entry) => entries.push(entry),
+    });
+    await vi.advanceTimersByTimeAsync(1200);
+    video.dispatchEvent(new Event('seeked'));
+    await flushMicrotasks();
+    frames.present(10);
+    const result = await pending;
+
+    expect(result.ok).toBe(true);
+    expect(entries[0]).toMatchObject({ stage: 'seek', elapsedMs: 1200 });
+  });
+
+  it('writes the stage timings to the console by default', async () => {
+    const info = vi.mocked(console.info);
+    const video = makeVideo({ width: 1280, height: 720, duration: 60 });
+    const pending = captureVideoFrame(video, 10, { canvasFactory: () => makeCanvas().canvas });
+    video.dispatchEvent(new Event('seeked'));
+    await pending;
+
+    expect(info).toHaveBeenCalledTimes(3);
+    expect(info.mock.calls[0][0]).toMatch(
+      /^\[videoFrame\] seek elapsedMs=\d+ size=1280x720 duration=60 budgetMs=5000$/,
+    );
+    expect(info.mock.calls[1][0]).toContain('[videoFrame] frameData');
+    expect(info.mock.calls[2][0]).toContain('[videoFrame] presentedFrame');
+  });
+
+  it('logs the stage a timeout died in with the budget it was given', async () => {
+    vi.useFakeTimers();
+    const video = makeVideo({ width: 1280, height: 720 });
+    const entries: CaptureStageLog[] = [];
+    const pending = captureVideoFrame(video, 10, {
+      canvasFactory: () => makeCanvas().canvas,
+      logger: (entry) => entries.push(entry),
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    const result = await pending;
+
+    expect(result).toEqual({ ok: false, aborted: false, error: FRAME_ERRORS.timeout });
+    expect(entries).toEqual([
+      {
+        stage: 'seek',
+        elapsedMs: 5000,
+        videoWidth: 1280,
+        videoHeight: 720,
+        duration: 60,
+        budgetMs: 5000,
+      },
+    ]);
+  });
+});
+
+describe('captureVideoFrame adaptive budgets', () => {
+  it('gives a 4K video fifteen seconds on a stage where 720p got five', async () => {
+    vi.useFakeTimers();
+    const video = makeVideo({ width: 3840, height: 2160 });
+    let settled = false;
+    const pending = captureVideoFrame(video, 10, {
+      canvasFactory: () => makeCanvas().canvas,
+    });
+    void pending.then(() => {
+      settled = true;
+    });
+    // The old fixed 5 s budget would have failed the capture by now.
+    await vi.advanceTimersByTimeAsync(14000);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(await pending).toEqual({ ok: false, aborted: false, error: FRAME_ERRORS.timeout });
+  });
+
+  it('shares one total budget across the stages, so a slow seek shortens the next stage', async () => {
+    vi.useFakeTimers();
+    const video = makeVideo({ width: 3840, height: 2160, readyState: 1 });
+    const entries: CaptureStageLog[] = [];
+    const pending = captureVideoFrame(video, 10, {
+      canvasFactory: () => makeCanvas().canvas,
+      logger: (entry) => entries.push(entry),
+    });
+    await vi.advanceTimersByTimeAsync(12000);
+    video.dispatchEvent(new Event('seeked'));
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(9000);
+    const result = await pending;
+
+    expect(result).toEqual({ ok: false, aborted: false, error: FRAME_ERRORS.timeout });
+    expect(entries).toEqual([
+      {
+        stage: 'seek',
+        elapsedMs: 12000,
+        videoWidth: 3840,
+        videoHeight: 2160,
+        duration: 60,
+        budgetMs: 15000,
+      },
+      {
+        stage: 'frameData',
+        elapsedMs: 8000,
+        videoWidth: 3840,
+        videoHeight: 2160,
+        duration: 60,
+        budgetMs: 8000,
+      },
+    ]);
+  });
+
+  it('keeps an explicit timeoutMs as an absolute override on a 4K video', async () => {
+    vi.useFakeTimers();
+    const video = makeVideo({ width: 3840, height: 2160 });
+    const entries: CaptureStageLog[] = [];
+    const pending = captureVideoFrame(video, 10, {
+      canvasFactory: () => makeCanvas().canvas,
+      timeoutMs: 50,
+      logger: (entry) => entries.push(entry),
+    });
+    await vi.advanceTimersByTimeAsync(60);
+    const result = await pending;
+
+    expect(result).toEqual({ ok: false, aborted: false, error: FRAME_ERRORS.timeout });
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ stage: 'seek', elapsedMs: 50, budgetMs: 50 });
+  });
+});
+
+describe('captureVideoFrame presented-frame window', () => {
+  it('accepts a frame one 23.976 fps frame behind the seek target', async () => {
+    const frameDuration = 1 / 23.976;
+    const video = makeVideo();
+    const frames = stubPresentedFrame(video);
+    const fake = makeCanvas();
+    const pending = captureVideoFrame(video, 10, { canvasFactory: () => fake.canvas });
+    video.dispatchEvent(new Event('seeked'));
+    await flushMicrotasks();
+
+    // The frame a seek to 10 s presents on a 23.976 fps file sits one frame
+    // behind the target: the old 1/24 s window rejected it forever.
+    frames.present(10 - frameDuration);
+    const result = await pending;
+
+    expect(result).toEqual({ ok: true, dataUrl: 'data:image/jpeg;base64,FRAME' });
+    expect(frames.handles).toEqual([1]);
+    expect(fake.drawImage).toHaveBeenCalledWith(video, 0, 0, 320, 180);
+  });
+
+  it('rejects a frame two 23.976 fps frames behind and accepts the next one', async () => {
+    const frameDuration = 1 / 23.976;
+    const video = makeVideo();
+    const frames = stubPresentedFrame(video);
+    const fake = makeCanvas();
+    const pending = captureVideoFrame(video, 10, { canvasFactory: () => fake.canvas });
+    video.dispatchEvent(new Event('seeked'));
+    await flushMicrotasks();
+
+    frames.present(10 - 2 * frameDuration);
+    await flushMicrotasks();
+    expect(fake.drawImage).not.toHaveBeenCalled();
+    expect(frames.handles).toEqual([1, 2]);
+
+    frames.present(10 - frameDuration);
+    const result = await pending;
+    expect(result.ok).toBe(true);
+    expect(fake.drawImage).toHaveBeenCalledTimes(1);
+  });
+
+  it('widens the window for a slow frame rate passed in', async () => {
+    expect(presentedFrameTolerance()).toBeLessThan(0.08);
+    const video = makeVideo();
+    const frames = stubPresentedFrame(video);
+    const fake = makeCanvas();
+    const pending = captureVideoFrame(video, 10, {
+      canvasFactory: () => fake.canvas,
+      frameRate: 12,
+    });
+    video.dispatchEvent(new Event('seeked'));
+    await flushMicrotasks();
+
+    frames.present(9.92);
+    const result = await pending;
+    expect(result.ok).toBe(true);
   });
 });

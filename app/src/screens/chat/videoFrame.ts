@@ -13,17 +13,124 @@ export const DEFAULT_FRAME_TIME = 10;
 /** Marker prefix of a successful capture. */
 const DATA_URL_PREFIX = 'data:image/';
 
-/** How long to wait for `seeked` and decoded frame data before giving up. */
-const SEEK_TIMEOUT_MS = 5000;
-
 /** Long-side cap of the encoded preview, so a 4K source does not become a multi-megabyte data URL. */
 const MAX_CAPTURE_SIZE_PX = 1920;
 
+/** The stages a capture runs through, in order. */
+export const CAPTURE_STAGES = ['seek', 'frameData', 'presentedFrame'] as const;
+
+/** Name of one capture stage. */
+export type CaptureStage = (typeof CAPTURE_STAGES)[number];
+
+/** Budget of one stage at the baseline pixel tier (720p and below), in ms. */
+export const CAPTURE_STAGE_BASE_MS = 5000;
+
+/** Ceiling of a single stage budget whatever the frame size, in ms. */
+export const CAPTURE_STAGE_MAX_MS = 15000;
+
+/** Ceiling of the whole capture, all stages together, in ms. */
+export const CAPTURE_TOTAL_MAX_MS = 20000;
+
 /**
- * Slack around the seek target one presented frame may drift by. One frame at
- * the slowest common playback rate (24 fps) covers every faster frame step.
+ * Pixel-count tiers that scale the stage budget: a cold mid-file seek reads
+ * and decodes more data the bigger the frame is. 720p (0.92 MP) stays at x1,
+ * 1080p (2.07 MP) at x2, 1440p (3.69 MP) and 4K (8.29 MP) at x3, which is the
+ * 15 s ceiling.
  */
-const PRESENTED_FRAME_TOLERANCE_S = 1 / 24;
+const BUDGET_SCALE_TIERS: readonly { minPixels: number; scale: number }[] = [
+  { minPixels: 3_500_000, scale: 3 },
+  { minPixels: 1_000_000, scale: 2 },
+];
+
+/**
+ * Slowest common frame rate (24000/1001). One frame here lasts ~0.04171 s,
+ * slightly longer than 1/24 s (0.041667 s): a fixed 1/24 s tolerance was
+ * smaller than one frame, so on a 23.976 fps file no presented frame ever
+ * matched the seek target and the wait re-registered until it timed out.
+ */
+export const MIN_PRESENTED_FRAME_RATE = 24000 / 1001;
+
+/** Rounding slack of `mediaTime`, in seconds. */
+const PRESENTED_FRAME_SLACK_S = 0.001;
+
+/** What the capture may spend on its stages, derived from the element alone. */
+export interface CaptureBudgets {
+  /** Budget of one stage, before the shared total is applied. */
+  stageMs: number;
+  /** Budget of the whole capture: the stage budgets summed, then capped. */
+  totalMs: number;
+  /** Pixel-count multiplier the stage budget came from (1 = baseline or override). */
+  scale: number;
+}
+
+/**
+ * How far a presented frame may sit from the seek target and still be the
+ * frame that was asked for: one frame at `frameRate` plus a millisecond of
+ * rounding slack, and never tighter than the old 1/24 s window, so faster
+ * frame rates keep their previous behavior. An unknown frame rate assumes the
+ * slowest common one, which makes the window cover a full frame for any file.
+ */
+export function presentedFrameTolerance(frameRate?: number): number {
+  const fps =
+    frameRate !== undefined && Number.isFinite(frameRate) && frameRate > 0
+      ? frameRate
+      : MIN_PRESENTED_FRAME_RATE;
+  return Math.max(1 / 24, 1 / fps + PRESENTED_FRAME_SLACK_S);
+}
+
+/**
+ * Derives the capture budgets from what the element knows: its frame size
+ * (bitrate is not exposed by a media element). A stage gets the baseline
+ * scaled by the pixel tier and capped; the capture as a whole gets the sum of
+ * the stage budgets, capped.
+ *
+ * An explicit `timeoutMs` is an absolute override: every stage gets exactly
+ * that much and the total is their sum, with no tier scaling.
+ */
+export function resolveCaptureBudgets(
+  width: number,
+  height: number,
+  timeoutMs?: number,
+): CaptureBudgets {
+  if (timeoutMs !== undefined) {
+    const override = Math.max(0, timeoutMs);
+    return { stageMs: override, totalMs: override * CAPTURE_STAGES.length, scale: 1 };
+  }
+  const pixels =
+    Number.isFinite(width) && Number.isFinite(height) ? Math.max(0, width * height) : 0;
+  const scale = BUDGET_SCALE_TIERS.find((tier) => pixels >= tier.minPixels)?.scale ?? 1;
+  const stageMs = Math.min(CAPTURE_STAGE_BASE_MS * scale, CAPTURE_STAGE_MAX_MS);
+  return {
+    stageMs,
+    totalMs: Math.min(stageMs * CAPTURE_STAGES.length, CAPTURE_TOTAL_MAX_MS),
+    scale,
+  };
+}
+
+/** One stage of a capture, logged when the stage ends. */
+export interface CaptureStageLog {
+  /** Which stage this is. */
+  stage: CaptureStage;
+  /** Time the stage took, in ms. */
+  elapsedMs: number;
+  /** Frame width of the element the stage ran on. */
+  videoWidth: number;
+  /** Frame height of the element the stage ran on. */
+  videoHeight: number;
+  /** Duration of the video, in seconds. */
+  duration: number;
+  /** Budget the stage was given, in ms. */
+  budgetMs: number;
+}
+
+/** Sink of the stage timings. */
+export type CaptureLogger = (entry: CaptureStageLog) => void;
+
+const consoleLogger: CaptureLogger = (entry) => {
+  console.info(
+    `[videoFrame] ${entry.stage} elapsedMs=${entry.elapsedMs} size=${entry.videoWidth}x${entry.videoHeight} duration=${entry.duration} budgetMs=${entry.budgetMs}`,
+  );
+};
 
 /** The error messages surfaced by the viewer. */
 export const FRAME_ERRORS = {
@@ -73,8 +180,16 @@ const defaultCanvasFactory: FrameCanvasFactory = () => document.createElement('c
 export interface CaptureOptions {
   /** Canvas factory override for tests; defaults to a detached `<canvas>`. */
   canvasFactory?: FrameCanvasFactory;
-  /** Milliseconds to wait for `seeked` before failing; defaults to 5000. */
+  /**
+   * Absolute override of the capture budget in ms: every stage waits at most
+   * this long. Without it the budget adapts to the frame size, see
+   * `resolveCaptureBudgets`.
+   */
   timeoutMs?: number;
+  /** Frame rate of the file when it is known; widens the presented-frame window for slow rates. */
+  frameRate?: number;
+  /** Sink of the stage timings; defaults to the console. */
+  logger?: CaptureLogger;
   /** Aborting rejects the pending seek and resolves as `aborted`. */
   signal?: AbortSignal;
 }
@@ -199,19 +314,20 @@ function waitForFrameData(
  * frame is presented, and its `metadata.mediaTime` tells which frame that is.
  * The first tick after a seek can still present the frame that was on screen
  * before the seek (the stale buffer that painted black previews on 4K files),
- * so only a tick reporting the target time (within one frame) is accepted and
- * the callback is re-registered otherwise. Without `requestVideoFrameCallback`
- * the fallback waits two animation frames, so a paint has happened between
- * them. The same timeout bounds the wait, the abort signal tears it down
- * early, and an environment with neither mechanism (or a hidden document,
- * where animation frames never fire) resolves at once so a capture in tests
- * or in a hidden window cannot stall.
+ * so only a tick reporting the target time (within `toleranceS`, one frame of
+ * the file) is accepted and the callback is re-registered otherwise. Without
+ * `requestVideoFrameCallback` the fallback waits two animation frames, so a
+ * paint has happened between them. The same timeout bounds the wait, the
+ * abort signal tears it down early, and an environment with neither mechanism
+ * (or a hidden document, where animation frames never fire) resolves at once
+ * so a capture in tests or in a hidden window cannot stall.
  */
 function waitForPresentedFrame(
   video: HTMLVideoElement,
   targetTime: number,
   timeoutMs: number,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  toleranceS: number,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const requestFrame =
@@ -269,7 +385,7 @@ function waitForPresentedFrame(
       const onFrame = (_now: number, metadata: VideoFrameCallbackMetadata): void => {
         const reachedTarget =
           Number.isFinite(metadata.mediaTime) &&
-          Math.abs(metadata.mediaTime - targetTime) <= PRESENTED_FRAME_TOLERANCE_S;
+          Math.abs(metadata.mediaTime - targetTime) <= toleranceS;
         if (reachedTarget) {
           onPresented();
           return;
@@ -325,6 +441,12 @@ function drawFrame(video: HTMLVideoElement, canvasFactory: FrameCanvasFactory): 
  * The capture seeks the element and leaves it paused at the captured time;
  * the viewer restores the position and playing state the element had before
  * the capture (a superseded capture leaves that to the newer one).
+ *
+ * Every stage is bounded by its own budget and all of them share one total
+ * budget (see `resolveCaptureBudgets`), so a slow file fails into the error
+ * state instead of holding the element in an unfinished seek. Each stage
+ * logs its elapsed time against the element's frame size and duration, which
+ * is what a later diagnosis of a slow capture has to work with.
  */
 export async function captureVideoFrame(
   video: HTMLVideoElement | null,
@@ -349,12 +471,46 @@ export async function captureVideoFrame(
   if (!Number.isFinite(duration) || duration <= 0) {
     return { ok: false, aborted: false, error: FRAME_ERRORS.noMetadata };
   }
+  const width = video.videoWidth;
+  const height = video.videoHeight;
   const time = resolveFrameTime(requested, duration);
-  const timeoutMs = options.timeoutMs ?? SEEK_TIMEOUT_MS;
+  const budgets = resolveCaptureBudgets(width, height, options.timeoutMs);
+  const deadline = Date.now() + budgets.totalMs;
+  const tolerance = presentedFrameTolerance(options.frameRate);
+  const log = options.logger ?? consoleLogger;
+
+  /** Runs one stage under its share of the budget and logs how long it took. */
+  const runStage = async (
+    stage: CaptureStage,
+    run: (budgetMs: number) => Promise<void>,
+  ): Promise<void> => {
+    const budgetMs = Math.max(0, Math.min(budgets.stageMs, deadline - Date.now()));
+    const stageStart = Date.now();
+    try {
+      // Nothing left of the shared total: fail in this stage, and say so in
+      // the timings log rather than timing out somewhere further down.
+      if (budgetMs <= 0) throw new Error(FRAME_ERRORS.timeout);
+      await run(budgetMs);
+    } finally {
+      log({
+        stage,
+        elapsedMs: Math.round(Date.now() - stageStart),
+        videoWidth: width,
+        videoHeight: height,
+        duration,
+        budgetMs: Math.round(budgetMs),
+      });
+    }
+  };
+
   try {
-    await seekVideo(video, time, timeoutMs, options.signal);
-    await waitForFrameData(video, timeoutMs, options.signal);
-    await waitForPresentedFrame(video, time, timeoutMs, options.signal);
+    await runStage('seek', (budgetMs) => seekVideo(video, time, budgetMs, options.signal));
+    await runStage('frameData', (budgetMs) =>
+      waitForFrameData(video, budgetMs, options.signal),
+    );
+    await runStage('presentedFrame', (budgetMs) =>
+      waitForPresentedFrame(video, time, budgetMs, options.signal, tolerance),
+    );
     if (options.signal?.aborted) {
       return { ok: false, aborted: true, error: null };
     }
