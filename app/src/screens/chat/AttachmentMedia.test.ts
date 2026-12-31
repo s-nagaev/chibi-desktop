@@ -8,6 +8,7 @@ import type { AttachmentView } from './media';
 import type { FrameResult } from './videoFrame';
 import { clearPosterFrameCache } from './attachmentMediaCaches';
 import { lightbox } from './lightbox.svelte';
+import { playback } from '../../stores/playback.svelte';
 
 // jsdom decodes no media: the capture helper is mocked, so the tests drive
 // the FrameResult directly instead of relying on real video decoding.
@@ -90,6 +91,7 @@ afterEach(() => {
   instance = null;
   document.body.innerHTML = '';
   lightbox.close();
+  playback.stop();
   vi.clearAllMocks();
 });
 
@@ -373,6 +375,87 @@ describe('lightbox open cancels the poster capture and releases the poster', () 
 
     finish({ ok: false, aborted: true, error: null });
     await settle();
+  });
+});
+
+describe('playback start cancels the poster capture and releases the poster', () => {
+  const SRC = 'asset://localhost/clip';
+
+  /** Mounts with a never-resolving capture, fires the metadata event. */
+  async function mountWithPendingCapture(): Promise<{
+    video: HTMLVideoElement;
+    options: { signal: AbortSignal };
+    finish: (result: FrameResult) => void;
+    removeSpy: ReturnType<typeof vi.spyOn>;
+  }> {
+    let finish: (result: FrameResult) => void = () => {};
+    videoFrame.captureVideoFrame.mockReturnValue(
+      new Promise<FrameResult>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await mountVideo();
+    const video = posterVideo();
+    video.dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+    const options = videoFrame.captureVideoFrame.mock.calls[0][2] as { signal: AbortSignal };
+    expect(options.signal.aborted).toBe(false);
+    const removeSpy = vi.spyOn(video, 'removeAttribute');
+    return { video, options, finish, removeSpy };
+  }
+
+  it('cancels an in-flight capture when the inline channel starts playing', async () => {
+    const { video, options, finish, removeSpy } = await mountWithPendingCapture();
+
+    playback.play(SRC, { kind: 'video', label: 'crash-clip.mov', ownerChatId: 'chat-1' });
+    flushSync();
+
+    // The playback start cancelled the capture and released the poster: no
+    // second heavy media session competes with the player for decode.
+    expect(options.signal.aborted).toBe(true);
+    expect(document.body.querySelector('[data-testid="att-video-poster"]')).toBeNull();
+    expect(removeSpy).not.toHaveBeenCalled();
+    await flushDeferred();
+    expect(removeSpy).toHaveBeenCalledWith('src');
+    expect(video.hasAttribute('src')).toBe(false);
+
+    // The cancelled capture owns nothing: its late resolution changes nothing.
+    finish({ ok: true, dataUrl: FRAME_URL });
+    await settle();
+    expect(posterFrame()).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
+  });
+
+  it('cancels an in-flight capture when a pane video starts (noteVideoStart)', async () => {
+    const { options, finish, removeSpy } = await mountWithPendingCapture();
+
+    playback.noteVideoStart();
+    flushSync();
+
+    expect(options.signal.aborted).toBe(true);
+    expect(document.body.querySelector('[data-testid="att-video-poster"]')).toBeNull();
+    await flushDeferred();
+    expect(removeSpy).toHaveBeenCalledWith('src');
+
+    finish({ ok: false, aborted: true, error: null });
+    await settle();
+    expect(posterPlaceholder()).not.toBeNull();
+  });
+
+  it('never starts a capture for a playback that began before the metadata arrived', async () => {
+    await mountVideo();
+    expect(posterVideo()).not.toBeNull();
+
+    // The player takes the file's bytes while the poster element is still
+    // waiting for its metadata: the element is released, so the later
+    // `loadedmetadata` has no capture to start.
+    playback.play(SRC, { kind: 'video', label: 'crash-clip.mov', ownerChatId: 'chat-1' });
+    flushSync();
+    await flushDeferred();
+    expect(document.body.querySelector('video')).toBeNull();
+
+    expect(videoFrame.captureVideoFrame).not.toHaveBeenCalled();
+    expect(posterPlaceholder()).not.toBeNull();
   });
 });
 

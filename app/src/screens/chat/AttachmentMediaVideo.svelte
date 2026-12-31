@@ -209,6 +209,27 @@
     releasePoster();
   });
 
+  // Any playback start on the file's bytes cancels the poster capture the
+  // same way: a capture that begins or continues after a player took over
+  // holds a second heavy WebKit media session and starves the playback of
+  // decode resources (the observed 4K freeze). The `playSeq` counter is the
+  // single start observation point: the channel `play()`, the pane video,
+  // the file-pane viewer and the poster element itself all bump it. The
+  // first effect run sees the counter the component was created with, so
+  // only a bump after mount is a start: a playback that began before this
+  // bubble mounted keeps the poster capture working (audio and a poster
+  // capture do not contend). The release also covers the known race where
+  // the poster element mounts after the lightbox-open effect above already
+  // ran (the `posterSrc` approval round trip is async): a released block
+  // never mounts the element, so no capture can start mid-playback.
+  let observedPlaySeq = playback.playSeq;
+  $effect(() => {
+    if (playback.playSeq === observedPlaySeq) return;
+    observedPlaySeq = playback.playSeq;
+    cancelCapture();
+    releasePoster();
+  });
+
   // The element owns the media session only while it is on screen and the
   // capture is unfinished: as soon as it leaves the DOM (capture over,
   // release, src change, scroll offscreen, unmount) the session is released
