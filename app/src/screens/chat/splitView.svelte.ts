@@ -22,178 +22,41 @@
  * and nothing else (the loaded snapshot lives in the pane component and is
  * never persisted).
  */
+
 import { transport } from '../../transport';
 import type { ChibiTransport } from '../../transport/types';
 import { ChatState } from './state.svelte';
 import { SIDEBAR_WIDTH_DEFAULT } from './sidebarWidth';
+import {
+  DIVIDER_WIDTH,
+  DRAG_PERSIST_DEBOUNCE_MS,
+  MAX_PANES,
+  PANE_MIN_WIDTH,
+  SPLIT_VIEW_STORAGE_KEY,
+  type ChatPaneView,
+  type CollectionPaneView,
+  type FilePaneView,
+  type NormalizedSplitView,
+  type OpenSplitResult,
+  type PersistedPane,
+  type PersistedSplitViewV3,
+  type ViewPane,
+} from './splitView.types';
+import { clampPaneWidth, loadPersistedSplitView } from './splitView.persistence';
 
-/** Hard pane cap; opening beyond it returns the typed limit result. */
-export const MAX_PANES = 3;
-/** Pane floor in px; no rebalance or drag may push a pane below it. */
-export const PANE_MIN_WIDTH = 320;
-/**
- * Divider width in px: must stay in sync with the `.split-handle` CSS width
- * in `ChatScreen.svelte` (the rebalance budget subtracts one of these per
- * divider from the available strip width).
- */
-export const DIVIDER_WIDTH = 6;
-export const SPLIT_VIEW_STORAGE_KEY = 'chibi-split-view';
-
-/**
- * The drag safety net: widths changed by a drag whose end never fires still
- * persist after this quiet period (see `scheduleDragPersist`).
- */
-const DRAG_PERSIST_DEBOUNCE_MS = 400;
-
-/** One chat area pane: a stable id plus its own chat state machine. */
-export interface ChatPaneView {
-  kind: 'chat';
-  id: string;
-  chat: ChatState;
-}
-
-/**
- * One file area pane: a stable id plus the canonical path of the file it
- * shows. The path is the only persisted runtime state of a file pane; the
- * viewer state (loading, error, scroll) lives in the pane component.
- */
-export interface FilePaneView {
-  kind: 'file';
-  id: string;
-  path: string;
-}
-
-/**
- * One collection pane: a stable id plus the id of the collection it shows.
- * The collection id is the only persisted runtime state of a collection
- * pane; the loaded snapshot (and its loading/error state) lives in the pane
- * component.
- */
-export interface CollectionPaneView {
-  kind: 'collection';
-  id: string;
-  collectionId: string;
-}
-
-/** A pane of the split view: a chat pane, a file pane or a collection pane. */
-export type ViewPane = ChatPaneView | FilePaneView | CollectionPaneView;
-
-/** `openInSplit` / `openFile` / `openCollection` outcome: the new (or deduped) pane, or why nothing opened. */
-export type OpenSplitResult =
-  | { ok: true; pane: ViewPane }
-  | { ok: false; reason: 'limit' | 'load' };
-
-/**
- * One persisted pane: a chat pane (by thread id, `''` for a blank pane), a
- * file pane (by canonical path) or a collection pane (by collection id).
- * Nothing else about a pane is persisted.
- */
-type PersistedPane =
-  | { kind: 'chat'; threadId: string }
-  | { kind: 'file'; path: string }
-  | { kind: 'collection'; collectionId: string };
-
-/** The persisted layout mirror, version 3. */
-interface PersistedSplitViewV3 {
-  version: 3;
-  panes: PersistedPane[];
-  activeIndex: number;
-  widths: number[];
-  sidebarCollapsed: boolean;
-}
-
-/**
- * The normalized loader output: the same shape for every persisted version
- * (the legacy v1 layout is migrated into it), so `restore()` never has to
- * know which version it read.
- */
-interface NormalizedSplitView {
-  panes: PersistedPane[];
-  activeIndex: number;
-  widths: number[];
-  sidebarCollapsed: boolean;
-}
-
-function clampPaneWidth(width: number): number {
-  if (!Number.isFinite(width)) return PANE_MIN_WIDTH;
-  return Math.max(PANE_MIN_WIDTH, Math.floor(width));
-}
-
-/**
- * Keep the persisted pane entries of the known shapes: a chat entry with a
- * non-string thread id becomes a blank chat pane, a file entry without a
- * usable path is dropped, a collection entry without a usable id is dropped.
- *
- * This is also the v2 -> v3 migration seam: a v2 pane list carries only chat
- * and file entries, so normalizing it yields the same entries and the next
- * `persist()` writes the v3 shape.
- */
-function normalizePersistedPanes(entries: unknown[]): PersistedPane[] {
-  const panes: PersistedPane[] = [];
-  for (const entry of entries) {
-    if (entry === null || typeof entry !== 'object') continue;
-    const record = entry as Record<string, unknown>;
-    if (record.kind === 'chat') {
-      panes.push({
-        kind: 'chat',
-        threadId: typeof record.threadId === 'string' ? record.threadId : '',
-      });
-      continue;
-    }
-    if (record.kind === 'file') {
-      if (typeof record.path !== 'string' || record.path === '') continue;
-      panes.push({ kind: 'file', path: record.path });
-    }
-    if (record.kind === 'collection') {
-      if (typeof record.collectionId !== 'string' || record.collectionId === '') continue;
-      panes.push({ kind: 'collection', collectionId: record.collectionId });
-    }
-  }
-  return panes;
-}
-
-/** Read the persisted layout; null when absent, corrupt or of the wrong shape. */
-function loadPersistedSplitView(): NormalizedSplitView | null {
-  try {
-    const raw = localStorage.getItem(SPLIT_VIEW_STORAGE_KEY);
-    if (raw === null) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const record = parsed as Record<string, unknown>;
-    const activeIndex = typeof record.activeIndex === 'number' ? record.activeIndex : 0;
-    const widths = Array.isArray(record.widths)
-      ? record.widths.filter((w): w is number => typeof w === 'number')
-      : [];
-    const sidebarCollapsed = record.sidebarCollapsed === true;
-    if (record.version === 3 || record.version === 2) {
-      // Version 3: chat/file/collection pane kinds. Version 2: the same pane
-      // list without collections (the migration is the normalizer, which
-      // keeps every v2 entry and gains the collection branch).
-      if (!Array.isArray(record.panes)) return null;
-      return {
-        panes: normalizePersistedPanes(record.panes),
-        activeIndex,
-        widths,
-        sidebarCollapsed,
-      };
-    }
-    if (record.version === undefined || record.version === null) {
-      // Legacy version 1: a flat list of thread ids, every entry a chat pane.
-      if (!Array.isArray(record.threadIds)) return null;
-      const threadIds = record.threadIds.filter((t): t is string => typeof t === 'string');
-      return {
-        panes: threadIds.map((threadId) => ({ kind: 'chat', threadId })),
-        activeIndex,
-        widths,
-        sidebarCollapsed,
-      };
-    }
-    // An unknown version is a wrong shape: the layout is not restored.
-    return null;
-  } catch {
-    return null;
-  }
-}
+export {
+  DIVIDER_WIDTH,
+  MAX_PANES,
+  PANE_MIN_WIDTH,
+  SPLIT_VIEW_STORAGE_KEY,
+} from './splitView.types';
+export type {
+  ChatPaneView,
+  CollectionPaneView,
+  FilePaneView,
+  OpenSplitResult,
+  ViewPane,
+} from './splitView.types';
 
 export class SplitViewStore {
   /** The panes, in display order; never empty after `restore()`. */
