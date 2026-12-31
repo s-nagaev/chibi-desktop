@@ -116,148 +116,41 @@ Flaky-start flags (bridge auto-retry tests, design-doc section 9.3):
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import sys
 import threading
 import time
 
-PRINT_LOCK = threading.Lock()
+# Importing the sibling helper modules below would otherwise drop
+# __pycache__ bytecode into this directory on every spawn, leaving the
+# repository checkout dirty after a test run.
+sys.dont_write_bytecode = True
 
-RESULT_CONTENT = "This function `foo` returns the integer `42`."
-
-# Wave-2 thoughts contract: the backend caps reasoning at 64KB (UTF-8-safe)
-# and appends a truncation marker when the cap bites.
-MAX_THOUGHTS_BYTES = 64 * 1024
-THOUGHTS_TRUNCATION_MARKER = "\n[... LLM reasoning truncated: 64 KB limit reached ...]"
-
-THOUGHTS_TRACE = "\n".join(
-    [
-        "Weighing the request against protocol v1 constraints.",
-        "Checking protocol constraints: usage and thoughts ride on the result.",
-        "Drafting the answer: one sentence, deterministic.",
-    ]
+from fake_backend_args import parse_args
+from fake_backend_fixtures import (
+    ATTACHMENTS_HISTORY,
+    ATTACHMENT_BACKGROUND_PAYLOAD,
+    ATTACHMENT_LIVE_PAYLOAD,
+    BACKGROUND_MESSAGE_CONTENT,
+    BACKGROUND_MESSAGE_THOUGHTS,
+    CWD_UPDATE_VALUE,
+    DELTA_CHUNKS,
+    GLOBAL_ERROR_CODE,
+    GLOBAL_ERROR_MESSAGE,
+    LATE_DELTA_TEXT,
+    MAX_THOUGHTS_BYTES,
+    MD_DELTA_CHUNKS,
+    MODELS_CATALOG,
+    MODELS_DEFAULT,
+    PRINT_LOCK,
+    RESULT_CONTENT,
+    THOUGHTS_TRACE,
+    THOUGHTS_TRUNCATION_MARKER,
+    USAGE_CONTEXT_WINDOW,
+    USAGE_INPUT_TOKENS,
+    USAGE_OUTPUT_TOKENS,
 )
-
-# Usage payload riding on --with-usage result frames (deterministic values
-# chosen so the TUI's ctx segment maths is checkable in render assertions).
-# Streaming contract (--with-deltas): chunks streamed while the request is
-# still running, plus one late chunk emitted AFTER the result frame — the
-# client must drop it (the result text stays authoritative).
-DELTA_CHUNKS = (
-    "Streaming chunk one. ",
-    "Streaming chunk two. ",
-    "Streaming chunk three. ",
-)
-LATE_DELTA_TEXT = " LATE-DELTA-AFTER-RESULT"
-# Markdown streaming contract (--with-md-deltas): the chunks compose a
-# document with a COMPLETE fenced code block early and an OPEN fence as the
-# in-progress tail — the incremental stream renderer must paint the
-# completed block as a markdown panel while the tail stays plain text.
-# NOTE: chunk 1 appends the start of a follow-up paragraph because the
-# anchor is deferred by one event (a completed TRAILING block is promoted
-# only when a next event proves it was followed by content).
-MD_DELTA_CHUNKS = (
-    # A COMPLETE fenced code block + the start of the next paragraph.
-    "```rust\nlet answer = 42;\n```\n\nNext paragraph",
-    # The paragraph grows and an OPEN fence begins the trailing block.
-    " growing\n\n```python\n",
-    "def greet():\n    return \"hi\"\n",
-)
-# Out-of-band continuation answer (--with-background-message): the text the
-# model produces AFTER a background tool result came back, delivered on a
-# request-less message frame.
-BACKGROUND_MESSAGE_CONTENT = "Subagents finished: all three reports are in."
-BACKGROUND_MESSAGE_THOUGHTS = (
-    "Continuation reasoning trace: aggregating the background tool results."
-)
-
-USAGE_INPUT_TOKENS = 18432
-USAGE_OUTPUT_TOKENS = 512
-USAGE_CONTEXT_WINDOW = 131072
-
-
-# Effective cwd reported by --with-cwd-update frames (deterministic).
-CWD_UPDATE_VALUE = "/home/dev/chibi"
-# Structured model catalog answered by a `models` request (deterministic
-# shape: three entries, exactly the first one active, one image model, plus
-# the account-level default the real backend reports).
-MODELS_CATALOG = (
-    {
-        "name": "gpt-example",
-        "provider": "openai",
-        "display_name": "GPT Example",
-        "active": True,
-        "image_generation": False,
-    },
-    {
-        "name": "claude-example",
-        "provider": "anthropic",
-        "display_name": "Claude Example",
-        "active": False,
-        "image_generation": False,
-    },
-    {
-        "name": "image-example",
-        "provider": "openai",
-        "display_name": "Image Example",
-        "active": False,
-        "image_generation": True,
-    },
-)
-MODELS_DEFAULT = {"provider": "openai", "model": "gpt-example"}
-# Global error payload emitted by --with-global-error mid-turn.
-GLOBAL_ERROR_CODE = "backend_error"
-GLOBAL_ERROR_MESSAGE = "overloaded"
-
-# Media attachment payloads (--with-attachments / --with-background-attachment
-# and the `get_attachments` history answer). Deterministic shapes mirroring
-# the real backend's attachment wire contract: live pushes carry the owning
-# request id (or `null` for background), history entries carry the integer
-# `message_id` (`Message.id: int`)/`role`.
-ATTACHMENT_LIVE_PAYLOAD = {
-    "kind": "image",
-    "mime_type": "image/png",
-    "filename": "cover.png",
-    "size": 123456,
-    "source": "file",
-    "payload": "/home/dev/chibi-bot/data/media/1/42/uuid.png",
-    "caption": None,
-}
-ATTACHMENT_BACKGROUND_PAYLOAD = {
-    "kind": "audio",
-    "mime_type": "audio/mpeg",
-    "filename": "song.mp3",
-    "size": 654321,
-    "source": "url",
-    "payload": "https://example.com/song.mp3",
-    "caption": "Made for you",
-}
-ATTACHMENTS_HISTORY = [
-    {
-        "message_id": 1,
-        "role": "assistant",
-        "kind": "image",
-        "mime_type": "image/png",
-        "filename": "cover.png",
-        "size": 123456,
-        "source": "file",
-        "payload": "/home/dev/chibi-bot/data/media/1/42/uuid.png",
-        "caption": None,
-    },
-    {
-        "message_id": 2,
-        "role": "user",
-        "kind": "file",
-        "mime_type": "application/pdf",
-        "filename": "report.pdf",
-        "size": 4096,
-        "source": "file",
-        "payload": "/home/dev/chibi-bot/data/uploads/1/42/uuid",
-        "caption": "the report",
-    },
-]
 
 
 def cap_thoughts(thoughts: str) -> str:
@@ -321,163 +214,7 @@ def ready_frame(with_models_capability: bool = True, with_media_capability: bool
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Fake chibi stdio --tui backend.")
-    parser.add_argument("--workspace", default=".", help="accepted for parity, ignored")
-    parser.add_argument(
-        "--garbage-on-start",
-        action="store_true",
-        help="emit one non-JSON line right after ready",
-    )
-    parser.add_argument(
-        "--result-delay",
-        type=float,
-        default=0.25,
-        help="seconds between a request's status running and its result timer",
-    )
-    parser.add_argument(
-        "--crash-after-running",
-        action="store_true",
-        help="hard-exit with code 69 right after emitting status running",
-    )
-    parser.add_argument(
-        "--crash-on-prompt",
-        default=None,
-        metavar="TEXT",
-        help="hard-exit with code 69 right after status running for a request "
-        "whose prompt contains TEXT (flaky backend for auto-retry tests)",
-    )
-    parser.add_argument(
-        "--fail-start-once-marker",
-        default=None,
-        metavar="PATH",
-        help="create PATH on the first start; exit 69 before ready when it "
-        "already exists (retry-exhaustion scenario)",
-    )
-    parser.add_argument(
-        "--result-without-model",
-        action="store_true",
-        help="omit model/provider on result frames (fieldless fallback)",
-    )
-    parser.add_argument(
-        "--with-usage",
-        action="store_true",
-        help="result frames carry usage {input_tokens, output_tokens, context_window}",
-    )
-    parser.add_argument(
-        "--usage-windowless",
-        action="store_true",
-        help="report context_window: null on result usage (implies --with-usage)",
-    )
-    parser.add_argument(
-        "--with-thoughts",
-        action="store_true",
-        help="result frames carry thoughts when the client opted in at handshake",
-    )
-    parser.add_argument(
-        "--thoughts-huge",
-        action="store_true",
-        help="thoughts payload exceeds 64KB and is capped with the truncation marker",
-    )
-    parser.add_argument(
-        "--with-subagents",
-        action="store_true",
-        help="mid-turn agent_event sequence when the client opted in at handshake",
-    )
-    parser.add_argument(
-        "--late-finish",
-        action="store_true",
-        help="move the finished agent_event frames after the result frame "
-        "(implies --with-subagents)",
-    )
-    parser.add_argument(
-        "--with-unknown-frame",
-        action="store_true",
-        help="emit one unknown-type frame mid-turn",
-    )
-    parser.add_argument(
-        "--with-background-message",
-        action="store_true",
-        help="after the result frame, emit one out-of-band background "
-        "message frame (continuation answer) when the client opted in "
-        "via capabilities.background_messages",
-    )
-    parser.add_argument(
-        "--with-deltas",
-        action="store_true",
-        help="emit several delta frames before the result frame (and one "
-        "late delta after it) when the client opted in via "
-        "capabilities.streaming",
-    )
-    parser.add_argument(
-        "--with-md-deltas",
-        action="store_true",
-        help="like --with-deltas but the chunks carry MARKDOWN: a complete "
-        "fenced code block early, then an OPEN fence as the in-progress "
-        "tail (exercises incremental md rendering of completed blocks)",
-    )
-    parser.add_argument(
-        "--with-cwd-update",
-        action="store_true",
-        help="after the result frame, emit one cwd_update frame for the "
-        "request's thread when the client opted in via "
-        "capabilities.cwd_updates (desktop bridge cwd event mapping)",
-    )
-    parser.add_argument(
-        "--show-file-path",
-        default=None,
-        metavar="PATH",
-        help="mid-turn, emit one show_file frame carrying PATH (request-scoped, "
-        "drained before the result frame) when the client opted in via "
-        "capabilities.file_viewer",
-    )
-    parser.add_argument(
-        "--with-global-error",
-        action="store_true",
-        help="emit one global error frame (request_id: null) mid-turn, "
-        "after the statuses (desktop bridge backend_error event mapping)",
-    )
-    parser.add_argument(
-        "--with-attachments",
-        action="store_true",
-        help="emit one live attachment frame mid-turn when the client opted "
-        "in via capabilities.media (request-scoped, drained before the "
-        "result frame, like the real backend)",
-    )
-    parser.add_argument(
-        "--with-background-attachment",
-        action="store_true",
-        help="after the result frame, emit one attachment frame with "
-        "request_id: null (scheduled/background shape) when the client "
-        "opted in via capabilities.media",
-    )
-    parser.add_argument(
-        "--without-media-capability",
-        action="store_true",
-        help="withhold capabilities.media from the ready frame, so a "
-        "client's capability gate (no get_attachments frame on the wire) "
-        "is exercised against a backend that lacks the feature",
-    )
-    parser.add_argument(
-        "--without-models-capability",
-        action="store_true",
-        help="withhold capabilities.models from the ready frame, so a "
-        "client's capability gate (no `models` frame on the wire) is "
-        "exercised against a backend that lacks the feature",
-    )
-    parser.add_argument(
-        "--models-listing-fails",
-        action="store_true",
-        help="answer every `models` request with a request-scoped error "
-        "frame (request_failed, carrying the request's own request_id), "
-        "mirroring the real backend's total listing outage",
-    )
-    args = parser.parse_args()
-    if args.usage_windowless:
-        args.with_usage = True
-    if args.thoughts_huge:
-        args.with_thoughts = True
-    if args.late_finish:
-        args.with_subagents = True
+    args = parse_args()
 
     # Retry-exhaustion seam (design-doc section 9.3): the first start claims
     # the marker and runs normally; every later start exits before reaching
