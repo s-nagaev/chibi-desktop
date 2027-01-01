@@ -422,6 +422,42 @@ describe('Dock store: per-chat persistence and expiry', () => {
     expect(after.subs[0]).toMatchObject({ id: 'sa1', state: 'running' });
   });
 
+  it('starts a new chat with an empty dock and keeps the rows of the chat just left under its own id', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled && state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    let clock = 9_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+
+    mock().emit('backend://tool_event', toolEvent(threadA, 'start', 'read_file', { toolCallId: 'c1' }));
+    clock = 9_000_400;
+    mock().emit('backend://tool_event', toolEvent(threadA, 'end', 'read_file', { toolCallId: 'c1', ok: true }));
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', { name: 'explore', id: 'sa1' }));
+    flushSync();
+    const expiresAt = state.dockFor(threadA).tools[0].expiresAt;
+
+    // A new chat is a fresh thread id: its dock is empty, no ghost rows.
+    state.newThread();
+    expect(state.threadId).not.toBe(threadA);
+    expect(state.dock.tools).toHaveLength(0);
+    expect(state.dock.subs).toHaveLength(0);
+    expect(state.subagentRows).toHaveLength(0);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
+    expect(state.activeTool).toBeNull();
+
+    // The rows of the chat just left stay in that chat's own record.
+    expect(state.dockFor(threadA).tools.map((row) => row.id)).toEqual(['c1']);
+    expect(state.dockFor(threadA).subs.map((row) => row.id)).toEqual(['sa1']);
+
+    // Coming back to that chat shows them again with their countdown intact.
+    respondLoad(threadA);
+    await state.openThread(threadA);
+    expect(state.dock.tools[0]).toMatchObject({ id: 'c1', state: 'done', expiresAt });
+    expect(state.dock.subs).toHaveLength(1);
+    expect(state.dock.subs[0]).toMatchObject({ id: 'sa1', state: 'running' });
+  });
+
   it('removes a row exactly at expiresAt and leaves it alone before that', async () => {
     const state = seededState({ toolEvents: true });
     state.attach();

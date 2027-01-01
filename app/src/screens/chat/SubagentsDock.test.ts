@@ -119,6 +119,36 @@ function pillText(row: HTMLElement | null): string {
   return row?.querySelector('[data-role="pill"]')?.textContent?.trim() ?? '';
 }
 
+/** `scrollHeight` / `clientHeight` / `scrollTop` stubs for the jsdom body. */
+function geometry(
+  scroller: HTMLElement,
+  initialContent: number,
+  initialTop = 0,
+): { top(): number; grow(content: number): void; scrollTo(top: number): void } {
+  let content = initialContent;
+  let top = initialTop;
+  Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => content });
+  Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 194 });
+  Object.defineProperty(scroller, 'scrollTop', {
+    configurable: true,
+    get: () => top,
+    set: (value: number) => {
+      top = value;
+    },
+  });
+  return {
+    top: () => top,
+    grow: (next) => {
+      content = next;
+    },
+    scrollTo: (next) => {
+      top = next;
+      scroller.dispatchEvent(new Event('scroll'));
+      flushSync();
+    },
+  };
+}
+
 describe('SubagentsDock', () => {
   it('renders a started subagent row with its tag, model, timer, pill and the head counts', async () => {
     const state = await armedState();
@@ -341,6 +371,50 @@ describe('SubagentsDock', () => {
     expect(q('[data-testid="subagent-calls"]')).toBeNull();
   });
 
+  it('keeps a fading group exactly DOCK_FADE_MS when a new subagent starts during the fade', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', { name: 'explore', id: 'sa1' }));
+    flushSync();
+
+    vi.advanceTimersByTime(DOCK_TTL_MS);
+    flushSync();
+    const fading = q('[data-testid="subagent-row-vanish"]');
+    expect(fading).not.toBeNull();
+    expect(fading?.getAttribute('data-sub-id')).toBe('sa1');
+
+    // A new subagent spawning while the fade plays must neither cut nor
+    // rebuild the fading node.
+    vi.advanceTimersByTime(200);
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa2' }));
+    flushSync();
+    const afterSpawn = q('[data-testid="subagent-row-vanish"]');
+    expect(afterSpawn).toBe(fading);
+    expect(afterSpawn?.getAttribute('data-sub-id')).toBe('sa1');
+
+    // The new group renders normally next to the fading copy.
+    expect(state.dock.subs.map((row) => row.id)).toEqual(['sa2']);
+    const live = subRows();
+    expect(live.length).toBe(1);
+    expect(live[0].closest('[data-sub-id]')?.getAttribute('data-sub-id')).toBe('sa2');
+    expect(live[0].getAttribute('data-state')).toBe('running');
+    expect(pillText(live[0])).toBe('running');
+    expect(q('[data-testid="subagents-count"]')?.textContent?.trim()).toBe('1');
+
+    // The fade ends on its own schedule: 450 ms after the expiry.
+    vi.advanceTimersByTime(DOCK_FADE_MS - 200 - 1);
+    flushSync();
+    expect(q('[data-testid="subagent-row-vanish"]')).not.toBeNull();
+    vi.advanceTimersByTime(1);
+    flushSync();
+    expect(q('[data-testid="subagent-row-vanish"]')).toBeNull();
+    expect(subRows().length).toBe(1);
+    expect(subRows()[0].closest('[data-sub-id]')?.getAttribute('data-sub-id')).toBe('sa2');
+  });
+
   it('collapses through the head button and keeps the rows in the DOM', async () => {
     const state = await armedState();
     mountDock(state);
@@ -364,6 +438,62 @@ describe('SubagentsDock', () => {
     expect(dock.classList.contains('collapsed')).toBe(false);
     expect(head.getAttribute('aria-expanded')).toBe('true');
     expect(subRows().length).toBe(1);
+  });
+
+  it('follows a new subagent row only while the reader is at the bottom of the dock body', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+    const box = geometry(q('[data-testid="subagents-body"]')!, 300);
+
+    // The reader sits at the bottom: a new row lands the body on it.
+    box.scrollTo(106);
+    box.grow(350);
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    flushSync();
+    expect(box.top()).toBe(350);
+
+    // The reader scrolls up: a new row leaves the reading position alone.
+    box.scrollTo(0);
+    box.grow(520);
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa2' }));
+    flushSync();
+    expect(box.top()).toBe(0);
+
+    // Back at the bottom the follow re-arms.
+    box.scrollTo(326);
+    box.grow(600);
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa3' }));
+    flushSync();
+    expect(box.top()).toBe(600);
+  });
+
+  it('drops the rows of a new chat without fading the previous thread, and shows them again on the way back', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadA = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', { name: 'explore', id: 'sa1' }));
+    mock().emit('backend://agent_event', agentEvent(threadA, 'finished', { name: 'explore', id: 'sa1' }));
+    flushSync();
+    expect(subRows().length).toBe(1);
+
+    // A new chat gets a fresh thread id: its dock is empty, with no ghost row
+    // and no fade of the thread just left.
+    state.newThread();
+    flushSync();
+    expect(subRows().length).toBe(0);
+    expect(q('[data-testid="subagent-row-vanish"]')).toBeNull();
+    expect(q('[data-testid="subagents-count"]')?.textContent?.trim()).toBe('0');
+    expect(q('[data-testid="subagents-summary"]')?.textContent).toBe('0 running \u00b7 0 done \u00b7 0 err');
+
+    // The previous chat keeps its own rows: opening it shows them again.
+    respondLoad(threadA);
+    await state.openThread(threadA);
+    flushSync();
+    expect(subRows().length).toBe(1);
+    expect(subRows()[0].closest('[data-sub-id]')?.getAttribute('data-sub-id')).toBe('sa1');
+    expect(q('[data-testid="subagent-row-vanish"]')).toBeNull();
   });
 
   it('swaps the rows on a chat switch without fading the previous thread and keeps them on the way back', async () => {
