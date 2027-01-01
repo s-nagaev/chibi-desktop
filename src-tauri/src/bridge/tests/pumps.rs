@@ -108,6 +108,8 @@ async fn show_file_pump_resolves_known_ids_and_drops_unknown_ones() {
 /// The tool pump routes `tool_event` updates through the submit-time
 /// request table, emitting camelCase payloads (args on start, ok +
 /// resultPreview on end) and dropping a frame whose request is unroutable.
+/// The call id and subagent attribution travel verbatim; null optionals are
+/// stripped by `no_nulls`.
 #[tokio::test]
 async fn tool_pump_routes_known_ids_and_drops_unknown_ones() {
     use chibi_client::request_pipeline::ToolEventUpdate;
@@ -129,6 +131,8 @@ async fn tool_pump_routes_known_ids_and_drops_unknown_ones() {
         ok: None,
         result_preview: None,
         subagent_name: Some("explore-transport".to_owned()),
+        tool_call_id: Some("call-1".to_owned()),
+        subagent_id: Some("sa-abc123".to_owned()),
     })
     .expect("routable start is delivered");
     tx.send(ToolEventUpdate {
@@ -139,6 +143,8 @@ async fn tool_pump_routes_known_ids_and_drops_unknown_ones() {
         ok: Some(true),
         result_preview: Some("# Notes".to_owned()),
         subagent_name: None,
+        tool_call_id: Some("call-1".to_owned()),
+        subagent_id: None,
     })
     .expect("routable end is delivered");
     tx.send(ToolEventUpdate {
@@ -149,6 +155,8 @@ async fn tool_pump_routes_known_ids_and_drops_unknown_ones() {
         ok: None,
         result_preview: None,
         subagent_name: None,
+        tool_call_id: Some("call-2".to_owned()),
+        subagent_id: None,
     })
     .expect("unroutable frame is consumed and dropped");
     drop(tx);
@@ -173,18 +181,70 @@ async fn tool_pump_routes_known_ids_and_drops_unknown_ones() {
         "the delegation label travels to the webview: {:?}",
         events[0]
     );
+    assert_eq!(events[0]["toolCallId"], json!("call-1"));
+    assert_eq!(
+        events[0]["subagentId"],
+        json!("sa-abc123"),
+        "the subagent attribution travels to the webview: {:?}",
+        events[0]
+    );
     assert!(
         events[0].get("ok").is_none()
             && events[0].get("resultPreview").is_none()
-            && events[1].get("subagentName").is_none(),
+            && events[1].get("subagentName").is_none()
+            && events[1].get("subagentId").is_none(),
         "null optionals stay off the payload: {events:?}"
     );
     assert_eq!(events[1]["phase"], json!("end"));
     assert_eq!(events[1]["ok"], json!(true));
     assert_eq!(events[1]["resultPreview"], json!("# Notes"));
+    assert_eq!(
+        events[1]["toolCallId"], events[0]["toolCallId"],
+        "the end frame carries the start frame's call id"
+    );
     assert!(
         events[1].get("args").is_none(),
         "args are absent on the end frame: {events:?}"
+    );
+}
+
+/// A legacy `ToolEventUpdate` without the call id or the subagent
+/// attribution emits neither key: the pump never invents a null id.
+#[tokio::test]
+async fn tool_pump_omits_absent_call_id_and_subagent_id() {
+    use chibi_client::request_pipeline::ToolEventUpdate;
+    use chibi_protocol::ToolEventPhase;
+
+    let (tx, _rx) = broadcast::channel::<ToolEventUpdate>(8);
+    let sink = RecordingSink::new();
+    let tables = Arc::new(Tables::default());
+    let known = "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6071";
+    tables.register("r1", known);
+
+    let handle = tool_pump(tx.subscribe(), Arc::new(sink.clone()), tables);
+
+    tx.send(ToolEventUpdate {
+        request_id: "r1".to_owned(),
+        phase: ToolEventPhase::Start,
+        name: "bash".to_owned(),
+        args: None,
+        ok: None,
+        result_preview: None,
+        subagent_name: None,
+        tool_call_id: None,
+        subagent_id: None,
+    })
+    .expect("routable start is delivered");
+    drop(tx);
+    handle
+        .await
+        .expect("the pump exits when the channel closes");
+
+    let events = sink.payloads(EVENT_TOOL_EVENT);
+    assert_eq!(events.len(), 1, "one frame delivered: {events:?}");
+    assert!(
+        events[0].get("toolCallId").is_none() && events[0].get("subagentId").is_none(),
+        "absent ids stay off the payload, never null: {events:?}"
     );
 }
 

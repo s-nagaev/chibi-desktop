@@ -53,7 +53,10 @@ pub struct AgentEventUpdate {
 /// capped `args`/`result_preview` at 2000 chars (`args` may be the explicit
 /// `{"_truncated": true}` marker). `subagent_name` labels a delegation tool
 /// call's subagent row for the UI; absent (`None`) on frames from a backend
-/// that predates the field.
+/// that predates the field. `tool_call_id` is the stable per-call id shared
+/// by the start and end frames (`None` from a backend that predates it);
+/// `subagent_id` is `Some` only for calls issued inside a subagent instance
+/// and `None` for parent-level calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolEventUpdate {
     pub request_id: String,
@@ -63,6 +66,8 @@ pub struct ToolEventUpdate {
     pub ok: Option<bool>,
     pub result_preview: Option<String>,
     pub subagent_name: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub subagent_id: Option<String>,
 }
 
 /// Out-of-band continuation answer delivered from a `message` frame (opt-in

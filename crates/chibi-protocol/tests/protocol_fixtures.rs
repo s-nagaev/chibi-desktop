@@ -57,18 +57,45 @@ fn assert_client_fixture_roundtrips(name: &str) {
 /// Generic round-trip over a valid-output fixture: parse each line as a
 /// `ServerMessage`, re-serialize, compare semantically (key order is
 /// irrelevant in JSON objects).
+/// Generic round-trip over a valid-output fixture: parse each line as a
+/// `ServerMessage`, re-serialize, compare semantically (key order is
+/// irrelevant in JSON objects, and an explicit JSON `null` is the same wire
+/// fact as an absent key for the optional fields the backend always
+/// materializes: the upstream emitter writes `null` for unset optionals
+/// while this crate's types skip `None` to stay compatible with older
+/// backends, and both spellings parse to the same `None`).
 fn assert_server_fixture_roundtrips(name: &str) {
     for line in read_lines(name) {
         let msg: ServerMessage = serde_json::from_str(&line)
             .unwrap_or_else(|e| panic!("{name}: server frame failed to parse: {e}\n{line}"));
         assert_eq!(
-            serde_json::to_value(&msg).unwrap(),
-            value(&line),
+            de_nulled(serde_json::to_value(&msg).unwrap()),
+            de_nulled(value(&line)),
             "round-trip mismatch for: {line}"
         );
     }
 }
 
+/// Recursively drop object keys whose value is `null` (and array elements
+/// that are `null`), so "absent" and "explicit null" compare as equal.
+fn de_nulled(mut v: serde_json::Value) -> serde_json::Value {
+    match &mut v {
+        serde_json::Value::Object(map) => {
+            map.retain(|_, val| !val.is_null());
+            for val in map.values_mut() {
+                *val = de_nulled(std::mem::take(val));
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.retain(|item| !item.is_null());
+            for item in items.iter_mut() {
+                *item = de_nulled(std::mem::take(item));
+            }
+        }
+        _ => {}
+    }
+    v
+}
 #[test]
 fn valid_session_input_roundtrip() {
     assert_client_fixture_roundtrips("valid_session_input.jsonl");
@@ -140,7 +167,7 @@ fn tool_events_fixture_decodes_start_end_and_agent_id() {
     let output = read_lines("valid_tool_events_output.jsonl");
 
     // start: `name` plus the model-supplied `args`.
-    match serde_json::from_str::<ServerMessage>(&output[2]).unwrap() {
+    let start_call_id = match serde_json::from_str::<ServerMessage>(&output[2]).unwrap() {
         ServerMessage::ToolEvent {
             request_id,
             phase,
@@ -149,6 +176,8 @@ fn tool_events_fixture_decodes_start_end_and_agent_id() {
             ok,
             result_preview,
             subagent_name,
+            tool_call_id,
+            subagent_id,
         } => {
             assert_eq!(request_id, "01HXY9K7TOOLEVT");
             assert_eq!(phase, ToolEventPhase::Start);
@@ -157,9 +186,14 @@ fn tool_events_fixture_decodes_start_end_and_agent_id() {
             assert_eq!(ok, None);
             assert_eq!(result_preview, None);
             assert_eq!(subagent_name, None, "the fixture frame is unlabeled");
+            assert_eq!(
+                subagent_id, None,
+                "the fixture call is parent-level: no subagent attribution"
+            );
+            tool_call_id.expect("the fixture start frame carries the minted tool_call_id")
         }
         other => panic!("expected ToolEvent start, got {other:?}"),
-    }
+    };
 
     // end: `name`, the boolean `ok` and the result preview.
     match serde_json::from_str::<ServerMessage>(&output[3]).unwrap() {
@@ -168,6 +202,8 @@ fn tool_events_fixture_decodes_start_end_and_agent_id() {
             ok,
             result_preview,
             args,
+            tool_call_id,
+            subagent_id,
             ..
         } => {
             assert_eq!(phase, ToolEventPhase::End);
@@ -177,6 +213,12 @@ fn tool_events_fixture_decodes_start_end_and_agent_id() {
                 "the preview text is carried verbatim"
             );
             assert_eq!(args, None);
+            assert_eq!(
+                tool_call_id.as_deref(),
+                Some(start_call_id.as_str()),
+                "the end frame echoes the id the start frame minted"
+            );
+            assert_eq!(subagent_id, None);
         }
         other => panic!("expected ToolEvent end, got {other:?}"),
     }
