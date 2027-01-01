@@ -56,9 +56,6 @@ fn assert_client_fixture_roundtrips(name: &str) {
 
 /// Generic round-trip over a valid-output fixture: parse each line as a
 /// `ServerMessage`, re-serialize, compare semantically (key order is
-/// irrelevant in JSON objects).
-/// Generic round-trip over a valid-output fixture: parse each line as a
-/// `ServerMessage`, re-serialize, compare semantically (key order is
 /// irrelevant in JSON objects, and an explicit JSON `null` is the same wire
 /// fact as an absent key for the optional fields the backend always
 /// materializes: the upstream emitter writes `null` for unset optionals
@@ -96,6 +93,7 @@ fn de_nulled(mut v: serde_json::Value) -> serde_json::Value {
     }
     v
 }
+
 #[test]
 fn valid_session_input_roundtrip() {
     assert_client_fixture_roundtrips("valid_session_input.jsonl");
