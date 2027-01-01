@@ -150,7 +150,8 @@ export class TurnRegistry {
    * append onto (or overwrite) the authoritative answer. The gate rides the
    * in-memory supersede record, so it survives a chat switch: the
    * rehydrated placeholder keeps its id and the correlation outlives the
-   * switch (the session-only error marker on the message does not).
+   * switch. The supersede record itself is session-only: a late frame after
+   * an app restart is still not recovered.
    */
   supersededMessage(requestId: string, threadId: string): ChatMessage | null {
     if (!this.host.supersededRequests.has(requestId)) return null;

@@ -42,6 +42,7 @@ import type {
   UsageWire,
 } from '../../transport/types';
 import { attachmentViewFromStored, type AttachmentView } from './media';
+import { fromStoredError } from './messageError';
 import {
   clearHiddenMessageIds,
   hideMessageId,
@@ -578,6 +579,7 @@ export class ChatState implements ChatStateHost {
       streaming: false,
       lost: false,
       thoughts: m.thoughts ?? undefined,
+      error: fromStoredError(m.error),
       attachments: m.attachments?.length
         ? m.attachments.map(attachmentViewFromStored)
         : undefined,

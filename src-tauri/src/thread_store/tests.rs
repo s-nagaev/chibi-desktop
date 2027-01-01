@@ -215,7 +215,8 @@ fn unknown_fields_survive_a_load_save_cycle() {
             "content": "hi",
             "createdAt": 3,
             "costUsd": 0.0042,
-            "toolCalls": [{"name": "bash"}]
+            "toolCalls": [{"name": "bash"}],
+            "error": {"code": "cancelled", "message": "interrupted by user"}
         }],
         "pinned": true,
         "messagesRevision": 7
@@ -232,6 +233,10 @@ fn unknown_fields_survive_a_load_save_cycle() {
         thread.messages[0].extra.get("costUsd"),
         Some(&json!(0.0042))
     );
+    assert_eq!(
+        thread.messages[0].extra.get("error"),
+        Some(&json!({"code": "cancelled", "message": "interrupted by user"}))
+    );
     save(&root, &thread).unwrap();
 
     let reread: Value =
@@ -239,6 +244,15 @@ fn unknown_fields_survive_a_load_save_cycle() {
     assert_eq!(reread["messagesRevision"], json!(7), "thread extras kept");
     assert_eq!(reread["messages"][0]["costUsd"], json!(0.0042));
     assert_eq!(reread["messages"][0]["toolCalls"][0]["name"], json!("bash"));
+    assert_eq!(
+        reread["messages"][0]["error"]["code"],
+        json!("cancelled"),
+        "message-level error object kept"
+    );
+    assert_eq!(
+        reread["messages"][0]["error"]["message"],
+        json!("interrupted by user")
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }
 

@@ -2460,6 +2460,153 @@ describe('Tool-call persistence in the snapshot', () => {
   });
 });
 
+describe('Message error persistence in the snapshot', () => {
+  it('persists the terminal error of a failed turn and restores it on reopen', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, { id: threadA, title: 'A', createdAt: 1, messages: [] });
+    mock().respond('send_request', { requestId: 'r-err' }).respond('get_cwd', undefined);
+
+    const send = state.sendUserMessage('boom');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://error', {
+      requestId: 'r-err', threadId: threadA, code: 'cancelled', message: 'interrupted by user',
+    });
+    await send;
+
+    // The snapshot carries the marker verbatim.
+    await vi.waitFor(() => {
+      const stored = store.get(threadA)?.messages.find((m) => m.role === 'assistant');
+      expect(stored?.error).toEqual({ code: 'cancelled', message: 'interrupted by user' });
+    });
+
+    // A reopen rehydrates it onto the message.
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    await state.openThread('thread-b');
+    await state.openThread(threadA);
+    const assistant = state.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.error).toEqual({ code: 'cancelled', message: 'interrupted by user' });
+
+    // The reopen save writes the marker back instead of erasing it.
+    await state.save();
+    expect(
+      store.get(threadA)?.messages.find((m) => m.role === 'assistant')?.error,
+    ).toEqual({ code: 'cancelled', message: 'interrupted by user' });
+  });
+
+  it('persists the superseded marker so a reopened interrupted turn still reads as interrupted', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, { id: threadA, title: 'A', createdAt: 1, messages: [] });
+    let sendSeq = 0;
+    mock()
+      .respondWith('send_request', () => ({ requestId: `r-${++sendSeq}` }))
+      .respond('cancel_request', undefined)
+      .respond('get_cwd', undefined);
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'Hel' });
+    flushSync();
+
+    // The second prompt supersedes r-1: its placeholder settles with the
+    // superseded marker and the snapshot right after the drop carries it.
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+
+    await vi.waitFor(() => {
+      const stored = store.get(threadA)?.messages[1];
+      expect(stored?.error).toEqual({
+        code: 'superseded',
+        message: 'Superseded by a newer prompt',
+      });
+      expect(stored?.content).toBe('Hel');
+    });
+
+    // The interrupted turn reads as interrupted again after a chat switch.
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    await state.openThread('thread-b');
+    await state.openThread(threadA);
+    expect(state.messages[1].error?.code).toBe('superseded');
+    expect(state.messages[1].content).toBe('Hel');
+  });
+
+  it('a message without an error writes error: null', async () => {
+    const state = seededState();
+    state.attach();
+    const { store } = scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-plain' });
+    await state.sendUserMessage('plain');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://result', { requestId: 'r-plain', threadId: state.threadId, content: 'done' });
+    await state.save();
+    expect(store.get(state.threadId)?.messages[1].error).toBeNull();
+  });
+
+  it('a late result clears the persisted marker', async () => {
+    const state = seededState();
+    state.attach();
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    store.set(threadA, { id: threadA, title: 'A', createdAt: 1, messages: [] });
+    let sendSeq = 0;
+    mock()
+      .respondWith('send_request', () => ({ requestId: `r-${++sendSeq}` }))
+      .respond('cancel_request', undefined)
+      .respond('get_cwd', undefined);
+
+    const send1 = state.sendUserMessage('p1');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send1;
+    mock().emit('backend://delta', { requestId: 'r-1', threadId: threadA, text: 'Hel' });
+    flushSync();
+
+    const send2 = state.sendUserMessage('p2');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    await send2;
+    await vi.waitFor(() => {
+      expect(store.get(threadA)?.messages[1].error?.code).toBe('superseded');
+    });
+
+    // The authoritative answer for the superseded request lands: the marker
+    // goes and the recovered content replaces the partial on disk too.
+    mock().emit('backend://result', {
+      requestId: 'r-1', threadId: threadA, content: 'Hello, world.',
+    });
+    flushSync();
+
+    await vi.waitFor(() => {
+      const stored = store.get(threadA)?.messages[1];
+      expect(stored?.error).toBeNull();
+      expect(stored?.content).toBe('Hello, world.');
+    });
+    expect(state.messages[1].error).toBeUndefined();
+  });
+
+  it('a reopened thread whose stored message has no error key rehydrates without one', async () => {
+    const state = seededState();
+    state.attach();
+    const { store } = scriptThreadStore();
+    store.set('thread-old', {
+      id: 'thread-old',
+      title: 'Old',
+      createdAt: 1,
+      messages: [{ id: 'm-old', role: 'assistant', content: 'plain answer' }],
+    });
+
+    await state.openThread('thread-old');
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0].content).toBe('plain answer');
+    expect(state.messages[0].error).toBeUndefined();
+  });
+});
+
 describe('Dock persistence in the snapshot', () => {
   it('persists the dock snapshot with the thread and restores it after a restart', async () => {
     const state = seededState({ toolEvents: true, subagents: true });
@@ -2837,6 +2984,45 @@ describe('Late tool events after the request left pending', () => {
       running: false,
       ok: true,
     });
+  });
+
+  it('a late tool event does not erase the stored error of a background turn', async () => {
+    const state = seededState({ toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.toolEventsEnabled).toBe(true));
+    const threadA = state.threadId;
+    const { store } = scriptThreadStore();
+    mock().respond('send_request', { requestId: 'r-bg-err' }).respond('get_cwd', undefined);
+
+    await state.sendUserMessage('long turn');
+    await vi.waitFor(() => expect(state.pendingCount).toBe(1));
+    mock().emit('backend://tool_event', {
+      requestId: 'r-bg-err', threadId: threadA, phase: 'start', name: 'sleep', args: { s: 7 },
+    });
+    // Switch away: the failure settles the background turn and persists it.
+    store.set('thread-b', { id: 'thread-b', title: 'B', createdAt: 2, messages: [] });
+    await state.openThread('thread-b');
+    mock().emit('backend://error', {
+      requestId: 'r-bg-err', threadId: threadA, code: 'cancelled', message: 'Request cancelled.',
+    });
+    await vi.waitFor(() => {
+      const stored = store
+        .get(threadA)
+        ?.messages.find((m) => m.role === 'assistant' && m.error?.code === 'cancelled');
+      expect(stored).toBeDefined();
+    });
+
+    // The lagged end frame lands after that save: the load-modify-save over
+    // the stored message must keep the marker it does not manage.
+    mock().emit('backend://tool_event', {
+      requestId: 'r-bg-err', threadId: threadA, phase: 'end', name: 'sleep', ok: true, resultPreview: 'zzz',
+    });
+    await vi.waitFor(() => {
+      const storedCall = store.get(threadA)?.messages.find((m) => m.role === 'assistant')?.toolCalls?.[0];
+      expect(storedCall).toMatchObject({ running: false, ok: true, resultPreview: 'zzz' });
+    });
+    const stored = store.get(threadA)?.messages.find((m) => m.role === 'assistant');
+    expect(stored?.error).toEqual({ code: 'cancelled', message: 'Request cancelled.' });
   });
 
   it('keeps events of unknown requests parked instead of misattributing them', async () => {

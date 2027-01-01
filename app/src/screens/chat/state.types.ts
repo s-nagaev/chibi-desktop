@@ -14,7 +14,11 @@ export interface ChatMessage {
   model?: string;
   /** Assistant message still receiving deltas. */
   streaming: boolean;
-  /** Request-scoped terminal failure (`backend://error`). */
+  /**
+   * Terminal failure of the turn (`backend://error`, a supersede or a failed
+   * dispatch). Persisted with the thread snapshot (`StoredMessage.error`), so
+   * the strip survives a chat switch, a reopen and an app restart.
+   */
   error?: { code: string; message: string };
   /** In flight when the connection dropped (§9.2); never reached terminal. */
   lost: boolean;

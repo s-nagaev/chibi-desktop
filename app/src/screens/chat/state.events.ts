@@ -19,6 +19,7 @@ import type {
   UsageWire,
 } from '../../transport/types';
 import { attachmentViewFromStored, toStoredAttachment } from './media';
+import { fromStoredError, toStoredError } from './messageError';
 import type { ChatStateHost } from './state.host';
 import { newId } from './state.ids';
 import type { ChatMessage, ToolCall } from './state.types';
@@ -354,6 +355,10 @@ export class ChatEventRouter {
                 running: call.running ?? false,
               }))
             : undefined,
+          // Rebuild the marker from the snapshot too: this routine writes the
+          // message back, so a stored marker it does not copy would be erased
+          // by any late tool event of a background thread.
+          error: fromStoredError(raw.error),
         };
         this.drainParkedToolEvents(event.requestId, message, event);
         stored.messages[index] = this.toStoredMessage(message);
@@ -607,6 +612,10 @@ export class ChatEventRouter {
       attachments: message.attachments?.length
         ? message.attachments.map(toStoredAttachment)
         : null,
+      // The turn's terminal failure marker rides the snapshot like the tool
+      // calls: without it a reopened interrupted/failed turn reads as a
+      // plain completed answer (the stored and the live copy diverge).
+      error: toStoredError(message.error),
     };
   }
 

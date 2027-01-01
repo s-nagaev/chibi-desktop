@@ -48,6 +48,19 @@ export interface StoredToolCall {
 }
 
 /**
+ * Persisted terminal-failure marker of a message (`ChatMessage.error`
+ * snapshot form). The marker is written verbatim (the backend's
+ * `backend://error` code and message, or the local `superseded` /
+ * `send_failed` code); the bubble maps the friendly copy at render time.
+ * The thread store keeps the field verbatim in `StoredMessage.extra`
+ * (additive format), so an older shell round-trips it without knowing it.
+ */
+export interface StoredMessageError {
+  code: string;
+  message: string;
+}
+
+/**
  * One chat bubble (`thread_store::StoredMessage`).
  */
 export interface StoredMessage {
@@ -68,6 +81,12 @@ export interface StoredMessage {
    * reopen and an app restart like `toolCalls`.
    */
   attachments?: StoredAttachment[] | null;
+  /**
+   * The turn's terminal failure marker, null when the turn settled cleanly.
+   * Rides `StoredMessage.extra` in the thread store, like `toolCalls` and
+   * `attachments`.
+   */
+  error?: StoredMessageError | null;
 }
 
 /**
