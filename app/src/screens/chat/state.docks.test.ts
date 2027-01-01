@@ -628,3 +628,126 @@ describe('Dock store: background threads and activity reads', () => {
     expect(state.dockFor(threadId).subs[0].calls[0].state).toBe('running');
   });
 });
+
+describe('Dock store: a subagent-internal call that precedes its started frame', () => {
+  it('enriches the synthesized subagent row in place and keeps the call nested under it', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled && state.toolEventsEnabled).toBe(true));
+    const threadId = state.threadId;
+    let clock = 10_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+
+    // The wire shape of backend feat/tool-event-id: the parent's delegation
+    // call, then the subagent's own tool call, then the agent_event pair. The
+    // frame families are not ordered, so the call lands before the started.
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'delegate_task', {
+      toolCallId: 'D',
+      subagentName: 'explorer',
+      args: { provider_and_model: 'Minimax/MiniMax-M2.7', prompt: 'Map the dock store\nsecond line' },
+    }));
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'read_file', {
+      toolCallId: 'k1',
+      subagentId: 'abcd1234',
+      subagentName: null,
+      args: { file_path: 'a.ts' },
+    }));
+    clock = 10_000_400;
+    mock().emit('backend://tool_event', toolEvent(threadId, 'end', 'read_file', {
+      toolCallId: 'k1',
+      subagentId: 'abcd1234',
+      ok: true,
+    }));
+    flushSync();
+
+    // The row exists already, synthesized from the call alone: no model, the
+    // fallback label, the call nested underneath and never in the tools list.
+    let subs = state.dockFor(threadId).subs;
+    expect(subs.map((row) => row.id)).toEqual(['abcd1234']);
+    expect(subs[0]).toMatchObject({ name: 'subagent', model: null, startedAt: 10_000_000 });
+    expect(subs[0].calls.map((call) => [call.id, call.state])).toEqual([['k1', 'done']]);
+    expect(state.dockFor(threadId).tools.map((row) => row.id)).toEqual(['D']);
+
+    // The started frame lands late: it enriches that same row in place with
+    // the label and the parked delegation, never restarting or duplicating it.
+    clock = 10_000_900;
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'MiniMax-M2.7', id: 'abcd1234' }));
+    flushSync();
+
+    subs = state.dockFor(threadId).subs;
+    expect(subs).toHaveLength(1);
+    expect(subs[0]).toMatchObject({
+      id: 'abcd1234',
+      name: 'explorer',
+      model: 'MiniMax-M2.7',
+      task: 'Map the dock store',
+      delegateCallId: 'D',
+      state: 'running',
+      startedAt: 10_000_000,
+    });
+    expect(subs[0].calls.map((call) => call.id)).toEqual(['k1']);
+    expect(state.dockFor(threadId).tools.map((row) => row.id)).toEqual(['D']);
+
+    // The finished frame retires the enriched row; the nested call stays with
+    // it and the delegation call stays the only main-level row.
+    clock = 10_001_200;
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', { name: 'MiniMax-M2.7', id: 'abcd1234' }));
+    flushSync();
+
+    subs = state.dockFor(threadId).subs;
+    expect(subs).toHaveLength(1);
+    expect(subs[0]).toMatchObject({ state: 'done', endedAt: clock, expiresAt: clock + DOCK_TTL_MS });
+    expect(subs[0].calls.map((call) => call.id)).toEqual(['k1']);
+    expect(state.dockFor(threadId).tools.map((row) => row.id)).toEqual(['D']);
+  });
+
+  it('never revives a terminal row and consumes no parked delegation on a duplicate started', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled && state.toolEventsEnabled).toBe(true));
+    const threadId = state.threadId;
+    let clock = 11_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    clock = 11_000_500;
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', { name: 'explore', id: 'sa1' }));
+    flushSync();
+
+    // A repeated started for a complete, terminal row changes nothing: it is
+    // not duplicated, not restarted and never revived to running.
+    clock = 11_001_000;
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    flushSync();
+    let subs = state.dockFor(threadId).subs;
+    expect(subs).toHaveLength(1);
+    expect(subs[0]).toMatchObject({
+      id: 'sa1',
+      state: 'done',
+      startedAt: 11_000_000,
+      endedAt: 11_000_500,
+    });
+
+    // The delegation parked for the next subagent survives that duplicate
+    // start and still binds to the row it belongs to.
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'delegate_task', {
+      toolCallId: 'D2',
+      subagentName: 'second',
+      args: { provider_and_model: 'Minimax/MiniMax-M2.7', prompt: 'second task' },
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'MiniMax-M2.7', id: 'sa2' }));
+    flushSync();
+
+    subs = state.dockFor(threadId).subs;
+    expect(subs.map((row) => row.id)).toEqual(['sa1', 'sa2']);
+    expect(subs[1]).toMatchObject({
+      id: 'sa2',
+      name: 'second',
+      model: 'MiniMax-M2.7',
+      task: 'second task',
+      delegateCallId: 'D2',
+      state: 'running',
+    });
+  });
+});

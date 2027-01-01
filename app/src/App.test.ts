@@ -404,9 +404,28 @@ describe('ChatScreen keep-alive across navigation (UI-level, over MockTransport)
     const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
     const threadId = (save?.args as { thread: { id: string } }).thread.id;
 
-    // Both capability gates arm asynchronously: the docks mount once the
-    // ready info lands.
+    // Both capability gates arm asynchronously: the listeners attach once the
+    // ready info lands, so a frame emitted before that is dropped. Keep
+    // emitting the opening frames until the docks take them (a repeated
+    // start for the same id is a no-op, so the retries cost nothing).
     await vi.waitFor(() => {
+      mock().emit('backend://tool_event', {
+        requestId: 'r-dock',
+        threadId,
+        phase: 'start',
+        name: 'read_file',
+        toolCallId: 'c1',
+        args: { file_path: '/tmp/a.txt' },
+      });
+      mock().emit('backend://agent_event', {
+        requestId: 'r-dock',
+        threadId,
+        event: 'started',
+        active: 1,
+        name: 'explore',
+        id: 'sa1',
+      });
+      flushSync();
       expect(document.body.querySelector('[data-testid="tool-calls-dock"]')).not.toBeNull();
       expect(document.body.querySelector('[data-testid="subagents-dock"]')).not.toBeNull();
     });
@@ -414,26 +433,10 @@ describe('ChatScreen keep-alive across navigation (UI-level, over MockTransport)
     mock().emit('backend://tool_event', {
       requestId: 'r-dock',
       threadId,
-      phase: 'start',
-      name: 'read_file',
-      toolCallId: 'c1',
-      args: { file_path: '/tmp/a.txt' },
-    });
-    mock().emit('backend://tool_event', {
-      requestId: 'r-dock',
-      threadId,
       phase: 'end',
       name: 'read_file',
       toolCallId: 'c1',
       ok: true,
-    });
-    mock().emit('backend://agent_event', {
-      requestId: 'r-dock',
-      threadId,
-      event: 'started',
-      active: 1,
-      name: 'explore',
-      id: 'sa1',
     });
     flushSync();
 

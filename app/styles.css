@@ -39,6 +39,12 @@
   /* Shared by every screen's topbar: the owner reviewed the window title bar
      to divider gap and asked for a quarter less height. */
   --topbar-h: 39px;
+  /* One dock row (`.trow` / `.srow`): the fs-xs line box at the 1.55
+     line-height the rows inherit from body, the state pill's 2px padding and
+     1px border (the tallest thing in a row), the row's 14px vertical padding
+     and its 1px top border. `.dock-body` shows five of these at a time, so
+     its multiplier must stay in sync with DOCK_VISIBLE_ROWS (dockLayout.ts). */
+  --dock-row-h: calc(var(--fs-xs) * 1.55 + 6px + 14px + 1px);
 }
 
 /* ---------- Reset ---------- */
@@ -282,7 +288,10 @@ a:hover { text-decoration: underline; }
 }
 .dock-head .dock-summary b { color: var(--text-muted); font-weight: 500; }
 .dock-body {
-  max-height: 32vh;
+  /* Five top-level rows: the rest of the rows stay in the DOM above the
+     viewport and the body scrolls up to them. The 5 matches
+     DOCK_VISIBLE_ROWS in dockLayout.ts and must stay in sync with it. */
+  max-height: calc(var(--dock-row-h) * 5);
   overflow-y: auto;
   overscroll-behavior: contain;
   border-top: 1px solid var(--border);
@@ -297,6 +306,7 @@ a:hover { text-decoration: underline; }
   padding: 7px 12px;
   border-top: 1px solid var(--border);
   font-size: var(--fs-xs);
+  min-height: var(--dock-row-h);
 }
 .dock-body .trow:first-child { border-top: none; }
 .trow .tool-name {
@@ -370,6 +380,7 @@ a:hover { text-decoration: underline; }
   gap: var(--sp-3);
   padding: 7px 12px;
   font-size: var(--fs-xs);
+  min-height: var(--dock-row-h);
 }
 .srow .sub-name {
   font-family: var(--font-mono);
@@ -403,7 +414,9 @@ a:hover { text-decoration: underline; }
   text-align: right;
 }
 .nested { margin-left: 27px; padding-bottom: var(--sp-1); }
-.nested .trow { border-top: 1px dashed var(--border); padding: 5px 10px; }
+/* A nested call is part of its subagent's group, not a top-level row: it never
+   takes the top-level row height. */
+.nested .trow { border-top: 1px dashed var(--border); padding: 5px 10px; min-height: 0; }
 .nested .trow:first-child { border-top: 1px dashed var(--border); }
 .nested .trow .tool-name { font-size: 11px; }
 

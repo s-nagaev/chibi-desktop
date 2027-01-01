@@ -79,13 +79,15 @@ describe('layout containment (the page never scrolls)', () => {
 
   it('caps the bottom docks and pins the dock zone in the pane column', () => {
     // The docks live between the transcript and the composer: the zone never
-    // grows the pane, and a long dock body scrolls inside itself.
+    // grows the pane, and a long dock body scrolls inside itself. The body is
+    // exactly the rows the dock shows at once (the five-row viewport).
     expect(rule(globalStyles, '.dock-zone')).toMatch(/flex:\s*none/);
 
     const dockBody = rule(globalStyles, '.dock-body');
-    expect(dockBody).toMatch(/max-height:\s*32vh/);
+    expect(dockBody).toMatch(/max-height:\s*calc\(var\(--dock-row-h\) \* 5\)/);
     expect(dockBody).toMatch(/overflow-y:\s*auto/);
     expect(dockBody).toMatch(/overscroll-behavior:\s*contain/);
+    expect(dockBody).not.toMatch(/32vh/);
   });
 
   it('skips layout and paint for offscreen messages and contains each bubble block', () => {

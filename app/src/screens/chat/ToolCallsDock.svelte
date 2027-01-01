@@ -7,6 +7,7 @@
    * the store). One shared clock drives every live timer.
    */
   import { DockVanish, dockClock } from './dockTimers.svelte';
+  import { DOCK_VISIBLE_ROWS } from './dockLayout';
   import type { ChatState } from './state.svelte';
   import type { DockToolRow } from './state.types';
   import ToolDockRow from './ToolDockRow.svelte';
@@ -19,6 +20,12 @@
 
   const rows = $derived(chat.dock.tools);
   const vanish = new DockVanish<DockToolRow>();
+
+  /**
+   * An empty dock renders nothing at all: no head, no zero count. Rows still
+   * playing their fade keep the section alive until the fade ends.
+   */
+  const shown = $derived(rows.length > 0 || vanish.rows.length > 0);
 
   /** The newest running row, the head's summary subject (mockup `runningTool`). */
   const running = $derived.by(() => {
@@ -57,11 +64,13 @@
   $effect(() => {
     const el = body;
     if (!el) return;
+    // A fresh body starts pinned: its newest row is the reading position until
+    // the reader scrolls away from it.
+    pinned = true;
     const onScroll = (): void => {
       pinned = atBottom(el);
     };
     el.addEventListener('scroll', onScroll, { passive: true });
-    onScroll();
     return () => el.removeEventListener('scroll', onScroll);
   });
 
@@ -79,11 +88,13 @@
   });
 </script>
 
+{#if shown}
 <section
   class="dock"
   class:collapsed
   aria-label="Tool calls dock"
   data-testid="tool-calls-dock"
+  data-visible-rows={DOCK_VISIBLE_ROWS}
 >
   <button
     type="button"
@@ -114,3 +125,4 @@
     {/each}
   </div>
 </section>
+{/if}

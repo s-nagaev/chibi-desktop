@@ -125,7 +125,11 @@ export class DockRegistry {
     const now = Date.now();
     const wireId = event.id ?? '';
     if (event.event === 'started') {
-      if (wireId !== '' && dock.subs.some((row) => row.id === wireId)) return;
+      const existing = wireId !== '' ? dock.subs.find((row) => row.id === wireId) : undefined;
+      if (existing !== undefined) {
+        this.enrichSubRow(existing, event);
+        return;
+      }
       this.startSubRow(dock, wireId !== '' ? wireId : localId('sub'), event, now);
       return;
     }
@@ -302,9 +306,10 @@ export class DockRegistry {
   }
 
   /**
-   * A `started` frame opens its row (or binds the parked delegation metadata
-   * to a new one); an existing running row is kept as it is: never restarted,
-   * reordered or duplicated.
+   * A `started` frame opens its row and binds the parked delegation metadata
+   * to it. A row that already exists for that id (synthesized by a
+   * subagent-internal call that arrived first) goes through `enrichSubRow`
+   * instead: never restarted, reordered or duplicated.
    */
   private startSubRow(
     dock: ChatDockState,
@@ -329,6 +334,27 @@ export class DockRegistry {
     if (parked?.callId !== null && parked?.callId !== undefined) row.delegateCallId = parked.callId;
     dock.subs.push(row);
     return dock.subs[dock.subs.length - 1];
+  }
+
+  /**
+   * A `started` frame that lands behind the row it describes: a subagent's
+   * internal `tool_event` can be delivered before its `agent_event started`
+   * (the frame families are not ordered), and `subRowFor` has already
+   * synthesized the row without any metadata. The row is enriched in place
+   * with the label and the parked delegation: it keeps its position, its
+   * `startedAt` and its state, is never duplicated, and a terminal row stays
+   * terminal. A duplicate start on an already complete row consumes nothing.
+   */
+  private enrichSubRow(row: DockSubRow, event: AgentEventEvent): void {
+    if (row.name !== FALLBACK_SUBAGENT_LABEL && row.model !== null) return;
+    const label = event.name ?? FALLBACK_SUBAGENT_LABEL;
+    const parked = this.takeDelegation(event.threadId, label);
+    const model = parked?.meta.model ?? label;
+    if (row.name === FALLBACK_SUBAGENT_LABEL) row.name = parked?.meta.subagentName ?? model;
+    if (row.model === null) row.model = model;
+    if (parked === null) return;
+    if (row.task === undefined && parked.task !== undefined) row.task = parked.task;
+    if (row.delegateCallId === undefined && parked.callId !== null) row.delegateCallId = parked.callId;
   }
 
   /** A finish without its start (D5): a terminal row appended at the end. */

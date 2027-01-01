@@ -5,9 +5,11 @@ import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { AgentEventEvent, StoredDock, ToolEventEvent } from '../../transport/types';
 import { fromStoredDock } from './state.dockPersist';
+import { DOCK_VISIBLE_ROWS } from './dockLayout';
 import { DOCK_FADE_MS, DOCK_TICK_MS, dockClock } from './dockTimers.svelte';
 import { DOCK_TTL_MS, ChatState } from './state.svelte';
 import SubagentsDock from './SubagentsDock.svelte';
+import ToolCallsDock from './ToolCallsDock.svelte';
 
 // Same conventions as ToolCallsDock.test.ts and state.docks.test.ts: shared
 // Svelte runtime, one target per test, unmount in afterEach, frames driven
@@ -20,9 +22,14 @@ beforeEach(() => {
 
 let instances: ReturnType<typeof mount>[] = [];
 
+/** Prototype stubs handed out by `protoGeometry`, undone after every test. */
+let protoRestores: (() => void)[] = [];
+
 afterEach(() => {
   for (const instance of instances) unmount(instance);
   instances = [];
+  for (const restore of protoRestores) restore();
+  protoRestores = [];
   document.body.innerHTML = '';
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -37,6 +44,16 @@ function target(): HTMLElement {
 
 function mountDock(chat: ChatState): void {
   instances.push(mount(SubagentsDock, { target: target(), props: { chat } }));
+  flushSync();
+}
+
+/** Both docks of one chat, the way ChatPane mounts them. */
+function mountBoth(chat: ChatState): void {
+  document.body.innerHTML = '';
+  const toolsHost = document.body.appendChild(document.createElement('div'));
+  const subsHost = document.body.appendChild(document.createElement('div'));
+  instances.push(mount(ToolCallsDock, { target: toolsHost, props: { chat } }));
+  instances.push(mount(SubagentsDock, { target: subsHost, props: { chat } }));
   flushSync();
 }
 
@@ -147,6 +164,36 @@ function geometry(
       flushSync();
     },
   };
+}
+
+/**
+ * The same metrics one level up, on the prototype: a body that mounts with
+ * rows already in the store has no element to stub beforehand, so the stubs
+ * must exist the moment the node is created. Restored in afterEach.
+ */
+function protoGeometry(content: number, viewport: number): { top(): number } {
+  let top = 0;
+  const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  const define = (name: string, descriptor: PropertyDescriptor): void => {
+    saved.set(name, Object.getOwnPropertyDescriptor(proto, name));
+    Object.defineProperty(proto, name, { configurable: true, ...descriptor });
+  };
+  define('scrollHeight', { get: () => content });
+  define('clientHeight', { get: () => viewport });
+  define('scrollTop', {
+    get: () => top,
+    set: (value: number) => {
+      top = value;
+    },
+  });
+  protoRestores.push(() => {
+    for (const [name, descriptor] of saved) {
+      if (descriptor === undefined) delete proto[name];
+      else Object.defineProperty(proto, name, descriptor);
+    }
+  });
+  return { top: () => top };
 }
 
 describe('SubagentsDock', () => {
@@ -444,6 +491,9 @@ describe('SubagentsDock', () => {
     const state = await armedState();
     mountDock(state);
     const threadId = state.threadId;
+    // The body only exists once the dock has something to show.
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa0' }));
+    flushSync();
     const box = geometry(q('[data-testid="subagents-body"]')!, 300);
 
     // The reader sits at the bottom: a new row lands the body on it.
@@ -484,8 +534,10 @@ describe('SubagentsDock', () => {
     flushSync();
     expect(subRows().length).toBe(0);
     expect(q('[data-testid="subagent-row-vanish"]')).toBeNull();
-    expect(q('[data-testid="subagents-count"]')?.textContent?.trim()).toBe('0');
-    expect(q('[data-testid="subagents-summary"]')?.textContent).toBe('0 running \u00b7 0 done \u00b7 0 err');
+    // An empty dock is not in the DOM at all: no head, no zero counts.
+    expect(q('[data-testid="subagents-dock"]')).toBeNull();
+    expect(q('[data-testid="subagents-count"]')).toBeNull();
+    expect(q('[data-testid="subagents-summary"]')).toBeNull();
 
     // The previous chat keeps its own rows: opening it shows them again.
     respondLoad(threadA);
@@ -514,8 +566,9 @@ describe('SubagentsDock', () => {
     expect(subRows().length).toBe(0);
     expect(q('[data-testid="subagent-row-vanish"]')).toBeNull();
     expect(q('[data-testid="subagent-calls"]')).toBeNull();
-    expect(q('[data-testid="subagents-count"]')?.textContent?.trim()).toBe('0');
-    expect(q('[data-testid="subagents-summary"]')?.textContent).toBe('0 running \u00b7 0 done \u00b7 0 err');
+    // An empty dock is not in the DOM at all: no head, no zero counts.
+    expect(q('[data-testid="subagents-dock"]')).toBeNull();
+    expect(q('[data-testid="subagents-count"]')).toBeNull();
 
     respondLoad(threadA);
     await state.openThread(threadA);
@@ -523,5 +576,157 @@ describe('SubagentsDock', () => {
     expect(subRows().length).toBe(1);
     expect(subRows()[0].closest('[data-sub-id]')?.getAttribute('data-sub-id')).toBe('sa1');
     expect(q('[data-testid="subagent-row-vanish"]')).toBeNull();
+  });
+
+  it('renders nothing at all while the dock is empty and opens on the first subagent frame', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    // No head, no zero counts, no body: the empty dock is not in the DOM.
+    expect(q('[data-testid="subagents-dock"]')).toBeNull();
+    expect(q('[data-testid="subagents-count"]')).toBeNull();
+    expect(q('[data-testid="subagents-summary"]')).toBeNull();
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    flushSync();
+
+    expect(q('[data-testid="subagents-dock"]')).not.toBeNull();
+    expect(q('[data-testid="subagents-count"]')?.textContent?.trim()).toBe('1');
+    expect(q('[data-testid="subagents-dock"]')?.getAttribute('data-visible-rows')).toBe(
+      String(DOCK_VISIBLE_ROWS),
+    );
+    expect(subRows().length).toBe(1);
+  });
+
+  it('keeps the dock while the last group fades and removes it when the fade ends', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', { name: 'explore', id: 'sa1' }));
+    flushSync();
+
+    vi.advanceTimersByTime(DOCK_TTL_MS);
+    flushSync();
+    // The store dropped the row; the fading copy keeps the dock in the DOM.
+    expect(state.dock.subs).toHaveLength(0);
+    expect(q('[data-testid="subagents-dock"]')).not.toBeNull();
+    expect(q('[data-testid="subagent-row-vanish"]')).not.toBeNull();
+    expect(q('[data-testid="subagents-count"]')?.textContent?.trim()).toBe('0');
+
+    vi.advanceTimersByTime(DOCK_FADE_MS - 1);
+    flushSync();
+    expect(q('[data-testid="subagents-dock"]')).not.toBeNull();
+
+    vi.advanceTimersByTime(1);
+    flushSync();
+    expect(q('[data-testid="subagents-dock"]')).toBeNull();
+    expect(q('[data-testid="subagents-body"]')).toBeNull();
+    expect(subRows().length).toBe(0);
+  });
+
+  it('keeps every subagent row of an unlimited dock and caps only the viewport at DOCK_VISIBLE_ROWS', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    const total = DOCK_VISIBLE_ROWS + 2;
+    for (let i = 0; i < total; i++) {
+      mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: `sa${i}` }));
+    }
+    flushSync();
+
+    // The store is never capped and nothing is sliced out of the DOM.
+    expect(state.dock.subs).toHaveLength(total);
+    expect(q('[data-testid="subagents-count"]')?.textContent?.trim()).toBe(String(total));
+    expect(subRows().length).toBe(total);
+    // The summary counts every row, not only the visible ones.
+    expect(q('[data-testid="subagents-summary"]')?.textContent).toBe(
+      `${total} running \u00b7 0 done \u00b7 0 err`,
+    );
+    expect(q('[data-testid="subagents-dock"]')?.getAttribute('data-visible-rows')).toBe(
+      String(DOCK_VISIBLE_ROWS),
+    );
+  });
+
+  it('lands the body on the newest subagent row when the dock opens with more rows than fit', async () => {
+    const state = await armedState();
+    const threadId = state.threadId;
+    const total = DOCK_VISIBLE_ROWS + 2;
+    for (let i = 0; i < total; i++) {
+      mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: `sa${i}` }));
+    }
+    flushSync();
+
+    // jsdom applies no CSS, so the metrics exist before the body mounts.
+    const box = protoGeometry(600, 194);
+    mountDock(state);
+
+    expect(subRows().length).toBe(total);
+    expect(box.top()).toBe(600);
+  });
+
+  it('nests a subagent-internal call that arrives before the started frame, never in the tools dock', async () => {
+    const state = await armedState();
+    mountBoth(state);
+    const threadId = state.threadId;
+
+    // The wire shape of backend feat/tool-event-id: the parent's delegation
+    // call, then the subagent's own tool call, then the agent_event pair. The
+    // frame families are not ordered, so the call lands first.
+    mock().emit(
+      'backend://tool_event',
+      toolEvent(threadId, 'start', 'delegate_task', {
+        toolCallId: 'D',
+        subagentName: 'explorer',
+        args: { provider_and_model: 'Minimax/MiniMax-M2.7', prompt: 'Map the dock store' },
+      }),
+    );
+    mock().emit(
+      'backend://tool_event',
+      toolEvent(threadId, 'start', 'read_file', {
+        toolCallId: 'k1',
+        subagentId: 'abcd1234',
+        subagentName: null,
+        args: { file_path: 'a.ts' },
+      }),
+    );
+    flushSync();
+
+    // The row exists already, synthesized without any metadata, with the call
+    // nested underneath it and nothing of it in the tools dock.
+    expect(state.dock.tools.map((row) => row.id)).toEqual(['D']);
+    let row = subRows()[0];
+    expect(subRows().length).toBe(1);
+    expect(row?.querySelector('.sub-name')?.textContent).toBe('subagent');
+    expect(row?.querySelector('.sub-model')).toBeNull();
+    expect(q('[data-testid="subagent-calls"] [data-tool-id="k1"]')).not.toBeNull();
+    expect(q('[data-testid="tool-calls-body"] [data-tool-id="k1"]')).toBeNull();
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'MiniMax-M2.7', id: 'abcd1234' }));
+    mock().emit(
+      'backend://tool_event',
+      toolEvent(threadId, 'end', 'read_file', { toolCallId: 'k1', subagentId: 'abcd1234', ok: true }),
+    );
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', { name: 'MiniMax-M2.7', id: 'abcd1234' }));
+    flushSync();
+
+    // The started frame enriched the existing row in place: the delegation's
+    // name, model and task, one row, and the call still nested under it.
+    row = subRows()[0];
+    expect(subRows().length).toBe(1);
+    expect(row?.querySelector('.sub-name')?.textContent).toBe('explorer');
+    expect(row?.querySelector('.sub-model')?.textContent).toBe('MiniMax-M2.7');
+    expect(row?.querySelector('.sub-task')?.textContent).toBe('Map the dock store');
+    expect(pillText(row)).toBe('done');
+    const nested = q('[data-testid="subagent-calls"]');
+    const nestedRows = [...(nested?.querySelectorAll('[data-testid="tool-row"]') ?? [])] as HTMLElement[];
+    expect(nestedRows.map((call) => call.getAttribute('data-tool-id'))).toEqual(['k1']);
+    expect(nestedRows[0].getAttribute('data-nested')).toBe('true');
+    expect(state.dock.tools.map((call) => call.id)).toEqual(['D']);
+    expect(q('[data-testid="tool-calls-body"] [data-tool-id="k1"]')).toBeNull();
+    expect(q('[data-testid="tool-calls-body"] [data-tool-id="D"]')).not.toBeNull();
   });
 });

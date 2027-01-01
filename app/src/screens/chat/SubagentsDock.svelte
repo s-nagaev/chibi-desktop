@@ -8,6 +8,7 @@
    * copy handed over by the store-driven `DockVanish` (D6).
    */
   import { fmtDur } from './dockFormat';
+  import { DOCK_VISIBLE_ROWS } from './dockLayout';
   import { DockVanish, dockClock } from './dockTimers.svelte';
   import type { ChatState } from './state.svelte';
   import type { DockRowState, DockSubRow } from './state.types';
@@ -20,6 +21,12 @@
 
   const subs = $derived(chat.dock.subs);
   const vanish = new DockVanish<DockSubRow>();
+
+  /**
+   * An empty dock renders nothing at all: no head, no zero counts. Rows still
+   * playing their fade keep the section alive until the fade ends.
+   */
+  const shown = $derived(subs.length > 0 || vanish.rows.length > 0);
 
   /** Head summary: the mockup's `R running · D done · E err`, plus stale. */
   const summary = $derived.by(() => {
@@ -95,11 +102,13 @@
   $effect(() => {
     const el = body;
     if (!el) return;
+    // A fresh body starts pinned: its newest row is the reading position until
+    // the reader scrolls away from it.
+    pinned = true;
     const onScroll = (): void => {
       pinned = atBottom(el);
     };
     el.addEventListener('scroll', onScroll, { passive: true });
-    onScroll();
     return () => el.removeEventListener('scroll', onScroll);
   });
 
@@ -161,11 +170,13 @@
   </div>
 {/snippet}
 
+{#if shown}
 <section
   class="dock"
   class:collapsed
   aria-label="Subagents dock"
   data-testid="subagents-dock"
+  data-visible-rows={DOCK_VISIBLE_ROWS}
 >
   <button
     type="button"
@@ -194,3 +205,4 @@
     {/each}
   </div>
 </section>
+{/if}

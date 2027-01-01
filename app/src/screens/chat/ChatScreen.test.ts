@@ -672,11 +672,34 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
-  it('mounts only the tools dock when only tool events are advertised', async () => {
+  it('mounts only the tools dock once a tool_event arrives when only tool events are advertised', async () => {
     seed({ toolEvents: true });
+    mock()
+      .respond('send_request', { requestId: 'r-only-tools' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
     const instance = mount(ChatScreen, { target: target() });
     flushSync();
     await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    // The gate is armed but the dock has nothing to show: no dock in the DOM.
+    expect(document.body.querySelector('[data-testid="dock-zone"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="tool-calls-dock"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="subagents-dock"]')).toBeNull();
+
+    type('inspect the tree');
+    sendCurrent();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+    const threadId = currentThreadId();
+    mock().emit('backend://tool_event', {
+      requestId: 'r-only-tools',
+      threadId,
+      phase: 'start',
+      name: 'read_file',
+      args: { file_path: '/tmp/a.txt' },
+    });
     flushSync();
 
     expect(document.body.querySelector('[data-testid="tool-calls-dock"]')).not.toBeNull();

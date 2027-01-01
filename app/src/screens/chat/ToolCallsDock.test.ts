@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { ToolEventEvent } from '../../transport/types';
+import { DOCK_VISIBLE_ROWS } from './dockLayout';
 import { DOCK_FADE_MS, DOCK_TICK_MS, dockClock } from './dockTimers.svelte';
 import { DOCK_TTL_MS, ChatState } from './state.svelte';
 import SubagentsDock from './SubagentsDock.svelte';
@@ -20,9 +21,14 @@ beforeEach(() => {
 
 let instances: ReturnType<typeof mount>[] = [];
 
+/** Prototype stubs handed out by `protoGeometry`, undone after every test. */
+let protoRestores: (() => void)[] = [];
+
 afterEach(() => {
   for (const instance of instances) unmount(instance);
   instances = [];
+  for (const restore of protoRestores) restore();
+  protoRestores = [];
   document.body.innerHTML = '';
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -129,18 +135,139 @@ function geometry(
   };
 }
 
+/**
+ * The same metrics one level up, on the prototype: a body that mounts with
+ * rows already in the store has no element to stub beforehand, so the stubs
+ * must exist the moment the node is created. Restored in afterEach.
+ */
+function protoGeometry(content: number, viewport: number): { top(): number } {
+  let top = 0;
+  const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  const define = (name: string, descriptor: PropertyDescriptor): void => {
+    saved.set(name, Object.getOwnPropertyDescriptor(proto, name));
+    Object.defineProperty(proto, name, { configurable: true, ...descriptor });
+  };
+  define('scrollHeight', { get: () => content });
+  define('clientHeight', { get: () => viewport });
+  define('scrollTop', {
+    get: () => top,
+    set: (value: number) => {
+      top = value;
+    },
+  });
+  protoRestores.push(() => {
+    for (const [name, descriptor] of saved) {
+      if (descriptor === undefined) delete proto[name];
+      else Object.defineProperty(proto, name, descriptor);
+    }
+  });
+  return { top: () => top };
+}
+
 describe('ToolCallsDock', () => {
-  it('renders the head of an empty dock with a zero count and the idle summary', async () => {
+  it('renders nothing at all while the dock is empty and opens on the first tool_event', async () => {
     const state = await armedState();
     mountDock(state);
+    const threadId = state.threadId;
+
+    // No head, no zero count, no body: the empty dock is not in the DOM.
+    expect(q('[data-testid="tool-calls-dock"]')).toBeNull();
+    expect(q('[data-testid="tool-calls-count"]')).toBeNull();
+    expect(q('[data-testid="tool-calls-body"]')).toBeNull();
+
+    mock().emit(
+      'backend://tool_event',
+      toolEvent(threadId, 'start', 'read_file', { toolCallId: 'c1', args: { file_path: '/tmp/a.txt' } }),
+    );
+    flushSync();
 
     expect(q('[data-testid="tool-calls-dock"]')).not.toBeNull();
     expect(q('.dock-title')?.textContent).toBe('Tool calls');
+    expect(q('[data-testid="tool-calls-count"]')?.textContent?.trim()).toBe('1');
+    expect(q('[data-testid="tool-calls-summary"]')?.textContent).toBe('read_file file_path: /tmp/a.txt');
+    expect(q('[data-testid="tool-calls-dock"]')?.getAttribute('data-visible-rows')).toBe(
+      String(DOCK_VISIBLE_ROWS),
+    );
+    expect(rows().length).toBe(1);
+  });
+
+  it('keeps the dock while the last row fades and removes it when the fade ends', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'read_file', { toolCallId: 'c1' }));
+    mock().emit('backend://tool_event', toolEvent(threadId, 'end', 'read_file', { toolCallId: 'c1', ok: true }));
+    flushSync();
+
+    vi.advanceTimersByTime(DOCK_TTL_MS);
+    flushSync();
+    // The store dropped the row; the fading copy is all that is left and it
+    // keeps the dock in the DOM until the fade is over.
+    expect(state.dock.tools).toHaveLength(0);
+    expect(q('[data-testid="tool-calls-dock"]')).not.toBeNull();
+    expect(q('[data-testid="tool-row-vanish"]')).not.toBeNull();
     expect(q('[data-testid="tool-calls-count"]')?.textContent?.trim()).toBe('0');
-    expect(q('[data-testid="tool-calls-summary"]')?.textContent?.trim()).toBe('idle');
-    const body = q('[data-testid="tool-calls-body"]');
-    expect(body).not.toBeNull();
-    expect(body?.children.length).toBe(0);
+
+    vi.advanceTimersByTime(DOCK_FADE_MS - 1);
+    flushSync();
+    expect(q('[data-testid="tool-calls-dock"]')).not.toBeNull();
+
+    vi.advanceTimersByTime(1);
+    flushSync();
+    expect(q('[data-testid="tool-calls-dock"]')).toBeNull();
+    expect(q('[data-testid="tool-calls-body"]')).toBeNull();
+    expect(rows().length).toBe(0);
+  });
+
+  it('keeps every row of an unlimited dock and caps only the viewport at DOCK_VISIBLE_ROWS', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    const total = DOCK_VISIBLE_ROWS + 2;
+    for (let i = 0; i < total; i++) {
+      mock().emit('backend://tool_event', toolEvent(threadId, 'start', `tool${i}`, { toolCallId: `c${i}` }));
+    }
+    flushSync();
+
+    // The store is never capped and nothing is sliced out of the DOM: the
+    // older rows stay in the body for the reader to scroll up to.
+    expect(state.dock.tools).toHaveLength(total);
+    expect(q('[data-testid="tool-calls-count"]')?.textContent?.trim()).toBe(String(total));
+    const rendered = rows();
+    expect(rendered.map((row) => row.getAttribute('data-tool-id'))).toEqual(
+      Array.from({ length: total }, (_, i) => `c${i}`),
+    );
+    expect(q('[data-testid="tool-calls-dock"]')?.getAttribute('data-visible-rows')).toBe(
+      String(DOCK_VISIBLE_ROWS),
+    );
+
+    // The head summary counts every row, not only the visible ones.
+    for (let i = 0; i < total; i++) {
+      mock().emit('backend://tool_event', toolEvent(threadId, 'end', `tool${i}`, { toolCallId: `c${i}`, ok: true }));
+    }
+    flushSync();
+    expect(q('[data-testid="tool-calls-count"]')?.textContent?.trim()).toBe(String(total));
+    expect(q('[data-testid="tool-calls-summary"]')?.textContent?.trim()).toBe(`${total} finished`);
+  });
+
+  it('lands the body on the newest row when the dock opens with more rows than fit', async () => {
+    const state = await armedState();
+    const threadId = state.threadId;
+    const total = DOCK_VISIBLE_ROWS + 2;
+    for (let i = 0; i < total; i++) {
+      mock().emit('backend://tool_event', toolEvent(threadId, 'start', `tool${i}`, { toolCallId: `c${i}` }));
+    }
+    flushSync();
+
+    // jsdom applies no CSS, so the metrics exist before the body mounts.
+    const box = protoGeometry(600, 194);
+    mountDock(state);
+
+    expect(rows().length).toBe(total);
+    expect(box.top()).toBe(600);
   });
 
   it('renders one row per dock row in arrival order with its name, args, time, duration and pill', async () => {
@@ -363,6 +490,9 @@ describe('ToolCallsDock', () => {
     const state = await armedState();
     mountDock(state);
     const threadId = state.threadId;
+    // The body only exists once the dock has something to show.
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'read_file', { toolCallId: 'c0' }));
+    flushSync();
     const box = geometry(q('[data-testid="tool-calls-body"]')!, 300);
 
     // The reader sits at the bottom: a new row lands the body on it.
