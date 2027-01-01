@@ -56,6 +56,29 @@ function hasDue(rows: { expiresAt?: number }[], now: number): boolean {
   return false;
 }
 
+/**
+ * The display tag of one subagent row: `sa-` plus the id prefix, extended
+ * while that tag already belongs to another row of the same chat. A pure
+ * function of the wire id and the rows already there, so a row rehydrated
+ * from a snapshot gets the same tag the live row had.
+ */
+export function dockTagFor(taken: readonly { tag: string }[], id: string): string {
+  const base = `sa-${id.slice(0, 4)}`;
+  let tag = base;
+  let length = 4;
+  let suffix = 1;
+  while (taken.some((row) => row.tag === tag)) {
+    if (length < id.length) {
+      length += 1;
+      tag = `sa-${id.slice(0, length)}`;
+    } else {
+      suffix += 1;
+      tag = `${base}-${suffix}`;
+    }
+  }
+  return tag;
+}
+
 export class DockRegistry {
   constructor(private readonly host: ChatStateHost) {}
 
@@ -336,20 +359,7 @@ export class DockRegistry {
    * rehydrated row gets the same one.
    */
   private tagFor(dock: ChatDockState, id: string): string {
-    const base = `sa-${id.slice(0, 4)}`;
-    let tag = base;
-    let length = 4;
-    let suffix = 1;
-    while (dock.subs.some((row) => row.tag === tag)) {
-      if (length < id.length) {
-        length += 1;
-        tag = `sa-${id.slice(0, length)}`;
-      } else {
-        suffix += 1;
-        tag = `${base}-${suffix}`;
-      }
-    }
-    return tag;
+    return dockTagFor(dock.subs, id);
   }
 
   // ------------------------------------------------------------------

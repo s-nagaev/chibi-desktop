@@ -82,8 +82,12 @@ export interface SubagentSummary {
   error: number;
 }
 
-/** Lifecycle of one dock row: `running` only while event frames arrive. */
-export type DockRowState = 'running' | 'done' | 'error';
+/**
+ * Lifecycle of one dock row: `running` only while event frames arrive.
+ * `stale` marks a running row restored from a thread snapshot whose request is
+ * no longer live (`fromStoredDock`); no frame ever produces it.
+ */
+export type DockRowState = 'running' | 'done' | 'error' | 'stale';
 
 /** Outcome of a request whose terminal frame was processed. */
 export type DockOutcome = 'done' | 'error';

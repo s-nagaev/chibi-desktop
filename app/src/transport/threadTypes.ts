@@ -86,6 +86,55 @@ export interface StoredAttachment {
   caption?: string | null;
 }
 
+/**
+ * One persisted dock row state. `stale` marks a row that came back from a
+ * snapshot still marked running in a thread whose request is no longer live
+ * (plan D4): the dock store never produces it from a frame.
+ */
+export type StoredDockRowState = 'running' | 'done' | 'error' | 'stale';
+
+/**
+ * One persisted dock tool-call row (`ChatDockState.tools` element or a
+ * subagent row's nested call). Times are epoch ms and are persisted as they
+ * are, so a terminal row's removal countdown resumes after a restart.
+ */
+export interface StoredDockToolRow {
+  id: string;
+  requestId: string;
+  name: string;
+  args?: unknown;
+  state: StoredDockRowState;
+  ok?: boolean;
+  resultPreview?: string;
+  startedAt: number;
+  endedAt?: number;
+  expiresAt?: number;
+  deadReckoned?: boolean;
+}
+
+/** One persisted dock subagent row, with the tool calls it issued nested. */
+export interface StoredDockSubRow {
+  id: string;
+  tag: string;
+  requestId: string;
+  name: string;
+  model: string | null;
+  task?: string;
+  state: StoredDockRowState;
+  error?: string;
+  startedAt: number;
+  endedAt?: number;
+  expiresAt?: number;
+  delegateCallId?: string;
+  calls: StoredDockToolRow[];
+}
+
+/** One chat's persisted dock snapshot: the thread-level `dock` field. */
+export interface StoredDock {
+  tools: StoredDockToolRow[];
+  subs: StoredDockSubRow[];
+}
+
 /** Full thread snapshot (`thread_store::StoredThread`). */
 export interface StoredThread {
   id: string;
@@ -97,6 +146,12 @@ export interface StoredThread {
   lastUsage?: StoredUsage | null;
   /** Optional folder-group name; absent (or null) means ungrouped. */
   group?: string | null;
+  /**
+   * The chat's tool-call and subagent dock snapshot; absent (or null) means
+   * the thread recorded no dock rows. The shell carries it as an opaque value
+   * (`StoredThread::dock`), so the row shape is the frontend's own.
+   */
+  dock?: StoredDock | null;
 }
 
 /**
