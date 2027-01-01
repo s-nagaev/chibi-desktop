@@ -64,6 +64,11 @@ pub struct StoredThread {
     /// user text, so it is never interpreted by the shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The chat's tool-call and subagent dock snapshot: opaque to the shell,
+    /// the frontend owns the row shape (rows paired by wire ids, terminal
+    /// rows carrying their removal deadline). Absent means no rows recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dock: Option<Value>,
     /// Unknown fields of a newer format revision, written back verbatim.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
