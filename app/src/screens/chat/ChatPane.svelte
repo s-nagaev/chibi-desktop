@@ -2,12 +2,13 @@
   /**
    * One split view pane (the old single `.main` of ChatScreen): topbar with
    * the thread title, cwd chip and close button, the scroll-pinned
-   * transcript, subagent panel, lost-request banner, activity line and the
-   * composer. Everything here is per-chat: the pane owns its own context
-   * menu, forward dialog and playback queue registration, driven by the
-   * `chat` prop (a `ChatState` created and attached by the split view store).
-   * The pane performs no global startup side effects: the shell runs those
-   * once against the first pane after `restore()`.
+   * transcript, the bottom docks (tool calls and subagents), lost-request
+   * banner, activity line and the composer. Everything here is per-chat: the
+   * pane owns its own context menu, forward dialog and playback queue
+   * registration, driven by the `chat` prop (a `ChatState` created and
+   * attached by the split view store). The pane performs no global startup
+   * side effects: the shell runs those once against the first pane after
+   * `restore()`.
    */
   import { onDestroy } from 'svelte';
   import { connection } from '../../stores/connection.svelte';
@@ -19,7 +20,8 @@
   import AttachmentSaveToast from './AttachmentSaveToast.svelte';
   import { saveAttachmentFile } from './attachmentSave';
   import ForwardDialog from './ForwardDialog.svelte';
-  import SubagentPanel from './SubagentPanel.svelte';
+  import SubagentsDock from './SubagentsDock.svelte';
+  import ToolCallsDock from './ToolCallsDock.svelte';
   import Composer from './Composer.svelte';
   import { toStoredAttachment } from './media';
   import type { AttachmentView } from './media';
@@ -120,17 +122,15 @@
 
   // Keep the newest content in view while messages arrive or stream, but only
   // when the reader is at/near the bottom. A prompt this user just sent always
-  // scrolls; streaming deltas never yank a scrolled-up reading position.
+  // scrolls; streaming deltas never yank a scrolled-up reading position. Tool
+  // events grow the dock below, never this transcript, so they track nothing
+  // here.
   $effect(() => {
     const messages = chat.messages;
     const last = messages[messages.length - 1];
     const threadId = chat.threadId;
     void messages.length;
     void last?.content.length;
-    // A `tool_event` start/end reassigns the message's `toolCalls` list
-    // without touching `content`, so track it: a tool-call block grows the
-    // transcript exactly like a streaming delta does.
-    void last?.toolCalls;
     if (!conversation) return;
 
     const turns = messages.reduce((n, m) => n + (m.role === 'user' ? 1 : 0), 0);
@@ -520,9 +520,14 @@
       </div>
     </div>
 
-    {#if chat.subagentsEnabled}
-      <SubagentPanel {chat} />
-    {/if}
+    <div class="dock-zone" data-testid="dock-zone">
+      {#if chat.toolEventsEnabled}
+        <ToolCallsDock {chat} />
+      {/if}
+      {#if chat.subagentsEnabled}
+        <SubagentsDock {chat} />
+      {/if}
+    </div>
 
     {#if chat.lostPrompt !== null}
       <div class="lost-banner" role="alert" data-testid="lost-banner">

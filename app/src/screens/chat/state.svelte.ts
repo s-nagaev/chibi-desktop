@@ -421,15 +421,13 @@ export class ChatState implements ChatStateHost {
   }
 
   /**
-   * Projection of the open thread's dock subagent rows, read by the still
-   * mounted `SubagentPanel` and the existing tests (the dock rows are the
-   * source of truth; this projection goes away with that component).
+   * Projection of the open thread's dock subagent rows for the tests that
+   * predate the docks (the dock rows in `chat.dock.subs` are the source of
+   * truth; the dock components read the store directly).
    */
   get subagentRows(): SubagentRow[] {
-    // A stale row is skipped: this projection feeds the still mounted
-    // `SubagentPanel`, which has no stale rendering (its spinner and live
-    // timer would lie). Both projections go away with that component, which
-    // then reads `chat.dock.subs` directly.
+    // A stale row is skipped: this projection has no stale rendering (its
+    // spinner and live timer would lie about a restored, dead row).
     const rows: SubagentRow[] = [];
     for (const row of this.dock.subs) {
       if (row.state === 'stale') continue;
@@ -446,9 +444,9 @@ export class ChatState implements ChatStateHost {
   }
 
   /**
-   * Derived counts of the open thread's dock subagent rows. A stale row is
-   * counted in none of them: this projection feeds the legacy panel, which
-   * has no stale state and would otherwise report it as an error.
+   * Derived counts of the open thread's dock subagent rows, read by the
+   * activity line. A stale row is counted in none of them: this projection has
+   * no stale state and would otherwise report it as an error.
    */
   get subagentSummary(): SubagentSummary {
     const rows = this.dock.subs;

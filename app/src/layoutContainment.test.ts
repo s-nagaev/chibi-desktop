@@ -6,7 +6,6 @@ import chatPane from './screens/chat/ChatPane.svelte?raw';
 import messageBubble from './screens/chat/MessageBubble.svelte?raw';
 import onboardingScreen from './screens/OnboardingScreen.svelte?raw';
 import settingsScreen from './screens/SettingsScreen.svelte?raw';
-import subagentPanel from './screens/chat/SubagentPanel.svelte?raw';
 import threadSidebar from './screens/chat/ThreadSidebar.svelte?raw';
 import appStyles from './app.css?raw';
 import globalStyles from '../styles.css?raw';
@@ -76,10 +75,17 @@ describe('layout containment (the page never scrolls)', () => {
     expect(settingsScreen).not.toContain('min-height: 100vh');
 
     expect(rule(onboardingScreen, '.onboarding')).toMatch(/overflow-y:\s*auto/);
+  });
 
-    const subagentBody = rule(subagentPanel, '.subagents-body');
-    expect(subagentBody).toMatch(/max-height:/);
-    expect(subagentBody).toMatch(/overflow-y:\s*auto/);
+  it('caps the bottom docks and pins the dock zone in the pane column', () => {
+    // The docks live between the transcript and the composer: the zone never
+    // grows the pane, and a long dock body scrolls inside itself.
+    expect(rule(globalStyles, '.dock-zone')).toMatch(/flex:\s*none/);
+
+    const dockBody = rule(globalStyles, '.dock-body');
+    expect(dockBody).toMatch(/max-height:\s*32vh/);
+    expect(dockBody).toMatch(/overflow-y:\s*auto/);
+    expect(dockBody).toMatch(/overscroll-behavior:\s*contain/);
   });
 
   it('skips layout and paint for offscreen messages and contains each bubble block', () => {

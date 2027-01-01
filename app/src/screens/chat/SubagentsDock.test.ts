@@ -1,0 +1,397 @@
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { transport } from '../../transport';
+import type { MockTransport } from '../../transport/mock';
+import type { AgentEventEvent, StoredDock, ToolEventEvent } from '../../transport/types';
+import { fromStoredDock } from './state.dockPersist';
+import { DOCK_FADE_MS, DOCK_TICK_MS, dockClock } from './dockTimers.svelte';
+import { DOCK_TTL_MS, ChatState } from './state.svelte';
+import SubagentsDock from './SubagentsDock.svelte';
+
+// Same conventions as ToolCallsDock.test.ts and state.docks.test.ts: shared
+// Svelte runtime, one target per test, unmount in afterEach, frames driven
+// through the in-memory MockTransport.
+const mock = () => transport as MockTransport;
+
+beforeEach(() => {
+  mock().reset();
+});
+
+let instances: ReturnType<typeof mount>[] = [];
+
+afterEach(() => {
+  for (const instance of instances) unmount(instance);
+  instances = [];
+  document.body.innerHTML = '';
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+function target(): HTMLElement {
+  document.body.innerHTML = '';
+  const div = document.createElement('div');
+  document.body.appendChild(div);
+  return div;
+}
+
+function mountDock(chat: ChatState): void {
+  instances.push(mount(SubagentsDock, { target: target(), props: { chat } }));
+  flushSync();
+}
+
+const SEED_SETTINGS = {
+  theme: 'claude',
+  fontSize: 14,
+  fontFamily: 'system',
+  backendBin: null,
+  ttsEnabled: true,
+  ttsRate: 1,
+  ttsVoice: '',
+  sttLanguage: 'auto',
+  sttModel: 'base',
+  window: { width: 1280, height: 800, maximized: false },
+};
+
+function seededState(ready: { subagents?: boolean; toolEvents?: boolean } = { subagents: true, toolEvents: true }): ChatState {
+  mock()
+    .respond('get_connection_state', { state: 'connected', mock: true })
+    .respond('get_ready_info', {
+      protocolVersion: 1,
+      commands: [],
+      models: false,
+      subagents: ready.subagents ?? false,
+      toolEvents: ready.toolEvents ?? false,
+    })
+    .respond('get_app_settings', SEED_SETTINGS)
+    .respond('thread_list', []);
+  const state = new ChatState();
+  state.newThread();
+  return state;
+}
+
+/** Wire-faithful `tool_event` frame. */
+function toolEvent(
+  threadId: string,
+  phase: 'start' | 'end',
+  name: string,
+  extra: Partial<ToolEventEvent> = {},
+): ToolEventEvent {
+  return { requestId: 'r-1', threadId, phase, name, ...extra };
+}
+
+/** Wire-faithful `agent_event` frame. */
+function agentEvent(
+  threadId: string,
+  event: 'started' | 'finished',
+  extra: Partial<AgentEventEvent> = {},
+): AgentEventEvent {
+  return { requestId: 'r-1', threadId, event, active: 1, ...extra };
+}
+
+/** A state with both gates armed and the clock driven by the test. */
+async function armedState(): Promise<ChatState> {
+  const state = seededState();
+  state.attach();
+  await vi.waitFor(() => expect(state.subagentsEnabled && state.toolEventsEnabled).toBe(true));
+  vi.useFakeTimers();
+  // The clock is a module singleton: republish it on this test's timeline.
+  dockClock.now = Date.now();
+  return state;
+}
+
+/** A thread_load answer for one thread id. */
+function respondLoad(id: string): void {
+  mock()
+    .respond('thread_load', { id, title: id, createdAt: 0, messages: [], lastModel: null })
+    .respond('get_cwd', undefined);
+}
+
+function q(selector: string): HTMLElement | null {
+  return document.body.querySelector(selector) as HTMLElement | null;
+}
+
+function subRows(): HTMLElement[] {
+  return [...document.body.querySelectorAll('[data-testid="subagent-row-group"] [data-testid="subagent-row"]')] as HTMLElement[];
+}
+
+function pillText(row: HTMLElement | null): string {
+  return row?.querySelector('[data-role="pill"]')?.textContent?.trim() ?? '';
+}
+
+describe('SubagentsDock', () => {
+  it('renders a started subagent row with its tag, model, timer, pill and the head counts', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'glm-5.3-flash', id: 'abcd1234' }));
+    flushSync();
+
+    const row = subRows()[0];
+    expect(subRows().length).toBe(1);
+    expect(row?.getAttribute('data-state')).toBe('running');
+    expect(row?.querySelector('.sub-name')?.textContent).toBe('glm-5.3-flash');
+    expect(row?.querySelector('.sub-id')?.textContent).toBe(`#${state.dock.subs[0].tag}`);
+    expect(row?.querySelector('.sub-id')?.textContent).toBe('#sa-abcd');
+    expect(row?.querySelector('.sub-model')?.textContent).toBe('glm-5.3-flash');
+    expect(row?.querySelector('.sub-time')?.textContent).toBe('0:00');
+    expect(row?.querySelector('.dot')?.classList.contains('dot-run')).toBe(true);
+    const pill = row?.querySelector('[data-role="pill"]');
+    expect(pill?.textContent?.trim()).toBe('running');
+    expect(pill?.classList.contains('running')).toBe(true);
+    expect(pill?.querySelector('.spinner')).not.toBeNull();
+
+    expect(q('[data-testid="subagents-count"]')?.textContent?.trim()).toBe('1');
+    expect(q('[data-testid="subagents-summary"]')?.textContent).toBe('1 running \u00b7 0 done \u00b7 0 err');
+  });
+
+  it('shows the parsed delegation task line on a row bound to a parked delegate_task call', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    mock().emit(
+      'backend://tool_event',
+      toolEvent(threadId, 'start', 'delegate_task', {
+        toolCallId: 'd1',
+        subagentName: 'explorer',
+        args: {
+          provider_and_model: 'Minimax/MiniMax-M2.7',
+          prompt: 'Map the dock store\nwith a second line',
+        },
+      }),
+    );
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'MiniMax-M2.7', id: 'sa1' }));
+    flushSync();
+
+    const row = subRows()[0];
+    expect(row?.querySelector('.sub-name')?.textContent).toBe('explorer');
+    expect(row?.querySelector('.sub-model')?.textContent).toBe('MiniMax-M2.7');
+    expect(row?.querySelector('.sub-task')?.textContent).toBe('Map the dock store');
+  });
+
+  it('nests the subagent tool calls under their own row and never in the tools dock', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    mock().emit(
+      'backend://tool_event',
+      toolEvent(threadId, 'start', 'grep', { toolCallId: 'n1', subagentId: 'sa1', args: { pattern: 'dock' } }),
+    );
+    mock().emit(
+      'backend://tool_event',
+      toolEvent(threadId, 'start', 'read_file', { toolCallId: 'n2', subagentId: 'sa1', args: { file_path: 'a.ts' } }),
+    );
+    flushSync();
+
+    // The store keeps subagent-internal calls out of the main tool rows.
+    expect(state.dock.tools).toHaveLength(0);
+    expect(state.dock.subs[0].calls.map((call) => call.id)).toEqual(['n1', 'n2']);
+
+    const nested = q('[data-testid="subagent-calls"]');
+    expect(nested).not.toBeNull();
+    const nestedRows = [...(nested?.querySelectorAll('[data-testid="tool-row"]') ?? [])] as HTMLElement[];
+    expect(nestedRows.length).toBe(2);
+    expect(nestedRows[0].getAttribute('data-nested')).toBe('true');
+    expect(nestedRows[0].querySelector('.tool-name')?.textContent).toBe('grep');
+    expect(nestedRows[0].querySelector('.tool-args')?.textContent).toBe('pattern: dock');
+    // A nested call has no countdown of its own: it leaves with its parent.
+    expect(nested?.querySelector('[data-role="exp"]')).toBeNull();
+  });
+
+  it('flips the row to done with its countdown when the finished frame lands', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    flushSync();
+    vi.advanceTimersByTime(DOCK_TICK_MS);
+    flushSync();
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', { name: 'explore', id: 'sa1' }));
+    flushSync();
+
+    const row = subRows()[0];
+    expect(pillText(row)).toBe('done');
+    expect(row?.querySelector('[data-role="pill"]')?.classList.contains('done')).toBe(true);
+    expect(row?.querySelector('[data-role="pill"]')?.querySelector('.spinner')).toBeNull();
+    expect(row?.querySelector('.dot')?.classList.contains('dot-ok')).toBe(true);
+    expect(row?.querySelector('[data-role="exp"]')?.textContent).toBe('disappears in 5:00');
+    expect(q('[data-testid="subagents-summary"]')?.textContent).toBe('0 running \u00b7 1 done \u00b7 0 err');
+  });
+
+  it('marks a failed delegation as error with the failure reason as its task line', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    mock().emit(
+      'backend://tool_event',
+      toolEvent(threadId, 'start', 'delegate_task', {
+        toolCallId: 'd1',
+        args: { provider_and_model: 'Minimax/MiniMax-M2.7', prompt: 'probe the store' },
+      }),
+    );
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'MiniMax-M2.7', id: 'sa1' }));
+    flushSync();
+    mock().emit(
+      'backend://tool_event',
+      toolEvent(threadId, 'end', 'delegate_task', {
+        toolCallId: 'd1',
+        ok: false,
+        resultPreview: 'provider rejected the request',
+      }),
+    );
+    flushSync();
+
+    const row = subRows()[0];
+    expect(pillText(row)).toBe('error');
+    expect(row?.querySelector('[data-role="pill"]')?.classList.contains('error')).toBe(true);
+    expect(row?.querySelector('[data-role="pill"]')?.getAttribute('title')).toBe('provider rejected the request');
+    expect(row?.querySelector('.sub-task')?.textContent).toBe('provider rejected the request');
+    expect(row?.querySelector('.dot')?.classList.contains('dot-err')).toBe(true);
+    expect(q('[data-testid="subagents-summary"]')?.textContent).toBe('0 running \u00b7 0 done \u00b7 1 err');
+  });
+
+  it('renders a restored stale row with its frozen elapsed time and a live countdown', async () => {
+    const state = seededState();
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled && state.toolEventsEnabled).toBe(true));
+    const now = Date.now();
+    const stored: StoredDock = {
+      tools: [],
+      subs: [
+        {
+          id: 'abcdef01',
+          tag: 'sa-abcd',
+          requestId: 'req-dead',
+          name: 'explorer',
+          model: 'glm-5.3-flash',
+          task: 'Map the dock store',
+          state: 'running',
+          startedAt: now - 30_000,
+          calls: [],
+        },
+      ],
+    };
+    const hydrated = fromStoredDock(stored, { now, snapshotAt: now - 10_000, liveRequestIds: new Set() });
+    expect(hydrated).not.toBeNull();
+    state.docks[state.threadId] = hydrated!;
+    dockClock.now = now;
+    mountDock(state);
+
+    const row = subRows()[0];
+    expect(row?.getAttribute('data-state')).toBe('stale');
+    const pill = row?.querySelector('[data-role="pill"]');
+    expect(pill?.textContent?.trim()).toBe('stale');
+    // A stale row has no accent and no lying spinner.
+    expect(pill?.classList.contains('running')).toBe(false);
+    expect(pill?.classList.contains('done')).toBe(false);
+    expect(pill?.classList.contains('error')).toBe(false);
+    expect(pill?.querySelector('.spinner')).toBeNull();
+    expect(row?.querySelector('.dot')?.classList.contains('dot-warn')).toBe(true);
+    // The frozen elapsed is endedAt - startedAt (the snapshot moment).
+    expect(row?.querySelector('.sub-time')?.textContent).toBe('0:20');
+    expect(row?.querySelector('[data-role="exp"]')?.textContent).toBe('disappears in 4:50');
+    // The summary counts stale rows apart, only when one exists.
+    expect(q('[data-testid="subagents-summary"]')?.textContent).toBe('0 running \u00b7 0 done \u00b7 0 err \u00b7 1 stale');
+  });
+
+  it('removes the group and its nested calls together and holds the fade for DOCK_FADE_MS', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    mock().emit(
+      'backend://tool_event',
+      toolEvent(threadId, 'start', 'grep', { toolCallId: 'n1', subagentId: 'sa1', args: { pattern: 'dock' } }),
+    );
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', { name: 'explore', id: 'sa1' }));
+    flushSync();
+    expect(state.dock.subs).toHaveLength(1);
+
+    // One tick before the countdown runs out nothing has happened yet.
+    vi.advanceTimersByTime(DOCK_TTL_MS - DOCK_TICK_MS);
+    flushSync();
+    expect(state.dock.subs).toHaveLength(1);
+    expect(q('[data-testid="subagent-row-vanish"]')).toBeNull();
+
+    // The expiry tick empties the dock and starts the fade in the same tick.
+    vi.advanceTimersByTime(DOCK_TICK_MS);
+    flushSync();
+    expect(state.dock.subs).toHaveLength(0);
+    const fading = q('[data-testid="subagent-row-vanish"]');
+    expect(fading).not.toBeNull();
+    expect(fading?.querySelector('[data-testid="subagent-row"]')).not.toBeNull();
+    expect(fading?.querySelector('[data-testid="subagent-calls"] [data-testid="tool-row"]')).not.toBeNull();
+    expect(fading?.getAttribute('data-sub-id')).toBe('sa1');
+
+    vi.advanceTimersByTime(DOCK_FADE_MS - 1);
+    flushSync();
+    expect(q('[data-testid="subagent-row-vanish"]')).not.toBeNull();
+
+    vi.advanceTimersByTime(1);
+    flushSync();
+    expect(q('[data-testid="subagent-row-vanish"]')).toBeNull();
+    expect(q('[data-testid="subagent-row"]')).toBeNull();
+    expect(q('[data-testid="subagent-calls"]')).toBeNull();
+  });
+
+  it('collapses through the head button and keeps the rows in the DOM', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadId = state.threadId;
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    flushSync();
+
+    const dock = q('[data-testid="subagents-dock"]')!;
+    const head = q('[data-testid="subagents-head"]')!;
+    expect(dock.classList.contains('collapsed')).toBe(false);
+    expect(head.getAttribute('aria-expanded')).toBe('true');
+
+    head.click();
+    flushSync();
+    expect(dock.classList.contains('collapsed')).toBe(true);
+    expect(head.getAttribute('aria-expanded')).toBe('false');
+    expect(subRows().length).toBe(1);
+
+    head.click();
+    flushSync();
+    expect(dock.classList.contains('collapsed')).toBe(false);
+    expect(head.getAttribute('aria-expanded')).toBe('true');
+    expect(subRows().length).toBe(1);
+  });
+
+  it('swaps the rows on a chat switch without fading the previous thread and keeps them on the way back', async () => {
+    const state = await armedState();
+    mountDock(state);
+    const threadA = state.threadId;
+
+    mock().emit('backend://agent_event', agentEvent(threadA, 'started', { name: 'explore', id: 'sa1' }));
+    mock().emit('backend://agent_event', agentEvent(threadA, 'finished', { name: 'explore', id: 'sa1' }));
+    flushSync();
+    expect(subRows().length).toBe(1);
+
+    respondLoad('thread-b');
+    await state.openThread('thread-b');
+    flushSync();
+
+    // The other thread's dock is empty: no ghost row and no fade of A's rows.
+    expect(subRows().length).toBe(0);
+    expect(q('[data-testid="subagent-row-vanish"]')).toBeNull();
+    expect(q('[data-testid="subagent-calls"]')).toBeNull();
+    expect(q('[data-testid="subagents-count"]')?.textContent?.trim()).toBe('0');
+    expect(q('[data-testid="subagents-summary"]')?.textContent).toBe('0 running \u00b7 0 done \u00b7 0 err');
+
+    respondLoad(threadA);
+    await state.openThread(threadA);
+    flushSync();
+    expect(subRows().length).toBe(1);
+    expect(subRows()[0].closest('[data-sub-id]')?.getAttribute('data-sub-id')).toBe('sa1');
+    expect(q('[data-testid="subagent-row-vanish"]')).toBeNull();
+  });
+});
