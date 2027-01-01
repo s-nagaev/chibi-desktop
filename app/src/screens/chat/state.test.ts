@@ -7,7 +7,7 @@ import type { AgentEventEvent, StoredThread, ThreadMeta, ToolEventEvent } from '
 import { errors } from '../../stores/errors.svelte';
 import { threads } from '../../stores/threads.svelte';
 import { groupThreadsByAge } from '../../stores/groupThreads';
-import { ChatState, mergeStash } from './state.svelte';
+import { ChatState, DOCK_TTL_MS, mergeStash } from './state.svelte';
 import { loadHiddenMessageIds } from './hiddenMessages';
 
 const mock = () => transport as MockTransport;
@@ -251,22 +251,23 @@ describe('Subagent panel state (agent_event only)', () => {
     expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 0 });
   });
 
-  it('does not push a phantom row for the nameless zero-active retire', async () => {
+  it('leaves every dock row unchanged on the nameless zero-active finished', async () => {
     const state = seededState({ subagents: true });
     state.attach();
     await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
     const threadId = state.threadId;
 
     mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 1, name: 'explore' }));
-    // The backend emits the retire signal with no name (force=True path).
+    // The backend also force-emits a nameless zero-active finished. It is not a
+    // per-row terminal event: nothing changes and no row is invented.
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0));
     flushSync();
     expect(state.subagentRows).toHaveLength(1);
-    expect(state.subagentRows[0]).toMatchObject({ name: 'explore', model: 'explore', state: 'done' });
-    expect(state.subagentSummary).toEqual({ running: 0, done: 1, error: 0 });
+    expect(state.subagentRows[0]).toMatchObject({ name: 'explore', model: 'explore', state: 'running' });
+    expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 0 });
   });
 
-  it('clears drained rows when the result frame completes the turn', async () => {
+  it('keeps terminal rows after the result frame until their 5:00 expiry runs out', async () => {
     const state = seededState({ subagents: true });
     state.attach();
     mock()
@@ -283,11 +284,21 @@ describe('Subagent panel state (agent_event only)', () => {
     mock().emit('backend://result', { requestId: 'r-sub', threadId, content: 'done', model: 'glm-5.3-flash' });
     await send;
     flushSync();
+    // The result frame touches no subagent row: the terminal row stays for its
+    // countdown instead of vanishing with the turn.
+    expect(state.subagentRows).toHaveLength(1);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 1, error: 0 });
+    const row = state.dockFor(threadId).subs[0];
+    expect(row.expiresAt).toBe((row.endedAt ?? 0) + DOCK_TTL_MS);
+
+    state.expireDockRows((row.expiresAt ?? 0) - 1);
+    expect(state.subagentRows).toHaveLength(1);
+    state.expireDockRows(row.expiresAt ?? 0);
     expect(state.subagentRows).toHaveLength(0);
     expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
   });
 
-  it('keeps background rows across the result until the retire signal', async () => {
+  it('keeps subagent rows across the result frame and ignores the nameless retire', async () => {
     const state = seededState({ subagents: true });
     state.attach();
     mock()
@@ -303,40 +314,39 @@ describe('Subagent panel state (agent_event only)', () => {
     expect(state.subagentRows).toHaveLength(2);
 
     // The result seals the request, but background activity keeps reporting:
-    // the running row must survive the result frame.
+    // both rows survive the result frame.
     mock().emit('backend://result', { requestId: 'r-bg', threadId, content: 'done' });
     await send;
     flushSync();
     expect(state.subagentRows).toHaveLength(2);
     expect(state.subagentRows[1]).toMatchObject({ name: 'b', model: 'b', state: 'running' });
 
-    // The backend's nameless zero-active finished retires the background row.
+    // There is no retire signal: the nameless zero-active finished leaves the
+    // running row running.
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0));
-    expect(state.subagentSummary).toEqual({ running: 0, done: 2, error: 0 });
+    expect(state.subagentSummary).toEqual({ running: 1, done: 1, error: 0 });
   });
 
-  it('evicts the oldest finished rows at the cap and keeps the summary honest', async () => {
+  it('keeps every row: there is no row cap, expiry is the only removal', async () => {
     const state = seededState({ subagents: true });
     state.attach();
     await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
     const threadId = state.threadId;
 
-    for (let i = 0; i < 20; i++) {
-      mock().emit('backend://agent_event', agentEvent(threadId, 'started', i + 1, { total: 20, name: `s${i}` }));
+    for (let i = 0; i < 25; i++) {
+      mock().emit('backend://agent_event', agentEvent(threadId, 'started', i + 1, { total: 25, name: `s${i}`, id: `id${i}` }));
     }
     for (let i = 0; i < 6; i++) {
-      mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 19 - i, { name: `s${i}` }));
+      mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 25 - i, { name: `s${i}`, id: `id${i}` }));
     }
-    // One more start pushes the list over the cap: the oldest finished row
-    // (s0) goes first, the running rows and the done counter stay intact.
-    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 20, { total: 21, name: 's20' }));
     flushSync();
-    expect(state.subagentRows).toHaveLength(20);
-    expect(state.subagentRows[0].name).toBe('s1');
-    expect(state.subagentSummary).toEqual({ running: 15, done: 6, error: 0 });
+    // No eviction at any size: the rows stay in arrival order (D7).
+    expect(state.subagentRows).toHaveLength(25);
+    expect(state.subagentRows[0].name).toBe('s0');
+    expect(state.subagentSummary).toEqual({ running: 19, done: 6, error: 0 });
   });
 
-  it('keeps no rows across thread switches and ignores the old thread', async () => {
+  it('keeps each chat its own dock rows across a thread switch', async () => {
     const state = seededState({ subagents: true });
     state.attach();
     await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
@@ -354,14 +364,18 @@ describe('Subagent panel state (agent_event only)', () => {
       })
       .respond('get_cwd', undefined);
     await state.openThread('thread-b');
+    // Thread B has its own (empty) record; thread A's rows are untouched.
     expect(state.subagentRows).toHaveLength(0);
+    expect(state.dockFor('thread-b').subs).toHaveLength(0);
+    expect(state.dockFor(threadA).subs).toHaveLength(1);
 
-    // A late event for thread A must not land in thread B's panel.
+    // A late event for thread A updates thread A's record only.
     mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 0, { name: 'explore' }));
     expect(state.subagentRows).toHaveLength(0);
+    expect(state.dockFor(threadA).subs[0].state).toBe('done');
   });
 
-  it('restores in-flight rows when a thread with live subagents reopens', async () => {
+  it('keeps the rows of a thread in its own record across a switch and back', async () => {
     const state = seededState({ subagents: true });
     state.attach();
     await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
@@ -382,8 +396,7 @@ describe('Subagent panel state (agent_event only)', () => {
     await state.openThread('thread-b');
     expect(state.subagentRows).toHaveLength(0);
 
-    // While thread A is in the background its subagents keep reporting, and
-    // the frames update the stashed panel rather than being dropped.
+    // While thread A is in the background its frames go to its own record.
     mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 1, { name: 'explore', id: 'a1' }));
     mock().emit('backend://agent_event', agentEvent(threadA, 'started', 2, { name: 'polish', id: 'a3' }));
 
@@ -397,7 +410,7 @@ describe('Subagent panel state (agent_event only)', () => {
       })
       .respond('get_cwd', undefined);
     await state.openThread(threadA);
-    // The stashed rows come back with their states and timers (startedAt).
+    // Back on A the rows are exactly as the background frames left them.
     expect(state.subagentRows.map((r) => [r.id, r.state])).toEqual([
       ['a1', 'done'],
       ['a2', 'running'],
@@ -407,7 +420,7 @@ describe('Subagent panel state (agent_event only)', () => {
     expect(state.subagentRows[1].startedAt).toBeGreaterThan(0);
   });
 
-  it('drops the restored panel once the reopened thread\'s turn settles', async () => {
+  it('keeps a background row across the reopen until its own expiry runs out', async () => {
     const state = seededState({ subagents: true });
     state.attach();
     await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
@@ -424,7 +437,7 @@ describe('Subagent panel state (agent_event only)', () => {
       })
       .respond('get_cwd', undefined);
     await state.openThread('thread-b');
-    // The background turn finishes and the zero-active retire closes it out.
+    // The background turn finishes while the thread is away.
     mock().emit('backend://agent_event', agentEvent(threadA, 'finished', 0, { name: 'explore', id: 'a1' }));
 
     mock()
@@ -437,10 +450,13 @@ describe('Subagent panel state (agent_event only)', () => {
       })
       .respond('get_cwd', undefined);
     await state.openThread(threadA);
-    // A settled turn's finished rows come from the thread history: no stale
-    // pills are resurrected on reopen.
+    // Rows live in the chat's own record until they expire: the reopen drops
+    // nothing, the finished row is still counting down.
+    expect(state.subagentRows.map((r) => [r.id, r.state])).toEqual([['a1', 'done']]);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 1, error: 0 });
+    const row = state.dockFor(threadA).subs[0];
+    state.expireDockRows(row.expiresAt ?? 0);
     expect(state.subagentRows).toHaveLength(0);
-    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
   });
 
   it('keeps same-named concurrent subagents as distinct id-keyed rows', async () => {
@@ -503,6 +519,7 @@ describe('Subagent panel enrichment (delegate tool_event frames)', () => {
       ok?: boolean;
       resultPreview?: string;
       subagentName?: string | null;
+      toolCallId?: string;
     } = {},
   ): ToolEventEvent {
     return { requestId: 'r-d', threadId, phase, name: 'delegate_task', ...extra };
@@ -606,7 +623,7 @@ describe('Subagent panel enrichment (delegate tool_event frames)', () => {
     expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 1 });
   });
 
-  it('clears terminal rows on the result frame including error rows', async () => {
+  it('keeps a failed subagent row after the result frame until its countdown runs out', async () => {
     const state = seededState({ subagents: true, toolEvents: true });
     state.attach();
     mock()
@@ -625,11 +642,55 @@ describe('Subagent panel enrichment (delegate tool_event frames)', () => {
     mock().emit('backend://result', { requestId: 'r-err', threadId, content: 'done' });
     await send;
     flushSync();
+    // The result frame drops nothing: the error row lives until it expires.
+    expect(state.subagentRows.map((r) => r.state)).toEqual(['error']);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 1 });
+    const row = state.dockFor(threadId).subs[0];
+    expect(row.expiresAt).toBe((row.endedAt ?? 0) + DOCK_TTL_MS);
+    state.expireDockRows(row.expiresAt ?? 0);
     expect(state.subagentRows).toHaveLength(0);
     expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
   });
 
-  it('ignores delegation frames of background (not open) threads', async () => {
+  it('attribution of a failed delegation follows its bound delegate_call_id', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+
+    // Two delegation calls and two spawns, bound by model match, out of
+    // arrival order: w2 is spawned first but belongs to call c2.
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { provider_and_model: 'Melious/model-a' },
+      subagentName: 'alpha',
+      toolCallId: 'c1',
+    }));
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'start', {
+      args: { provider_and_model: 'Melious/model-b' },
+      subagentName: 'beta',
+      toolCallId: 'c2',
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { name: 'model-b', id: 'w2' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', 2, { name: 'model-a', id: 'w1' }));
+    flushSync();
+    expect(state.subagentRows.map((r) => [r.id, r.name])).toEqual([
+      ['w2', 'beta'],
+      ['w1', 'alpha'],
+    ]);
+
+    // The failed end names c1: the row bound to c1 fails, not the oldest one.
+    mock().emit('backend://tool_event', delegateEvent(threadId, 'end', {
+      toolCallId: 'c1',
+      ok: false,
+      resultPreview: 'alpha blew up',
+    }));
+    flushSync();
+    expect(state.subagentRows.map((r) => r.state)).toEqual(['running', 'error']);
+    expect(state.subagentRows[1].error).toBe('alpha blew up');
+    expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 1 });
+  });
+
+  it('lands delegation frames of a background thread in that thread\'s own dock', async () => {
     const state = seededState({ subagents: true, toolEvents: true });
     state.attach();
     await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
@@ -637,12 +698,25 @@ describe('Subagent panel enrichment (delegate tool_event frames)', () => {
     mock().emit('backend://tool_event', delegateEvent('other-thread', 'start', {
       args: { provider_and_model: 'Melious/glm-5.3-flash' },
       subagentName: 'elsewhere',
+      toolCallId: 'c9',
     }));
     flushSync();
-    // The open thread's next spawn consumes nothing: the frame was foreign.
+    // The open thread's spawn consumes nothing: the parked metadata belongs to
+    // the background thread's record.
     mock().emit('backend://agent_event', agentEvent(state.threadId, 'started', 1, { name: 'glm-5.3-flash' }));
     flushSync();
     expect(state.subagentRows[0]).toMatchObject({ name: 'glm-5.3-flash', model: 'glm-5.3-flash' });
+    expect(state.dockFor('other-thread').tools.map((row) => row.name)).toEqual(['delegate_task']);
+
+    // The background spawn binds to that thread's parked metadata.
+    mock().emit('backend://agent_event', agentEvent('other-thread', 'started', 1, { name: 'glm-5.3-flash', id: 'b1' }));
+    flushSync();
+    expect(state.dockFor('other-thread').subs[0]).toMatchObject({
+      id: 'b1',
+      name: 'elsewhere',
+      model: 'glm-5.3-flash',
+    });
+    expect(state.dockFor('other-thread').subs[0].delegateCallId).toBe('c9');
   });
 });
 
@@ -2365,6 +2439,14 @@ describe('Late tool events after the request left pending', () => {
 
     const assistant = state.messages.find((m) => m.role === 'assistant');
     expect(assistant?.toolCalls?.[0]).toMatchObject({ running: false, ok: true, resultPreview: 'zzz' });
+    // The dock row is correct on its own terms, message or not.
+    expect(state.dockFor(threadA).tools).toHaveLength(1);
+    expect(state.dockFor(threadA).tools[0]).toMatchObject({
+      name: 'sleep',
+      state: 'done',
+      ok: true,
+      resultPreview: 'zzz',
+    });
     // The late outcome reaches the snapshot instead of persisting a phantom
     // running call (which a chat switch would then rehydrate).
     await state.save();
@@ -2405,6 +2487,12 @@ describe('Late tool events after the request left pending', () => {
     const assistant = state.messages.find((m) => m.role === 'assistant');
     expect(assistant?.toolCalls).toHaveLength(2);
     expect(assistant?.toolCalls?.[1]).toMatchObject({ name: 'grep', running: false, ok: false });
+    // The dock rows carry the same two calls in arrival order, the reordered
+    // one dead-reckoned then corrected by its end frame.
+    expect(state.dockFor(threadA).tools.map((row) => [row.name, row.state])).toEqual([
+      ['read_file', 'done'],
+      ['grep', 'error'],
+    ]);
     await state.save();
     expect(store.get(threadA)?.messages[1].toolCalls).toHaveLength(2);
     // And the round trip through a chat switch keeps both.
@@ -2412,6 +2500,7 @@ describe('Late tool events after the request left pending', () => {
     await state.openThread('thread-b');
     await state.openThread(threadA);
     expect(state.messages.find((m) => m.role === 'assistant')?.toolCalls).toHaveLength(2);
+    expect(state.dockFor(threadA).tools).toHaveLength(2);
   });
 
   it('reattaches events of a request superseded by a newer send', async () => {
@@ -2443,6 +2532,15 @@ describe('Late tool events after the request left pending', () => {
 
     const first = state.messages.find((m) => m.role === 'assistant');
     expect(first?.toolCalls?.[0]).toMatchObject({ running: false, ok: true, resultPreview: 'zzz' });
+    // The dock row of the superseded turn was dead-reckoned as failed and the
+    // late end corrected it in place: one row, terminal, no duplicate.
+    expect(state.dockFor(threadA).tools).toHaveLength(1);
+    expect(state.dockFor(threadA).tools[0]).toMatchObject({
+      requestId: 'r-seq-0',
+      state: 'done',
+      ok: true,
+      resultPreview: 'zzz',
+    });
     // The second (superseding) turn is untouched.
     const second = state.messages.filter((m) => m.role === 'assistant')[1];
     expect(second?.toolCalls ?? []).toHaveLength(0);
@@ -2474,6 +2572,14 @@ describe('Late tool events after the request left pending', () => {
     mock().emit('backend://tool_event', {
       requestId: 'r-bg', threadId: threadA, phase: 'end', name: 'sleep', ok: true, resultPreview: 'zzz',
     });
+    // The background thread's own dock record carries the settled row, even
+    // though its message is no longer in memory.
+    expect(state.dockFor(threadA).tools[0]).toMatchObject({
+      name: 'sleep',
+      state: 'done',
+      ok: true,
+      resultPreview: 'zzz',
+    });
     await vi.waitFor(() => {
       const storedCall = store.get(threadA)?.messages.find((m) => m.role === 'assistant')?.toolCalls?.[0];
       expect(storedCall).toMatchObject({ running: false, ok: true, resultPreview: 'zzz' });
@@ -2503,6 +2609,14 @@ describe('Late tool events after the request left pending', () => {
     });
     const mine = state.messages.find((m) => m.role === 'assistant');
     expect(mine?.toolCalls ?? []).toHaveLength(0);
+    // The dock still keeps the row: a call with no subagent id is a real
+    // parent-level call and never gets dropped on the floor.
+    expect(state.dockFor(threadA).tools).toHaveLength(1);
+    expect(state.dockFor(threadA).tools[0]).toMatchObject({
+      requestId: 'sub-internal-1',
+      name: 'sleep',
+      state: 'running',
+    });
   });
 });
 

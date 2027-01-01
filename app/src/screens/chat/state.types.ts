@@ -1,8 +1,8 @@
 /**
  * The chat state machine's data shapes: one message, its tool calls, the
- * subagent panel rows, and the per-thread bookkeeping records (`LiveTurn`,
- * `PendingEntry`, `SubagentPanelState`) the state graph of `ChatState` is
- * keyed by.
+ * subagent panel rows, the per-chat dock records (`ChatDockState` and its
+ * rows) and the per-thread bookkeeping records (`LiveTurn`, `PendingEntry`)
+ * the state graph of `ChatState` is keyed by.
  */
 import type { AttachmentView } from './media';
 
@@ -82,25 +82,96 @@ export interface SubagentSummary {
   error: number;
 }
 
+/** Lifecycle of one dock row: `running` only while event frames arrive. */
+export type DockRowState = 'running' | 'done' | 'error';
+
+/** Outcome of a request whose terminal frame was processed. */
+export type DockOutcome = 'done' | 'error';
+
 /**
- * One thread's subagent panel record: the rows plus the turn-scoped counters
- * and the pending delegation FIFO. The open thread's record lives in the
- * reactive `subagentPanel`; a background thread's is stashed in
- * `liveSubagentPanels` while its activity is still live (see
- * `retainLiveTurn`), so in-flight rows survive chat switches in both
- * directions.
+ * One tool call in the dock store: a main-agent call (a row of
+ * `ChatDockState.tools`) or a subagent-internal call (an element of
+ * `DockSubRow.calls`). The row key is the wire `tool_call_id`.
  */
-export interface SubagentPanelState {
-  rows: SubagentRow[];
-  /** Finished subagents of the turn; survives row eviction. */
-  done: number;
-  /** Failed subagents of the turn; survives row eviction. */
-  error: number;
-  pendingDelegations: DelegateMeta[];
+export interface DockToolRow {
+  /** Wire `tool_call_id`, or a locally minted id on the legacy id-less path. */
+  id: string;
+  /** Request that produced the call (turn-outcome dead reckoning). */
+  requestId: string;
+  name: string;
+  args?: unknown;
+  state: DockRowState;
+  ok?: boolean;
+  resultPreview?: string;
+  /** When the start frame landed (epoch ms). */
+  startedAt: number;
+  /** When the row reached a terminal state; running rows carry neither time. */
+  endedAt?: number;
+  /** `endedAt + DOCK_TTL_MS`: the moment the row is due for removal. */
+  expiresAt?: number;
+  /**
+   * The terminal state was inferred from the turn outcome rather than a real
+   * `end` frame. A late `end` corrects the row and restarts its countdown.
+   */
+  deadReckoned?: boolean;
 }
 
-export function freshSubagentPanel(): SubagentPanelState {
-  return { rows: [], done: 0, error: 0, pendingDelegations: [] };
+/**
+ * One subagent row: the delegated instance keyed by the wire subagent id
+ * (`agent_event.id`, equal to `tool_event.subagentId`) with the tool calls it
+ * issued nested underneath.
+ */
+export interface DockSubRow {
+  /** Wire subagent id: the row key inside the chat record. */
+  id: string;
+  /** Permanent display tag derived from the id, unique within the chat. */
+  tag: string;
+  /** Request that spawned the subagent. */
+  requestId: string;
+  /** Delegation label, else the model label, else a fallback label. */
+  name: string;
+  model: string | null;
+  /** First line of the delegation's `prompt` argument, capped. */
+  task?: string;
+  state: DockRowState;
+  /** Short failure reason, error rows only. */
+  error?: string;
+  startedAt: number;
+  endedAt?: number;
+  expiresAt?: number;
+  /** The `delegate_task` call bound to this instance, when one was parked. */
+  delegateCallId?: string;
+  /** Subagent-internal calls, arrival order; they live and die with the row. */
+  calls: DockToolRow[];
+}
+
+/** One chat's dock record, keyed by the local thread id. */
+export interface ChatDockState {
+  /** Main-agent tool rows, arrival order. */
+  tools: DockToolRow[];
+  /** Subagent rows, arrival order. */
+  subs: DockSubRow[];
+}
+
+/**
+ * The read-only record a chat without any dock rows reads through. Frozen so
+ * a writer that forgets to go through `dockFor` fails loudly instead of
+ * accumulating rows in a shared object.
+ */
+export const EMPTY_DOCK: ChatDockState = Object.freeze({
+  tools: Object.freeze([] as DockToolRow[]),
+  subs: Object.freeze([] as DockSubRow[]),
+}) as ChatDockState;
+
+/**
+ * A `delegate_task` start whose subagent row has not been bound yet: the
+ * parsed delegation metadata plus the call's wire id, parked per thread.
+ */
+export interface ParkedDelegation {
+  /** Wire `tool_call_id` of the delegation call; null on the legacy path. */
+  callId: string | null;
+  meta: DelegateMeta;
+  task?: string;
 }
 
 /**

@@ -21,9 +21,7 @@ import type {
 import { attachmentViewFromStored, toStoredAttachment } from './media';
 import type { ChatStateHost } from './state.host';
 import { newId } from './state.ids';
-import { DELEGATE_TOOL } from './state.delegate';
-import type { ChatMessage } from './state.types';
-import { freshSubagentPanel } from './state.types';
+import type { ChatMessage, ToolCall } from './state.types';
 
 /** Correlation cap (requests whose tool events can still be reattached). */
 const REQUEST_MESSAGE_LIMIT = 200;
@@ -96,29 +94,20 @@ export class ChatEventRouter {
     message.streaming = false;
     this.host.pending.delete(event.requestId);
     this.syncInFlight();
+    // The terminal frame is the turn outcome of its request's dock rows: the
+    // still-running tool rows close out as done and the message's persisted
+    // projection follows. Subagent rows are untouched: background subagents
+    // outlive the result frame and keep reporting their own terminal event.
+    this.host.dockRegistry.applyTurnOutcome(entry.threadId, event.requestId, 'done');
+    message.toolCalls = this.projectToolCalls(entry.threadId, event.requestId);
     if (entry.threadId !== this.host.threadId) {
       // The turn finished while its thread was in the background: persist it
-      // there (the regular save below snapshots the open thread only). Its
-      // panel stash goes too, unless subagents still report (their events
-      // keep updating the stashed rows until the zero-active retire).
+      // there (the regular save below snapshots the open thread only).
       this.markBackgroundStreaming(entry.threadId, false);
-      const panel = this.host.liveSubagentPanels.get(entry.threadId);
-      if (panel && panel.rows.every((r) => r.state !== 'running')) {
-        this.host.liveSubagentPanels.delete(entry.threadId);
-      }
       void this.host.persistBackgroundTurn(entry.threadId);
       return;
     }
     if (event.usage) this.host.lastUsage = event.usage;
-    // Turn completion (researched backend semantics): the backend seals the
-    // request state right before writing the result frame. Activity that
-    // already drained is cleared now; background subagents that outlive the
-    // result keep reporting (the backend still accepts their events), and
-    // its authoritative zero-active finished retires them. The next turn's
-    // send (or a thread switch) resets whatever remains.
-    if (this.host.subagentPanel.rows.every((r) => r.state !== 'running')) {
-      this.host.subagentPanel = freshSubagentPanel();
-    }
     // The turn's uploads are now backend-persisted under their uuid names:
     // refresh the chips so they keep rendering past the send.
     this.host.attachments.refreshSettledTurnAttachments(entry);
@@ -152,6 +141,10 @@ export class ChatEventRouter {
     message.streaming = false;
     this.host.pending.delete(event.requestId);
     this.syncInFlight();
+    // A failed turn closes out its still-running dock rows as errors and
+    // re-projects the message; subagent rows are untouched.
+    this.host.dockRegistry.applyTurnOutcome(entry.threadId, event.requestId, 'error');
+    message.toolCalls = this.projectToolCalls(entry.threadId, event.requestId);
     if (entry.threadId === this.host.threadId) {
       // A failed turn still consumed (and persisted) its staged uploads at
       // request validation: refresh the chips the same way a settled turn
@@ -228,58 +221,35 @@ export class ChatEventRouter {
     void this.save();
   }
 
+  /**
+   * Subagent lifecycle (`backend://agent_event`): routed by thread, not gated
+   * on the open one: a background thread's rows live in its own dock record,
+   * so a chat switch never has to move or stash anything. The rows are keyed
+   * by the per-instance id; the id-less frames of an older bridge fall back to
+   * the name (see `DockRegistry`).
+   */
   onAgentEvent(event: AgentEventEvent): void {
-    // Another pane owns this thread: drop before `resolveSubagentPanel`
-    // creates (and keeps growing) a background stash for it.
+    // Another pane owns this thread: drop before the dock record is created.
     if (this.host.foreignFrame(event.threadId)) return;
-    // Frames are routed by thread, not gated on the open one: a background
-    // thread's events update its stashed panel (see `resolveSubagentPanel`),
-    // which is what keeps in-flight rows alive across a chat switch.
-    const panel = this.host.subagents.resolveSubagentPanel(event.threadId);
-    // The backend's force-emitted zero-active `finished` (name omitted) is
-    // the authoritative retire signal: it closes out a turn's background
-    // subagent activity after the result frame sealed the request (the
-    // Python stdio runner emits it with name=None, force=True).
-    if (event.name === undefined && event.active === 0) {
-      this.host.subagents.retireAllRunningRows(panel);
-      this.host.subagents.maybeDropBackgroundPanel(event.threadId);
-      return;
-    }
-    const name = event.name ?? 'subagent';
-    if (event.event === 'started') {
-      this.host.subagents.startSubagentRow(panel, event.id, name, this.host.subagents.takeDelegation(panel, name));
-      return;
-    }
-    if (event.event === 'finished') {
-      this.host.subagents.finishSubagentRow(panel, event.id, name);
-      // A zero-active finished retires every row still running.
-      if (event.active === 0) this.host.subagents.retireAllRunningRows(panel);
-      this.host.subagents.maybeDropBackgroundPanel(event.threadId);
-    }
+    this.host.dockRegistry.applyAgentFrame(event);
   }
 
   /**
-   * Foreground tool-call lifecycle (`backend://tool_event`): `start` opens a
-   * running entry on the request's assistant message, `end` closes the newest
-   * still-running entry with the same name (the main agent loop runs one
-   * foreground tool at a time), or records the outcome alone when its start was
-   * lost. A tool event can race ahead of the `send_request` ack exactly like a
-   * delta, so it is parked until the request entry appears. A tool event can
-   * also arrive after the request left `pending` (a lagged frame behind the
-   * terminal one, or a superseded request): it is then reattached through the
-   * retained request correlation instead of being parked forever.
+   * Tool-call lifecycle (`backend://tool_event`): the frame goes to the chat's
+   * dock store first, unconditionally: the store needs no request ack, no
+   * message and no open thread, so even a background or reordered frame lands
+   * in its own record. The message-level work below only keeps the persisted
+   * `message.toolCalls` projection in step: the frame is projected onto its
+   * turn's message when the request is still pending, reattached through the
+   * retained correlation after the request left `pending`, or parked until the
+   * `send_request` ack (a tool event can race ahead of it exactly like a
+   * delta).
    */
   onToolEvent(event: ToolEventEvent): void {
-    // Another pane owns this thread: drop before the delegation stash or the
-    // orphan parking sees the frame.
+    // Another pane owns this thread: drop before the dock store or the orphan
+    // parking sees the frame.
     if (this.host.foreignFrame(event.threadId)) return;
-    // Delegation frames double as subagent-panel metadata; they are routed by
-    // thread (the open thread's record, or the background thread's stash), so
-    // the panel keeps its enrichment across a chat switch in both directions.
-    if (event.name === DELEGATE_TOOL) {
-      this.host.subagents.onDelegateToolEvent(this.host.subagents.resolveSubagentPanel(event.threadId), event);
-      this.host.subagents.maybeDropBackgroundPanel(event.threadId);
-    }
+    this.host.dockRegistry.applyToolFrame(event.threadId, event);
     const found = this.host.turns.entry(event.requestId);
     if (!found) {
       // The request already settled (or was superseded): reattach the event
@@ -409,41 +379,56 @@ export class ChatEventRouter {
     }
   }
 
+  /**
+   * Re-project one message's persisted `toolCalls` from the chat dock's
+   * main-level rows of the frame's request. The frame itself reached the dock
+   * in `onToolEvent` (the store's single apply point); every replay path (the
+   * ack replay, the parked drain, a superseded settle) reaches here with a
+   * frame that is already in the store, so this only reassigns the projection:
+   * a legacy id-less frame applied twice would otherwise duplicate its row.
+   */
   applyToolEvent(message: ChatMessage, event: ToolEventEvent): void {
-    // Reassign the whole list rather than mutating through a `??=` value: an
-    // assignment expression on a `$state` property yields the raw array, and
-    // pushing into it bypasses the proxy (Svelte's `assignment_value_stale`).
-    const calls = message.toolCalls ? [...message.toolCalls] : [];
-    if (event.phase === 'start') {
-      calls.push({
-        id: `${event.requestId}:${this.host.toolCallSeq++}`,
-        name: event.name,
-        args: event.args,
-        running: true,
-      });
-      message.toolCalls = calls;
-      return;
-    }
-    for (let i = calls.length - 1; i >= 0; i--) {
-      if (calls[i].running && calls[i].name === event.name) {
-        calls[i] = {
-          ...calls[i],
-          ok: event.ok ?? true,
-          resultPreview: event.resultPreview,
-          running: false,
-        };
-        message.toolCalls = calls;
-        return;
-      }
-    }
-    calls.push({
-      id: `${event.requestId}:${this.host.toolCallSeq++}`,
-      name: event.name,
-      ok: event.ok ?? true,
-      resultPreview: event.resultPreview,
-      running: false,
-    });
-    message.toolCalls = calls;
+    // Reassign the whole list rather than mutating a `$state` array in place:
+    // an assignment expression on a `$state` property yields the raw array,
+    // and pushing into it bypasses the proxy (`assignment_value_stale`).
+    message.toolCalls = this.projectToolCalls(event.threadId, event.requestId);
+  }
+
+  /**
+   * Rebuild the `toolCalls` projection of whichever message owns a request,
+   * resolved through the retained request correlation (the open transcript or
+   * the retained live turn). A missing message is not an error: the dock row
+   * is still correct and the projection catches up on the next frame.
+   */
+  projectMessage(threadId: string, requestId: string): void {
+    const messageId = this.host.requestMessages.get(requestId);
+    if (messageId === undefined) return;
+    const retained = this.host.liveTurns.get(threadId);
+    const message =
+      this.host.messages.find((m) => m.id === messageId) ??
+      retained?.messages.find((m) => m.id === messageId);
+    if (message === undefined) return;
+    message.toolCalls = this.projectToolCalls(threadId, requestId);
+  }
+
+  /**
+   * The projection itself: every main-level dock row of the request, arrival
+   * order, mapped to the persisted `ToolCall` shape. Nested subagent calls are
+   * not part of it.
+   */
+  projectToolCalls(threadId: string, requestId: string): ToolCall[] | undefined {
+    const dock = this.host.docks[threadId];
+    if (dock === undefined) return undefined;
+    const rows = dock.tools.filter((row) => row.requestId === requestId);
+    if (rows.length === 0) return undefined;
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      args: row.args,
+      ok: row.ok,
+      resultPreview: row.resultPreview,
+      running: row.state === 'running',
+    }));
   }
 
   onConnection(event: { state: string }): void {
@@ -541,21 +526,33 @@ export class ChatEventRouter {
    * request pipeline already maintains (no polling): the open thread is
    * streaming while a request of its own is in flight, a background thread
    * is working while its retained live turn still holds a streaming message.
-   * Subagents outliving the main turn count as work too (Bug B): running
-   * rows keep the "working" status on the open thread and on a background
-   * thread's stashed panel until the last one retires. Reads only reactive
-   * state, so template callers re-render on transitions.
+   * The thread's dock counts as work too (Bug B): a running subagent row, or
+   * a running main-level tool row of a request that is still pending, keeps
+   * the "working" status of the open thread and of any background thread its
+   * own dock record names. Reads only reactive state, so template callers
+   * re-render on transitions.
    */
   workingStatus(threadId: string): 'streaming' | 'working' | null {
     if (threadId === this.host.threadId) {
       if (this.host.inFlight || this.host.messages.some((m) => m.streaming)) return 'streaming';
-      return this.host.subagentPanel.rows.some((r) => r.state === 'running') ? 'working' : null;
+      return this.dockWorking(threadId) ? 'working' : null;
     }
     if (this.host.backgroundStreaming.includes(threadId)) return 'working';
-    const panel = this.host.liveSubagentPanels.get(threadId);
-    return panel !== undefined && panel.rows.some((r) => r.state === 'running')
-      ? 'working'
-      : null;
+    return this.dockWorking(threadId) ? 'working' : null;
+  }
+
+  /**
+   * True while the thread's dock shows live work: a running subagent row, or
+   * a running main-level tool row whose request is still pending (a row left
+   * running by a lost connection claims nothing).
+   */
+  private dockWorking(threadId: string): boolean {
+    const dock = this.host.docks[threadId];
+    if (dock === undefined) return false;
+    if (dock.subs.some((row) => row.state === 'running')) return true;
+    return dock.tools.some(
+      (row) => row.state === 'running' && this.host.pending.has(row.requestId),
+    );
   }
 
   /** Add or remove one thread id on the sidebar's working projection. */

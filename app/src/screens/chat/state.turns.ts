@@ -7,7 +7,7 @@
  */
 import type { ChatStateHost } from './state.host';
 import type { ChibiTransport } from '../../transport/types';
-import { freshSubagentPanel, type ChatMessage, type PendingEntry } from './state.types';
+import type { ChatMessage, PendingEntry } from './state.types';
 
 /** Supersede cap (requests whose late frames can still recover). */
 const SUPERSEDED_LIMIT = 200;
@@ -36,29 +36,13 @@ export class TurnRegistry {
    * Keep the outgoing thread's live turn alive across a switch (see
    * `LiveTurn`). Without a live request, an older stash is either fully
    * persisted (a successful background save deletes it) or superseded; only a
-   * failed background save (`needsPersist`) is worth keeping.
+   * failed background save (`needsPersist`) is worth keeping. The dock records
+   * need no stashing: they are keyed by chat id and never touched by a switch.
    */
   retainLiveTurn(): void {
     const id = this.host.threadId;
     if (id === '') return;
     const live = [...this.host.pending.values()].some((e) => e.threadId === id);
-    // Stash the subagent panel with the turn: the rows are turn-scoped, and
-    // background `agent_event` and delegation frames keep updating the
-    // stashed copy until the thread reopens (`adoptThread`) or the activity
-    // retires (`maybeDropBackgroundPanel`).
-    const panel = this.host.subagentPanel;
-    const panelLive =
-      panel.rows.some((r) => r.state === 'running') || panel.pendingDelegations.length > 0;
-    if (live || panelLive) {
-      this.host.liveSubagentPanels.set(id, {
-        rows: [...panel.rows],
-        done: panel.done,
-        error: panel.error,
-        pendingDelegations: [...panel.pendingDelegations],
-      });
-    } else {
-      this.host.liveSubagentPanels.delete(id);
-    }
     if (live) {
       const messages = [...this.host.messages];
       this.host.liveTurns.set(id, { messages, needsPersist: false });
@@ -72,17 +56,12 @@ export class TurnRegistry {
   }
 
   /**
-   * Per-view reset on a thread switch: restore the incoming thread's stashed
-   * subagent panel if its activity is still live, otherwise start from an
-   * empty panel (finished subagents render from the thread history).
-   * In-flight turns of other threads keep running (their pending correlation
-   * and retained messages stay); `syncInFlight` recomputes the flag for the
-   * newly open thread.
+   * Per-view reset on a thread switch: only the in-flight flag is recomputed
+   * for the newly open thread. In-flight turns of other threads keep running
+   * (their pending correlation and retained messages stay) and the dock
+   * records are per chat, so the switch leaves every one of them as it is.
    */
   adoptThread(): void {
-    const stashed = this.host.liveSubagentPanels.get(this.host.threadId);
-    this.host.subagentPanel = stashed ?? freshSubagentPanel();
-    this.host.liveSubagentPanels.delete(this.host.threadId);
     this.host.syncInFlight();
   }
 
@@ -136,16 +115,21 @@ export class TurnRegistry {
     this.host.orphanDeltas.delete(requestId);
     this.host.orphanToolEvents.delete(requestId);
     this.host.orphanAttachments.delete(requestId);
-    if (!message) return;
-    // Whatever streamed before the supersede stays visible in the bubble.
-    if (parked) message.content += parked.join('');
-    if (parkedTools) {
-      for (const event of parkedTools) this.host.applyToolEvent(message, event);
+    if (message) {
+      // Whatever streamed before the supersede stays visible in the bubble.
+      if (parked) message.content += parked.join('');
+      if (parkedTools) {
+        for (const event of parkedTools) this.host.applyToolEvent(message, event);
+      }
+      if (parkedAttachments) this.host.attachments.attachViews(message, parkedAttachments);
+      message.streaming = false;
+      message.error = { code: 'superseded', message: 'Superseded by a newer prompt' };
     }
-    if (parkedAttachments) this.host.attachments.attachViews(message, parkedAttachments);
-    message.streaming = false;
-    message.error = { code: 'superseded', message: 'Superseded by a newer prompt' };
     this.markSuperseded(requestId);
+    // A superseded request counts as a failed turn for its dock rows, and the
+    // transcript projection follows the store even without a placeholder.
+    this.host.dockRegistry.applyTurnOutcome(entry.threadId, requestId, 'error');
+    this.host.events.projectMessage(entry.threadId, requestId);
   }
 
   /** Record a superseded request, evicting the oldest at the cap. */

@@ -1,7 +1,7 @@
 /**
  * The contract between `ChatState` (the coordinator that owns the whole state
- * graph) and its collaborators: the three bookkeeping registries, the event
- * router and the public API surface.
+ * graph) and its collaborators: the bookkeeping registries, the event router
+ * and the public API surface.
  *
  * Why this exists: Svelte 5 runes track only the object that DECLARES a
  * `$state` field. A collaborator therefore never copies state into itself; it
@@ -22,14 +22,16 @@ import type {
 import type { AttachmentView } from './media';
 import type { AttachmentRegistry } from './state.attachments';
 import type { ChatApi } from './state.api';
+import type { DockRegistry } from './state.docks';
 import type { ChatEventRouter } from './state.events';
-import type { SubagentRegistry } from './state.subagents';
 import type { TurnRegistry } from './state.turns';
 import type {
+  ChatDockState,
   ChatMessage,
+  DockOutcome,
   LiveTurn,
+  ParkedDelegation,
   PendingEntry,
-  SubagentPanelState,
 } from './state.types';
 
 export interface ChatStateHost {
@@ -50,8 +52,13 @@ export interface ChatStateHost {
   inFlight: boolean;
   forking: boolean;
   mediaEnabled: boolean;
-  subagentPanel: SubagentPanelState;
-  liveSubagentPanels: Map<string, SubagentPanelState>;
+  subagentsEnabled: boolean;
+  /** The per-chat dock store, keyed by the local thread id. */
+  docks: Record<string, ChatDockState>;
+  /** Parked `delegate_task` starts per thread id, keyed by the call id. */
+  parkedDelegations: Map<string, Map<string, ParkedDelegation>>;
+  /** Outcome of every request whose terminal frame was processed (D5). */
+  turnOutcomes: Map<string, DockOutcome>;
   liveTurns: Map<string, LiveTurn>;
   backgroundStreaming: string[];
   backgroundAttachments: Map<string, AttachmentView[]>;
@@ -64,7 +71,6 @@ export interface ChatStateHost {
   recoverySettled: Promise<void>;
   lostCount: number;
   lostPrompt: string | null;
-  toolCallSeq: number;
   defaultApplied: boolean;
   readonly title: string;
 
@@ -83,7 +89,7 @@ export interface ChatStateHost {
 
   // --- collaborators, so one collaborator can reach another ---
   readonly turns: TurnRegistry;
-  readonly subagents: SubagentRegistry;
+  readonly dockRegistry: DockRegistry;
   readonly attachments: AttachmentRegistry;
   readonly events: ChatEventRouter;
   readonly api: ChatApi;
