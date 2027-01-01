@@ -426,6 +426,9 @@ export class ChatApi {
           title: forkTitle,
           createdAt: Date.now(),
           updatedAt: Date.now(),
+          // A fork must not inherit the source thread's dock rows (D3): the
+          // copy starts with no dock, while the source keeps its own.
+          dock: null,
         });
         // Forking the open thread opens the copy; forking a background row
         // just leaves it in the (already refreshed) sidebar list.

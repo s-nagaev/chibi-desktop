@@ -15,6 +15,7 @@ import type {
   DefaultModel,
   ModelEntry,
   ReadyInfo,
+  StoredDock,
   StoredMessage,
   ToolEventEvent,
   UsageWire,
@@ -86,6 +87,7 @@ export interface ChatStateHost {
   newThread(): void;
   openThread(id: string): Promise<void>;
   syncOwnershipClaim(): void;
+  dockSnapshotFor(threadId: string, fallback?: StoredDock | null): StoredDock | null;
 
   // --- collaborators, so one collaborator can reach another ---
   readonly turns: TurnRegistry;

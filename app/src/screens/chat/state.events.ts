@@ -357,7 +357,13 @@ export class ChatEventRouter {
         };
         this.drainParkedToolEvents(event.requestId, message, event);
         stored.messages[index] = this.toStoredMessage(message);
-        await save({ ...stored, updatedAt: Date.now() });
+        await save({
+          ...stored,
+          updatedAt: Date.now(),
+          // The late frame already updated the in-memory record, so the
+          // overlay is what makes the late outcome reach the snapshot.
+          dock: this.host.dockSnapshotFor(event.threadId, stored.dock),
+        });
       });
     } catch {
       // Best effort: the stored snapshot updates on the next save.
@@ -616,6 +622,10 @@ export class ChatEventRouter {
         .map((m) => this.toStoredMessage(m)),
       lastModel: this.host.model ?? null,
       group: this.host.groupOverride,
+      // A fresh literal, so the dock is written explicitly: a field missing
+      // here is erased from the snapshot on every save. The open thread's
+      // record is always hydrated on open, so no fallback is needed.
+      dock: this.host.dockSnapshotFor(this.host.threadId),
       lastUsage: this.host.lastUsage
         ? {
             inputTokens: this.host.lastUsage.inputTokens,

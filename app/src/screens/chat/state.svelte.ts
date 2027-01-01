@@ -36,6 +36,7 @@ import type {
   ReadyInfo,
   RequestAttachmentSpec,
   StoredAttachment,
+  StoredDock,
   StoredMessage,
   ToolEventEvent,
   UsageWire,
@@ -50,6 +51,7 @@ import {
 import { claimThread, isOwnedByOther, releaseOwner } from './paneOwnership';
 import { AttachmentRegistry } from './state.attachments';
 import { ChatApi } from './state.api';
+import { fromStoredDock, toStoredDock } from './state.dockPersist';
 import { DockRegistry } from './state.docks';
 import { ChatEventRouter } from './state.events';
 import type { ChatStateHost } from './state.host';
@@ -423,17 +425,30 @@ export class ChatState implements ChatStateHost {
    * source of truth; this projection goes away with that component).
    */
   get subagentRows(): SubagentRow[] {
-    return this.dock.subs.map((row) => ({
-      id: row.id,
-      name: row.name,
-      model: row.model,
-      state: row.state,
-      error: row.error,
-      startedAt: row.startedAt,
-    }));
+    // A stale row is skipped: this projection feeds the still mounted
+    // `SubagentPanel`, which has no stale rendering (its spinner and live
+    // timer would lie). Both projections go away with that component, which
+    // then reads `chat.dock.subs` directly.
+    const rows: SubagentRow[] = [];
+    for (const row of this.dock.subs) {
+      if (row.state === 'stale') continue;
+      rows.push({
+        id: row.id,
+        name: row.name,
+        model: row.model,
+        state: row.state,
+        error: row.error,
+        startedAt: row.startedAt,
+      });
+    }
+    return rows;
   }
 
-  /** Derived counts of the open thread's dock subagent rows. */
+  /**
+   * Derived counts of the open thread's dock subagent rows. A stale row is
+   * counted in none of them: this projection feeds the legacy panel, which
+   * has no stale state and would otherwise report it as an error.
+   */
   get subagentSummary(): SubagentSummary {
     const rows = this.dock.subs;
     let running = 0;
@@ -442,7 +457,7 @@ export class ChatState implements ChatStateHost {
     for (const row of rows) {
       if (row.state === 'running') running += 1;
       else if (row.state === 'done') done += 1;
-      else error += 1;
+      else if (row.state === 'error') error += 1;
     }
     return { running, done, error };
   }
@@ -627,6 +642,31 @@ export class ChatState implements ChatStateHost {
           contextWindow: storedUsage.contextWindow ?? undefined,
         }
       : null;
+    // The chat's tool-call and subagent rows survive a restart as the `dock`
+    // field of the stored thread. Hydrate only a thread this pane has no
+    // record for: a record this session made is the fresher copy of the same
+    // rows, and reading the snapshot into it would turn a live turn's rows
+    // stale on a switch-back and could duplicate rows already in memory.
+    if (this.docks[stored.id] === undefined) {
+      const liveRequestIds = new Set(
+        [...this.pending.values()]
+          .filter((entry) => entry.threadId === stored.id)
+          .map((entry) => entry.requestId),
+      );
+      // `updatedAt` is the moment the snapshot was written, i.e. the last
+      // moment a persisted running row was known to be running; without it
+      // the row gets a full countdown from now. Known imprecision: a
+      // background `appendUserMessage` bumps `updatedAt` without rewriting
+      // the dock, so a stale row of that thread can gain up to one countdown
+      // of remaining life.
+      const snapshotAt =
+        typeof stored.updatedAt === 'number' && stored.updatedAt > 0 ? stored.updatedAt : null;
+      const hydrated = fromStoredDock(stored.dock, { now: Date.now(), snapshotAt, liveRequestIds });
+      // A row still marked running whose request is not live comes back
+      // stale (D4); `message.toolCalls` is left exactly as stored, because
+      // the request-to-message correlation is session state.
+      if (hydrated !== null) this.docks[stored.id] = hydrated;
+    }
     this.turns.adoptThread();
     this.syncOwnershipClaim();
     // A restored background message may have completed after the last
@@ -723,6 +763,10 @@ export class ChatState implements ChatStateHost {
           ...stored,
           messages: mergeStash(snapshot, finishedStored),
           updatedAt: Date.now(),
+          // The spread keeps the old stored dock, so the in-memory record of
+          // this thread is overlaid: a background turn's rows reach the
+          // snapshot instead of staying only in memory.
+          dock: this.dockSnapshotFor(threadId, stored.dock),
         });
         // A re-switch replaced the stash with a fresh record: leave that one.
         // A still-pending request of the thread keeps the stash too: its
@@ -858,6 +902,19 @@ export class ChatState implements ChatStateHost {
    */
   expireDockRows(now: number = Date.now()): void {
     this.dockRegistry.expire(now);
+  }
+
+  /**
+   * The dock snapshot to write for one thread id: the in-memory record when
+   * this pane has one (it is the truth for that chat, including rows that
+   * expired since the last save), otherwise `fallback` unchanged (a thread
+   * this pane never touched, for example one owned by another pane, keeps
+   * whatever the snapshot already holds).
+   */
+  dockSnapshotFor(threadId: string, fallback?: StoredDock | null): StoredDock | null {
+    const record = this.docks[threadId];
+    if (record === undefined) return fallback ?? null;
+    return toStoredDock(record);
   }
 
 }
