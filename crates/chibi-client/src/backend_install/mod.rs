@@ -89,7 +89,6 @@ impl Rung {
 /// unrelated package; only `chibi-bot` provides the console script.
 pub const PACKAGE: &str = "chibi-bot";
 
-/// Minimum required minor version of Python 3 (backend `requires_python`).
 /// What to do to the package at the chosen rung. Only the pipx rung supports
 /// the non-default modes (the Settings actions over an installed backend);
 /// the remaining rungs always install.
@@ -177,6 +176,7 @@ pub async fn pipx_editable(exec: &dyn ProbeExec, package: &str) -> PipxEditable 
     }
 }
 
+/// Minimum required minor version of Python 3 (backend `requires_python`).
 pub const MIN_PYTHON_MINOR: u32 = 11;
 
 /// Default timeout for a single probe command.
