@@ -180,6 +180,10 @@ export interface AgentEventEvent {
  * `subagentName` labels a delegation call's subagent row for the subagents
  * panel (null/absent when the model supplied no name or the backend predates
  * the field, in which case the panel falls back to the model label).
+ * `toolCallId` is the stable per-call id the backend mints on the start frame
+ * and echoes on the matching end frame, so start and end pair by id. `subagentId`
+ * is the subagent instance id for calls issued inside a subagent (matching the
+ * `agent_event` `id`); absent for parent-level calls and from an older bridge.
  */
 export interface ToolEventEvent {
   requestId: string;
@@ -194,6 +198,10 @@ export interface ToolEventEvent {
   resultPreview?: string;
   /** The delegation call's human-readable subagent label, when known. */
   subagentName?: string | null;
+  /** Stable id shared by the start and end frames of one tool call. */
+  toolCallId?: string;
+  /** Subagent instance id for a subagent-internal call; absent otherwise. */
+  subagentId?: string | null;
 }
 
 export interface CwdUpdateEvent {

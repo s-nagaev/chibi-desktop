@@ -1,16 +1,13 @@
 /**
  * Delegation metadata parsed from the `delegate_task` tool events: the tool
- * name the subagent panel attributes rows to, the unlabeled fallback, the
- * args parser (the delegated model plus the optional subagent label) and the
- * failure-reason shortener for the row subtitle. Pure, no state.
+ * name the dock attributes subagent rows to, the unlabeled fallback, the args
+ * parser (the delegated model plus the optional subagent label) and the
+ * subtitle shorteners for the row's task and failure lines. Pure, no state.
  */
 import type { DelegateMeta } from './state.types';
 
-/** The tool whose calls the subagents panel attributes rows to. */
+/** The tool whose calls the dock attributes subagent rows to. */
 export const DELEGATE_TOOL = 'delegate_task';
-
-/** `DelegateMeta` for a call the backend sent no parsable metadata for. */
-export const UNLABELED_DELEGATION: DelegateMeta = { subagentName: null, model: null };
 
 /**
  * Parse a delegation call's args: the model from `provider_and_model`
@@ -36,12 +33,27 @@ export function parseDelegateArgs(args: unknown, subagentName: string | null | u
   return { subagentName: name === '' ? null : name, model };
 }
 
-/** First non-empty line of a failure preview, capped for a row subtitle. */
-export function shortErrorReason(preview: string | null | undefined): string | undefined {
-  const line = preview
+/** First non-empty line of a text, capped for a row subtitle. */
+function firstLine(text: string | null | undefined): string | undefined {
+  const line = text
     ?.split('\n')
     .map((l) => l.trim())
     .find((l) => l !== '');
   if (line === undefined || line === '') return undefined;
   return line.length > 120 ? `${line.slice(0, 117)}…` : line;
+}
+
+/** First non-empty line of a failure preview, capped for a row subtitle. */
+export function shortErrorReason(preview: string | null | undefined): string | undefined {
+  return firstLine(preview);
+}
+
+/**
+ * First non-empty line of the delegation call's `prompt` argument, capped for
+ * the dock row's task column. Absent or non-string prompts yield undefined.
+ */
+export function shortTaskLine(args: unknown): string | undefined {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return undefined;
+  const prompt = (args as Record<string, unknown>).prompt;
+  return typeof prompt === 'string' ? firstLine(prompt) : undefined;
 }

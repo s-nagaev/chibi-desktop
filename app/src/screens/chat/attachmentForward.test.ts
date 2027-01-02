@@ -165,6 +165,43 @@ describe('file-forward collection entries', () => {
   });
 });
 
+describe('message error never travels with a forward', () => {
+  it('entryFromPayload writes no error key when the payload carries none', () => {
+    const entry = entryFromPayload({
+      messageId: 'm',
+      role: 'assistant',
+      content: 'an answer',
+      createdAt: 1,
+      sourceThreadId: 't',
+      sourceThreadTitle: 'Title',
+    });
+    expect(entry.message.error).toBeUndefined();
+  });
+
+  it('a payload carrying a marker still writes an entry without one', () => {
+    // The marker describes a turn outcome of the origin thread: a collection
+    // entry showing "Interrupted by a newer prompt" would report a result the
+    // collection has nothing to do with.
+    const payload = {
+      messageId: 'm',
+      role: 'assistant' as const,
+      content: 'a failed answer',
+      createdAt: 1,
+      sourceThreadId: 't',
+      sourceThreadTitle: 'Title',
+      error: { code: 'upstream_timeout', message: 'upstream 500' },
+    } as ForwardPayload;
+    const entry = entryFromPayload(payload);
+    expect(entry.message.error).toBeUndefined();
+  });
+
+  it('payloadFromAttachment carries no error property', () => {
+    const payload = payloadFromAttachment(SOURCE, storedAttachment, 't', 'Title');
+    expect('error' in payload).toBe(false);
+    expect(entryFromPayload(payload).message.error).toBeUndefined();
+  });
+});
+
 describe('appendLocalUserMessage with attachments (forward into the open thread)', () => {
   it('pushes renderable views and persists the stored attachment', async () => {
     const state = seededState();

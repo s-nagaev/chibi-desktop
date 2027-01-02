@@ -111,7 +111,7 @@ async fn tool_event_dispatch_never_resolves_pending() {
     state.pending.insert("r1".to_owned(), result_tx);
 
     let start: ServerMessage = serde_json::from_str(
-        r#"{"type":"tool_event","request_id":"r1","phase":"start","name":"read_file","args":{"file_path":"/tmp/notes.md"}}"#,
+        r#"{"type":"tool_event","request_id":"r1","phase":"start","name":"read_file","args":{"file_path":"/tmp/notes.md"},"tool_call_id":"call-1"}"#,
     )
     .expect("tool_event start parses");
     dispatch_frame(
@@ -150,11 +150,13 @@ async fn tool_event_dispatch_never_resolves_pending() {
             ok: None,
             result_preview: None,
             subagent_name: None,
+            tool_call_id: Some("call-1".to_owned()),
+            subagent_id: None,
         }
     );
 
     let end: ServerMessage = serde_json::from_str(
-        r#"{"type":"tool_event","request_id":"r1","phase":"end","name":"read_file","ok":true,"result_preview":"done"}"#,
+        r#"{"type":"tool_event","request_id":"r1","phase":"end","name":"read_file","ok":true,"result_preview":"done","tool_call_id":"call-1","subagent_id":"sa-abc123"}"#,
     )
     .expect("tool_event end parses");
     dispatch_frame(
@@ -189,8 +191,71 @@ async fn tool_event_dispatch_never_resolves_pending() {
             ok: Some(true),
             result_preview: Some("done".to_owned()),
             subagent_name: None,
+            tool_call_id: Some("call-1".to_owned()),
+            subagent_id: Some("sa-abc123".to_owned()),
         }
     );
+}
+
+/// `tool_event` carries the call id and the subagent attribution through the
+/// fan-out unchanged, so start/end pair by id and a subagent-internal call
+/// stays attributable downstream; a frame without them surfaces `None`.
+#[tokio::test]
+async fn tool_event_dispatch_passes_call_id_and_subagent_id() {
+    let (status_tx, _status_rx) = broadcast::channel(4);
+    let (agent_tx, _agent_rx) = broadcast::channel(4);
+    let (tool_tx, mut tool_rx) = broadcast::channel(4);
+    let (background_tx, _background_rx) = broadcast::channel(4);
+    let (cwd_tx, _cwd_rx) = broadcast::channel(4);
+    let (thread_renamed_tx, _thread_renamed_rx) = broadcast::channel(4);
+    let (show_file_tx, _show_file_rx) = broadcast::channel(4);
+    let (delta_tx, _delta_rx) = broadcast::channel(4);
+    let (models_tx, _models_rx) = broadcast::channel(4);
+    let (attachment_tx, _attachment_rx) = broadcast::channel(4);
+    let (attachments_result_tx, _attachments_result_rx) = broadcast::channel(4);
+    let (global_tx, _global_rx) = broadcast::channel(4);
+    let mut state = ActorState {
+        stdin: None,
+        reaper: None,
+        pending: HashMap::new(),
+        models_pending: HashMap::new(),
+        broken_reason: None,
+    };
+
+    for frame in [
+        r#"{"type":"tool_event","request_id":"r1","phase":"start","name":"read_file","args":{},"tool_call_id":"call-9","subagent_id":"sa-abc123"}"#,
+        r#"{"type":"tool_event","request_id":"r1","phase":"end","name":"read_file","ok":true,"tool_call_id":"call-9","subagent_id":"sa-abc123"}"#,
+        r#"{"type":"tool_event","request_id":"r1","phase":"start","name":"bash","args":{}}"#,
+    ] {
+        let parsed: ServerMessage = serde_json::from_str(frame).expect("tool_event parses");
+        dispatch_frame(
+            &mut state,
+            &status_tx,
+            &agent_tx,
+            &tool_tx,
+            &background_tx,
+            &cwd_tx,
+            &thread_renamed_tx,
+            &show_file_tx,
+            &delta_tx,
+            &models_tx,
+            &attachment_tx,
+            &attachments_result_tx,
+            &global_tx,
+            parsed,
+        )
+        .await;
+    }
+
+    let marked_start = tool_rx.try_recv().expect("start fanned out");
+    let marked_end = tool_rx.try_recv().expect("end fanned out");
+    let legacy = tool_rx.try_recv().expect("legacy start fanned out");
+    assert_eq!(marked_start.tool_call_id.as_deref(), Some("call-9"));
+    assert_eq!(marked_start.subagent_id.as_deref(), Some("sa-abc123"));
+    assert_eq!(marked_end.tool_call_id.as_deref(), Some("call-9"));
+    assert_eq!(marked_end.subagent_id.as_deref(), Some("sa-abc123"));
+    assert_eq!(legacy.tool_call_id, None);
+    assert_eq!(legacy.subagent_id, None);
 }
 
 /// `agent_event` carries the backend's per-instance `id` through the

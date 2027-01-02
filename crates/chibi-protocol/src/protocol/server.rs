@@ -99,14 +99,26 @@ pub enum ServerMessage {
     ///
     /// `phase` is `start` (carrying `name` and the model-supplied `args`) or
     /// `end` (carrying `name`, a boolean `ok`, and an optional
-    /// `result_preview`). Background tool runs and interface-less
-    /// (sub-agent-internal) calls emit no frame at all.
+    /// `result_preview`). Background tool runs and calls issued inside a
+    /// subagent instance emit frames too: the latter are attributed to that
+    /// instance through the non-null `subagent_id`.
+    ///
+    /// Both frames of one call carry the same `tool_call_id`, a non-empty
+    /// string the backend mints when the start frame is produced and echoes
+    /// verbatim on the matching end frame, so a client pairs start and end
+    /// by id instead of by name.
     ///
     /// For a delegation tool call (`delegate_task`) the frame also carries
     /// the human-readable `subagent_name` label the model supplied (null
     /// when it did not). Optional: an older backend omits the field and an
     /// older client ignores it, so the frame stays forward/backward
     /// compatible.
+    ///
+    /// `subagent_id` is a string-or-null attribution marker: non-null only
+    /// for tool calls issued inside a subagent instance (the id the
+    /// delegation minted, matching the `agent_event` `id`), null for
+    /// parent-level calls. Optional on this side for the same
+    /// forward/backward compatibility reason.
     ///
     /// The backend bounds both payloads at 2000 characters: an oversized
     /// `args` mapping is replaced by `{"_truncated": true}` and an oversized
@@ -125,6 +137,15 @@ pub enum ServerMessage {
         result_preview: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent_name: Option<String>,
+        /// Stable identifier of this tool call, minted on the start frame and
+        /// echoed verbatim on the matching end frame. Optional so a frame
+        /// from an older backend (which omits it) still parses.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        /// Id of the subagent instance the call was issued inside; `None`
+        /// for parent-level calls and for frames from an older backend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
     },
     /// Live text chunk for a request whose turn is still running (opt-in via
     /// `capabilities.streaming` at handshake). NON-terminal: like

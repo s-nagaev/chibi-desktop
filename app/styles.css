@@ -39,6 +39,12 @@
   /* Shared by every screen's topbar: the owner reviewed the window title bar
      to divider gap and asked for a quarter less height. */
   --topbar-h: 39px;
+  /* One dock row (`.trow` / `.srow`): the fs-xs line box at the 1.55
+     line-height the rows inherit from body, the state pill's 2px padding and
+     1px border (the tallest thing in a row), the row's 14px vertical padding
+     and its 1px top border. `.dock-body` shows five of these at a time, so
+     its multiplier must stay in sync with DOCK_VISIBLE_ROWS (dockLayout.ts). */
+  --dock-row-h: calc(var(--fs-xs) * 1.55 + 6px + 14px + 1px);
 }
 
 /* ---------- Reset ---------- */
@@ -163,95 +169,7 @@ a:hover { text-decoration: underline; }
   50%      { opacity: 0.35; }
 }
 
-/* ---------- Tool-call and thoughts blocks ---------- */
-/* Rendered outside the sanitised markdown island (and outside `.md`), so the
-   `.md details` framing rule never touches them. Tokens are the shared theme
-   set: panels on --bg-panel, body on --bg-code, accent for the call name. */
-.tool-call {
-  margin: var(--sp-3) 0;
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  background: var(--bg-panel);
-  overflow: hidden;
-}
-.tool-call summary {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: 8px 12px;
-  cursor: pointer;
-  list-style: none;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--text-secondary);
-  user-select: none;
-}
-.tool-call summary::-webkit-details-marker { display: none; }
-.tool-call summary:hover { background: var(--bg-elevated); }
-.tool-call summary .chev {
-  transition: transform 0.15s ease;
-  color: var(--text-faint);
-  line-height: 0;
-}
-.tool-call[open] summary .chev { transform: rotate(90deg); }
-.tool-call .tool-name { color: var(--accent-text); font-weight: 600; }
-.tool-call .tool-args {
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.tool-call .tool-out {
-  padding: var(--sp-3) var(--sp-4);
-  border-top: 1px solid var(--border);
-  background: var(--bg-code);
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  line-height: 1.6;
-  color: var(--text-muted);
-  max-height: 200px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-/* ---------- Grouped tool-call bubble ---------- */
-/* All tool calls of one assistant message render inside a single
-   visually-transparent container, so the grouping itself adds no chrome:
-   only the per-row cards above carry the design. The container's height is
-   capped at ~5 rows (a row is its 32px summary plus 1px top and bottom
-   borders = 34px, plus the 6px gap); extra rows scroll INSIDE the bubble and
-   never grow the chat layout. Sticky-bottom follow is component JS. */
-.tool-group {
-  --tc-gap: 6px;
-  /* full row box incl. 1px top+bottom borders */
-  --tc-row: 34px;
-  margin: var(--sp-3) 0;
-  background: transparent;
-  border-radius: var(--r-md);
-}
-.tool-group-scroll {
-  display: flex;
-  flex-direction: column;
-  gap: var(--tc-gap);
-  max-height: calc(5 * var(--tc-row) + 4 * var(--tc-gap));
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-strong) transparent;
-}
-.tool-group-scroll::-webkit-scrollbar { width: 6px; }
-.tool-group-scroll::-webkit-scrollbar-track { background: transparent; }
-.tool-group-scroll::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
-  border-radius: var(--r-full);
-}
-.tool-group .tool-call { margin: 0; flex: none; }
-.tool-group .tool-call > summary {
-  height: 32px;
-  box-sizing: border-box;
-}
-
+/* ---------- Thoughts block ---------- */
 /* Model thoughts: visually quieter than a tool call (transparent panel, no
    accent) so reasoning reads as secondary to the answer and the tool calls. */
 .thoughts {
@@ -298,6 +216,224 @@ a:hover { text-decoration: underline; }
   max-height: 160px;
   overflow-y: auto;
   white-space: pre-wrap;
+}
+
+/* ---------- Bottom docks ---------- */
+/* The dock zone sits between the transcript and the composer: two collapsible
+   cards (tool calls and subagents) whose rows are a pure view of the per-chat
+   dock store. Shared by both docks and the shared tool row; tokens only, so
+   every theme applies unchanged. */
+.dock-zone {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-5);
+}
+.dock {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+.dock-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: 8px 12px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-align: left;
+  user-select: none;
+  cursor: pointer;
+}
+.dock-head:hover { background: var(--bg-elevated); }
+.dock-head .chev {
+  transition: transform 0.15s ease;
+  color: var(--text-faint);
+  line-height: 0;
+  display: inline-flex;
+}
+.dock.collapsed .dock-head .chev { transform: rotate(-90deg); }
+.dock-head .dock-icon {
+  color: var(--text-faint);
+  line-height: 0;
+  display: inline-flex;
+}
+.dock-head .dock-title { flex: none; }
+.dock-head .dock-count {
+  flex: none;
+  font-family: var(--font-mono);
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  padding: 0 7px;
+}
+.dock-head .dock-sep { color: var(--text-faint); flex: none; }
+.dock-head .dock-sep::before { content: '\00b7'; }
+.dock-head .dock-summary {
+  font-weight: 400;
+  color: var(--text-faint);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock-head .dock-summary b { color: var(--text-muted); font-weight: 500; }
+.dock-body {
+  /* Five top-level rows: the rest of the rows stay in the DOM above the
+     viewport and the body scrolls up to them. The 5 matches
+     DOCK_VISIBLE_ROWS in dockLayout.ts and must stay in sync with it. */
+  max-height: calc(var(--dock-row-h) * 5);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--border);
+}
+.dock.collapsed .dock-body { display: none; }
+
+/* Tool row: dot, mono name, args, clock time, duration, state pill. */
+.trow {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 7px 12px;
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-xs);
+  min-height: var(--dock-row-h);
+}
+.dock-body .trow:first-child { border-top: none; }
+.trow .tool-name {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--accent-text);
+  flex: none;
+}
+.trow .tool-args {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.trow .t-time {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  flex: none;
+}
+.trow .t-dur {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  flex: none;
+  min-width: 34px;
+  text-align: right;
+}
+
+/* State pill and the running spinner. */
+.state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 2px 9px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--border-strong);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.state-pill.running { color: var(--accent-text); border-color: var(--accent-ring); background: var(--accent-dim); }
+.state-pill.done { color: var(--success); border-color: var(--success-border); }
+.state-pill.error { color: var(--danger); border-color: var(--danger-border); background: var(--danger-bg); }
+.spinner {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid var(--accent-dim);
+  border-top-color: var(--accent);
+  animation: dock-spin 0.8s linear infinite;
+}
+@keyframes dock-spin {
+  to { transform: rotate(360deg); }
+}
+.t-exp {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  flex: none;
+}
+
+/* Subagent row group with its nested tool calls. */
+.srow-group { border-top: 1px solid var(--border); }
+.dock-body .srow-group:first-child { border-top: none; }
+.srow {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 7px 12px;
+  font-size: var(--fs-xs);
+  min-height: var(--dock-row-h);
+}
+.srow .sub-name {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--text-primary);
+  flex: none;
+}
+.srow .sub-id {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  flex: none;
+}
+.srow .sub-task {
+  color: var(--text-muted);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.srow .sub-model {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  flex: none;
+}
+.srow .sub-time {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  flex: none;
+  min-width: 34px;
+  text-align: right;
+}
+.nested { margin-left: 27px; padding-bottom: var(--sp-1); }
+/* A nested call is part of its subagent's group, not a top-level row: it never
+   takes the top-level row height. */
+.nested .trow { border-top: 1px dashed var(--border); padding: 5px 10px; min-height: 0; }
+.nested .trow:first-child { border-top: 1px dashed var(--border); }
+.nested .trow .tool-name { font-size: 11px; }
+
+/* Vanish: a row the store already dropped plays its fade from the detached
+   copy and leaves the DOM once the 450 ms animation is over. */
+.vanish {
+  overflow: hidden;
+  animation: row-vanish 0.45s ease forwards;
+}
+@keyframes row-vanish {
+  to {
+    opacity: 0;
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-top-color: transparent;
+  }
 }
 
 /* ---------- Code & syntax highlighting (hand-rolled) ---------- */

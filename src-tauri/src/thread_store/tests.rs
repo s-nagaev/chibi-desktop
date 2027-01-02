@@ -57,6 +57,7 @@ fn sample_thread(id: &str, title: &str, updated_at: u64) -> StoredThread {
             context_window: Some(200_000),
         }),
         group: None,
+        dock: None,
         extra: Map::new(),
     }
 }
@@ -214,7 +215,8 @@ fn unknown_fields_survive_a_load_save_cycle() {
             "content": "hi",
             "createdAt": 3,
             "costUsd": 0.0042,
-            "toolCalls": [{"name": "bash"}]
+            "toolCalls": [{"name": "bash"}],
+            "error": {"code": "cancelled", "message": "interrupted by user"}
         }],
         "pinned": true,
         "messagesRevision": 7
@@ -231,6 +233,10 @@ fn unknown_fields_survive_a_load_save_cycle() {
         thread.messages[0].extra.get("costUsd"),
         Some(&json!(0.0042))
     );
+    assert_eq!(
+        thread.messages[0].extra.get("error"),
+        Some(&json!({"code": "cancelled", "message": "interrupted by user"}))
+    );
     save(&root, &thread).unwrap();
 
     let reread: Value =
@@ -238,6 +244,131 @@ fn unknown_fields_survive_a_load_save_cycle() {
     assert_eq!(reread["messagesRevision"], json!(7), "thread extras kept");
     assert_eq!(reread["messages"][0]["costUsd"], json!(0.0042));
     assert_eq!(reread["messages"][0]["toolCalls"][0]["name"], json!("bash"));
+    assert_eq!(
+        reread["messages"][0]["error"]["code"],
+        json!("cancelled"),
+        "message-level error object kept"
+    );
+    assert_eq!(
+        reread["messages"][0]["error"]["message"],
+        json!("interrupted by user")
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The dock snapshot is opaque to the shell: whatever the frontend wrote is
+/// read back and written out untouched, and it never doubles up in `extra`.
+#[test]
+fn dock_snapshot_round_trips_verbatim() {
+    let root = temp_root("dock");
+    let id = "0e5f6f5e-4c1d-4f8e-9a1b-2c3d4e5f6073";
+    std::fs::create_dir_all(threads_dir(&root)).unwrap();
+    let dock = json!({
+        "tools": [{
+            "id": "call-1",
+            "requestId": "req-1",
+            "name": "read_file",
+            "args": {"file_path": "/tmp/a.txt"},
+            "state": "done",
+            "ok": true,
+            "resultPreview": "contents",
+            "startedAt": 1000,
+            "endedAt": 1200,
+            "expiresAt": 301200,
+            "deadReckoned": true
+        }],
+        "subs": [{
+            "id": "sa-1",
+            "tag": "sa-sa-1",
+            "requestId": "req-1",
+            "name": "researcher",
+            "model": "glm-5.3-flash",
+            "state": "done",
+            "startedAt": 1000,
+            "endedAt": 1500,
+            "expiresAt": 301500,
+            "calls": [{"id": "call-2", "requestId": "req-1", "name": "grep", "state": "done", "startedAt": 1100}]
+        }]
+    });
+    let raw = json!({
+        "id": id,
+        "title": "docked",
+        "createdAt": 1,
+        "updatedAt": 2,
+        "messages": [],
+        "dock": dock
+    });
+    std::fs::write(
+        thread_path(&root, id),
+        serde_json::to_string_pretty(&raw).unwrap(),
+    )
+    .unwrap();
+
+    let thread = load(&root, id).unwrap();
+    assert_eq!(thread.dock, Some(dock.clone()));
+    assert!(
+        thread.extra.get("dock").is_none(),
+        "a named field never doubles up in extra"
+    );
+    save(&root, &thread).unwrap();
+
+    let reread: Value =
+        serde_json::from_str(&std::fs::read_to_string(thread_path(&root, id)).unwrap()).unwrap();
+    assert_eq!(
+        reread["dock"], dock,
+        "the dock value is written back verbatim"
+    );
+    assert_eq!(reread["dock"]["tools"][0]["id"], json!("call-1"));
+    assert_eq!(reread["dock"]["subs"][0]["calls"][0]["name"], json!("grep"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Absence is the empty-dock state: an explicit `null` and a missing key both
+/// load as `None`, and a save writes no key at all.
+#[test]
+fn null_dock_loads_as_none_and_is_not_written_back() {
+    let root = temp_root("dock-null");
+    std::fs::create_dir_all(threads_dir(&root)).unwrap();
+    std::fs::write(
+        thread_path(&root, "null-dock"),
+        r#"{"id":"null-dock","title":"t","updatedAt":4,"messages":[],"dock":null}"#,
+    )
+    .unwrap();
+    let thread = load(&root, "null-dock").unwrap();
+    assert_eq!(thread.dock, None);
+    save(&root, &thread).unwrap();
+
+    let reread: Value =
+        serde_json::from_str(&std::fs::read_to_string(thread_path(&root, "null-dock")).unwrap())
+            .unwrap();
+    assert!(
+        reread.get("dock").is_none(),
+        "an empty dock writes no key at all: {reread}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A value of the wrong shape is not a corrupt snapshot: the shell never reads
+/// the dock, so any JSON value loads and round-trips unchanged.
+#[test]
+fn non_object_dock_still_loads() {
+    let root = temp_root("dock-shape");
+    std::fs::create_dir_all(threads_dir(&root)).unwrap();
+    std::fs::write(
+        thread_path(&root, "odd-dock"),
+        r#"{"id":"odd-dock","title":"t","updatedAt":4,"messages":[],"dock":3}"#,
+    )
+    .unwrap();
+    let thread = load(&root, "odd-dock").unwrap();
+    assert_eq!(thread.dock, Some(json!(3)));
+    save(&root, &thread).unwrap();
+
+    std::fs::write(
+        thread_path(&root, "array-dock"),
+        r#"{"id":"array-dock","title":"t","updatedAt":4,"messages":[],"dock":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(load(&root, "array-dock").unwrap().dock, Some(json!([])));
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -255,6 +386,7 @@ fn legacy_snapshot_without_optional_fields_loads() {
     let thread = load(&root, "legacy-id").unwrap();
     assert_eq!(thread.created_at, 0);
     assert_eq!(thread.last_model, None);
+    assert_eq!(thread.dock, None, "a snapshot without a dock records none");
     assert_eq!(thread.messages[0].created_at, 0);
     std::fs::remove_dir_all(&root).unwrap();
 }

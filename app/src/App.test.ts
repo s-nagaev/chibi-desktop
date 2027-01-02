@@ -344,6 +344,144 @@ describe('ChatScreen keep-alive across navigation (UI-level, over MockTransport)
     expect(document.body.querySelector('[data-testid="chat-screen"]')).toBeNull();
   });
 
+  it('keeps the dock rows, their countdown and the same dock nodes across chat -> settings -> chat', async () => {
+    await settle();
+    localStorage.removeItem(SPLIT_VIEW_STORAGE_KEY);
+    resetRoute();
+    await settle();
+    resetPaneOwnership();
+    mock()
+      .respond('get_connection_state', { state: 'connected', mock: true })
+      .respond('get_ready_info', {
+        protocolVersion: 1,
+        commands: [],
+        models: false,
+        subagents: true,
+        toolEvents: true,
+      })
+      .respond('get_app_settings', SHELL_SETTINGS)
+      .respond('thread_list', [])
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 1 })
+      .respond('send_request', { requestId: 'r-dock' })
+      .respond('app_version', '0.1.0')
+      .respond('get_backend_info', {
+        mock: true,
+        resolvedProgram: '/usr/bin/chibi-bot',
+        protocolVersion: 1,
+        serverVersion: '0.9.2',
+      })
+      .respond('backend_settings_check_conflict', { changed: false, meta: { mtimeMs: 1000, len: 42 } })
+      .respond('backend_settings_read', {
+        path: '/Users/tester/chibi-bot/settings',
+        existed: true,
+        meta: { mtimeMs: 1000, len: 42 },
+        values: [],
+        unknownKeys: [],
+        missingKeys: [],
+        appliedDefaults: [],
+      })
+      .respond('voice_model_status', [])
+      .emit('backend://connection', { state: 'connected', mock: true });
+
+    const instance = mount(App, { target: target() });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="chat-screen"]')).not.toBeNull();
+    });
+    const chatScreen = document.body.querySelector('[data-testid="chat-screen"]');
+
+    // A pending turn mints the chat's thread id, the observable the frames
+    // are addressed to.
+    const input = document.body.querySelector('[data-testid="composer-input"]') as HTMLTextAreaElement;
+    input.value = 'inspect the tree';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (document.body.querySelector('[data-testid="send-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+    const save = mock().invocations.filter((i) => i.cmd === 'thread_save').pop();
+    const threadId = (save?.args as { thread: { id: string } }).thread.id;
+
+    // Both capability gates arm asynchronously: the listeners attach once the
+    // ready info lands, so a frame emitted before that is dropped. Keep
+    // emitting the opening frames until the docks take them (a repeated
+    // start for the same id is a no-op, so the retries cost nothing).
+    await vi.waitFor(() => {
+      mock().emit('backend://tool_event', {
+        requestId: 'r-dock',
+        threadId,
+        phase: 'start',
+        name: 'read_file',
+        toolCallId: 'c1',
+        args: { file_path: '/tmp/a.txt' },
+      });
+      mock().emit('backend://agent_event', {
+        requestId: 'r-dock',
+        threadId,
+        event: 'started',
+        active: 1,
+        name: 'explore',
+        id: 'sa1',
+      });
+      flushSync();
+      expect(document.body.querySelector('[data-testid="tool-calls-dock"]')).not.toBeNull();
+      expect(document.body.querySelector('[data-testid="subagents-dock"]')).not.toBeNull();
+    });
+
+    mock().emit('backend://tool_event', {
+      requestId: 'r-dock',
+      threadId,
+      phase: 'end',
+      name: 'read_file',
+      toolCallId: 'c1',
+      ok: true,
+    });
+    flushSync();
+
+    const toolRow = document.body.querySelector(
+      '[data-testid="tool-calls-body"] [data-testid="tool-row"]',
+    );
+    const subRow = document.body.querySelector('[data-testid="subagent-row"]');
+    expect(toolRow).not.toBeNull();
+    expect(subRow).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="tool-calls-count"]')?.textContent?.trim()).toBe('1');
+    expect(document.body.querySelector('[data-testid="subagents-count"]')?.textContent?.trim()).toBe('1');
+    const countdown = toolRow?.querySelector('[data-role="exp"]')?.textContent;
+    expect(countdown).toMatch(/^disappears in \d:\d{2}$/);
+
+    // Settings: the chat screen is hidden, its dock rows stay in the DOM.
+    window.location.hash = '#/settings';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    flushSync();
+    expect(document.body.querySelector('[data-testid="settings-screen"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="chat-slot"]')?.hasAttribute('hidden')).toBe(true);
+    expect(document.body.querySelector('[data-testid="chat-screen"]')).toBe(chatScreen);
+    expect(document.body.querySelector('[data-testid="tool-calls-body"] [data-testid="tool-row"]')).toBe(
+      toolRow,
+    );
+    expect(document.body.querySelector('[data-testid="subagent-row"]')).toBe(subRow);
+
+    // Back to chat: the same dock nodes, the same row counts, the countdown
+    // carried over from the preserved row.
+    window.location.hash = '#/chat';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    flushSync();
+    expect(document.body.querySelector('[data-testid="settings-screen"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="chat-slot"]')?.hasAttribute('hidden')).toBe(false);
+    expect(document.body.querySelector('[data-testid="chat-screen"]')).toBe(chatScreen);
+    expect(document.body.querySelector('[data-testid="tool-calls-body"] [data-testid="tool-row"]')).toBe(
+      toolRow,
+    );
+    expect(document.body.querySelector('[data-testid="subagent-row"]')).toBe(subRow);
+    expect(document.body.querySelector('[data-testid="tool-calls-count"]')?.textContent?.trim()).toBe('1');
+    expect(document.body.querySelector('[data-testid="subagents-count"]')?.textContent?.trim()).toBe('1');
+    expect(toolRow?.querySelector('[data-role="exp"]')?.textContent).toBe(countdown);
+
+    unmount(instance);
+  });
+
   it('keeps the chat mounted (hidden) when onboarding is shown first and never mounts it twice', async () => {
     await settle();
     localStorage.removeItem(SPLIT_VIEW_STORAGE_KEY);

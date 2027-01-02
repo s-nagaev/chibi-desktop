@@ -48,6 +48,19 @@ export interface StoredToolCall {
 }
 
 /**
+ * Persisted terminal-failure marker of a message (`ChatMessage.error`
+ * snapshot form). The marker is written verbatim (the backend's
+ * `backend://error` code and message, or the local `superseded` /
+ * `send_failed` code); the bubble maps the friendly copy at render time.
+ * The thread store keeps the field verbatim in `StoredMessage.extra`
+ * (additive format), so an older shell round-trips it without knowing it.
+ */
+export interface StoredMessageError {
+  code: string;
+  message: string;
+}
+
+/**
  * One chat bubble (`thread_store::StoredMessage`).
  */
 export interface StoredMessage {
@@ -68,6 +81,12 @@ export interface StoredMessage {
    * reopen and an app restart like `toolCalls`.
    */
   attachments?: StoredAttachment[] | null;
+  /**
+   * The turn's terminal failure marker, null when the turn settled cleanly.
+   * Rides `StoredMessage.extra` in the thread store, like `toolCalls` and
+   * `attachments`.
+   */
+  error?: StoredMessageError | null;
 }
 
 /**
@@ -86,6 +105,55 @@ export interface StoredAttachment {
   caption?: string | null;
 }
 
+/**
+ * One persisted dock row state. `stale` marks a row that came back from a
+ * snapshot still marked running in a thread whose request is no longer live
+ * (plan D4): the dock store never produces it from a frame.
+ */
+export type StoredDockRowState = 'running' | 'done' | 'error' | 'stale';
+
+/**
+ * One persisted dock tool-call row (`ChatDockState.tools` element or a
+ * subagent row's nested call). Times are epoch ms and are persisted as they
+ * are, so a terminal row's removal countdown resumes after a restart.
+ */
+export interface StoredDockToolRow {
+  id: string;
+  requestId: string;
+  name: string;
+  args?: unknown;
+  state: StoredDockRowState;
+  ok?: boolean;
+  resultPreview?: string;
+  startedAt: number;
+  endedAt?: number;
+  expiresAt?: number;
+  deadReckoned?: boolean;
+}
+
+/** One persisted dock subagent row, with the tool calls it issued nested. */
+export interface StoredDockSubRow {
+  id: string;
+  tag: string;
+  requestId: string;
+  name: string;
+  model: string | null;
+  task?: string;
+  state: StoredDockRowState;
+  error?: string;
+  startedAt: number;
+  endedAt?: number;
+  expiresAt?: number;
+  delegateCallId?: string;
+  calls: StoredDockToolRow[];
+}
+
+/** One chat's persisted dock snapshot: the thread-level `dock` field. */
+export interface StoredDock {
+  tools: StoredDockToolRow[];
+  subs: StoredDockSubRow[];
+}
+
 /** Full thread snapshot (`thread_store::StoredThread`). */
 export interface StoredThread {
   id: string;
@@ -97,6 +165,12 @@ export interface StoredThread {
   lastUsage?: StoredUsage | null;
   /** Optional folder-group name; absent (or null) means ungrouped. */
   group?: string | null;
+  /**
+   * The chat's tool-call and subagent dock snapshot; absent (or null) means
+   * the thread recorded no dock rows. The shell carries it as an opaque value
+   * (`StoredThread::dock`), so the row shape is the frontend's own.
+   */
+  dock?: StoredDock | null;
 }
 
 /**

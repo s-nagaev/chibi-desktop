@@ -109,7 +109,9 @@ fn server_frames() -> Vec<ServerMessage> {
             id: Some("5f0d6c1e4b8a4c2f8e7d3a1b9c0d2e4f".into()),
         },
         // Tool-call lifecycle: the `start` shape carries `name` + `args`, the
-        // `end` shape `name` + `ok` + an optional `result_preview`.
+        // `end` shape `name` + `ok` + an optional `result_preview`; both share
+        // the minted `tool_call_id` and the subagent attribution (null here,
+        // parent-level).
         ServerMessage::ToolEvent {
             request_id: "01HXY9K1ABCDEFGH".into(),
             phase: ToolEventPhase::Start,
@@ -118,6 +120,8 @@ fn server_frames() -> Vec<ServerMessage> {
             ok: None,
             result_preview: None,
             subagent_name: None,
+            tool_call_id: Some("call-1".into()),
+            subagent_id: None,
         },
         ServerMessage::ToolEvent {
             request_id: "01HXY9K1ABCDEFGH".into(),
@@ -127,6 +131,21 @@ fn server_frames() -> Vec<ServerMessage> {
             ok: Some(true),
             result_preview: Some("# Notes".into()),
             subagent_name: None,
+            tool_call_id: Some("call-1".into()),
+            subagent_id: None,
+        },
+        // A subagent-internal call: the attribution marker rides along and
+        // round-trips intact.
+        ServerMessage::ToolEvent {
+            request_id: "01HXY9K1ABCDEFGH".into(),
+            phase: ToolEventPhase::Start,
+            name: "read_file".into(),
+            args: Some(serde_json::json!({ "file_path": "/tmp/notes.md" })),
+            ok: None,
+            result_preview: None,
+            subagent_name: None,
+            tool_call_id: Some("call-2".into()),
+            subagent_id: Some("sa-abc123".into()),
         },
         ServerMessage::Delta {
             request_id: "01HXY9K1ABCDEFGH".into(),
