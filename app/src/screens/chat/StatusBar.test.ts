@@ -176,14 +176,14 @@ describe('StatusBar controls', () => {
     await vi.waitFor(() => {
       expect(
         document.body.querySelector('[data-testid="about-version"]')?.textContent?.trim(),
-      ).toBe('0.1.0');
+      ).toBe('Chibi Desktop 0.1.0');
     });
     expect(
       document.body.querySelector('[data-testid="about-protocol"]')?.textContent?.trim(),
     ).toBe('v1');
     expect(
       document.body.querySelector('[data-testid="about-backend"]')?.textContent?.trim(),
-    ).toBe('chibi-bot 0.9.2');
+    ).toBe('chibi-bot 0.9.2 (protocol v1)');
 
     click('about-close');
     expect(document.body.querySelector('[data-testid="about-dialog"]')).toBeNull();

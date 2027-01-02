@@ -63,9 +63,9 @@ describe('AboutDialog', () => {
     expect(el('about-dialog')?.getAttribute('role')).toBe('dialog');
     expect(el('about-dialog')?.getAttribute('aria-modal')).toBe('true');
 
-    await vi.waitFor(() => expect(text('about-version')).toBe('0.1.0'));
+    await vi.waitFor(() => expect(text('about-version')).toBe('Chibi Desktop 0.1.0'));
     expect(text('about-protocol')).toBe('v1');
-    expect(text('about-backend')).toBe('chibi-bot 0.9.2');
+    expect(text('about-backend')).toBe('chibi-bot 0.9.2 (protocol v1)');
 
     const links = Array.from(document.body.querySelectorAll('a')).map((a) => [
       a.getAttribute('href'),
@@ -122,7 +122,7 @@ describe('AboutDialog', () => {
       .respond('get_backend_info', BACKEND_INFO)
       .respond('open_external', undefined);
     open();
-    await vi.waitFor(() => expect(text('about-version')).toBe('0.1.0'));
+    await vi.waitFor(() => expect(text('about-version')).toBe('Chibi Desktop 0.1.0'));
 
     const expected = [
       ['about-link-repository', 'https://github.com/sergio/chibi-desktop'],
@@ -153,7 +153,7 @@ describe('AboutDialog', () => {
       .respond('get_backend_info', BACKEND_INFO)
       .respond('open_external', new Error('opener missing'));
     open();
-    await vi.waitFor(() => expect(text('about-version')).toBe('0.1.0'));
+    await vi.waitFor(() => expect(text('about-version')).toBe('Chibi Desktop 0.1.0'));
 
     const link = el('about-link-repository') as HTMLAnchorElement;
     const event = new MouseEvent('click', { bubbles: true, cancelable: true });

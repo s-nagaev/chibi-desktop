@@ -71,6 +71,15 @@
   const dirtyCount = $derived(model.changedCount + (appDirty ? 1 : 0));
   const isDirty = $derived(dirtyCount > 0);
   const backendState = $derived(connection.connection.state);
+  const protocolVersion = $derived(
+    backendInfo?.protocolVersion ?? connection.ready?.protocolVersion ?? 1,
+  );
+  const desktopVersionLabel = $derived(appVersion ? `Chibi Desktop ${appVersion}` : '—');
+  const backendVersionLabel = $derived(
+    backendInfo?.serverVersion
+      ? `chibi-bot ${backendInfo.serverVersion} (protocol v${protocolVersion})`
+      : (backendInfo?.resolvedProgram ?? '—'),
+  );
 
   onMount(() => {
     window.addEventListener('focus', recheckConflict);
@@ -437,15 +446,15 @@
         <div class="card app-card about-rows">
           <div class="row">
             <div class="label"><h3>Version</h3></div>
-            <div class="control"><span class="status-line" data-testid="about-version">{appVersion || '—'}</span></div>
+            <div class="control"><span class="status-line" data-testid="about-version">{desktopVersionLabel}</span></div>
           </div>
           <div class="row">
             <div class="label"><h3>Protocol</h3></div>
-            <div class="control"><span class="status-line">v{backendInfo?.protocolVersion ?? connection.ready?.protocolVersion ?? 1}</span></div>
+            <div class="control"><span class="status-line">v{protocolVersion}</span></div>
           </div>
           <div class="row">
             <div class="label"><h3>Backend</h3></div>
-            <div class="control"><span class="status-line" data-testid="about-backend">{backendInfo?.serverVersion ? `chibi-bot ${backendInfo.serverVersion}` : (backendInfo?.resolvedProgram ?? '—')}</span></div>
+            <div class="control"><span class="status-line" data-testid="about-backend">{backendVersionLabel}</span></div>
           </div>
           <div class="row">
             <div class="label">
