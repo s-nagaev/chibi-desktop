@@ -751,3 +751,257 @@ describe('Dock store: a subagent-internal call that precedes its started frame',
     });
   });
 });
+
+describe('Dock store: the backend retire signal closes the rows it stopped counting', () => {
+  /**
+   * The reported bug (2027-01-02): two background delegations whose tool calls
+   * render under their subagent rows, then the owner sends a new message. The
+   * new request resets the backend's per-thread subagent counters and emits
+   * one nameless zero-active `finished`; the subagents' own finishes are
+   * dropped backend-side, so that frame is the only completion signal the
+   * dock ever gets. Both rows must end done, nested calls included, instead of
+   * staying running forever.
+   */
+  it('closes both running rows and their nested calls when the retire frame arrives after the calls', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled && state.toolEventsEnabled).toBe(true));
+    const threadId = state.threadId;
+    let clock = 20_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+
+    // Two delegations spawned from the same parent turn: the delegation calls
+    // park their metadata, the started frames open two rows.
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'delegate_task', {
+      toolCallId: 'D1',
+      subagentName: 'Kraków weather (sleep 60)',
+      args: { provider_and_model: 'Gemini/models/gemini-3.8-flash', prompt: 'Sleep a minute, then report Kraków weather.' },
+    }));
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'delegate_task', {
+      toolCallId: 'D2',
+      subagentName: 'Zakopane weather (sleep 180)',
+      args: { provider_and_model: 'Gemini/models/gemini-3.8-flash', prompt: 'Sleep three minutes, then report Zakopane weather.' },
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', {
+      name: 'models/gemini-3.8-flash',
+      id: '9928cca5d2754871a83d61d6a778fd4e',
+      total: 2,
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', {
+      name: 'models/gemini-3.8-flash',
+      id: 'bcd3764efeb34071a84d1ae30734998b',
+      total: 2,
+    }));
+    flushSync();
+    expect(state.subagentSummary).toEqual({ running: 2, done: 0, error: 0 });
+
+    // The subagents' own tool calls render nested under their rows.
+    const first = '9928cca5d2754871a83d61d6a778fd4e';
+    const second = 'bcd3764efeb34071a84d1ae30734998b';
+    clock = 20_000_500;
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'run_command_in_terminal', {
+      toolCallId: 'k1',
+      subagentId: first,
+      args: { cmd: 'sleep 60', timeout: 80 },
+    }));
+    clock = 20_001_000;
+    mock().emit('backend://tool_event', toolEvent(threadId, 'end', 'run_command_in_terminal', {
+      toolCallId: 'k1',
+      subagentId: first,
+      ok: true,
+      resultPreview: '{"return_code": 0}',
+    }));
+    // The second subagent is still sleeping inside its terminal call when the
+    // owner sends a new message: the new request resets the backend counters.
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'run_command_in_terminal', {
+      toolCallId: 'k2',
+      subagentId: second,
+      args: { cmd: 'sleep 180', timeout: 240 },
+    }));
+    flushSync();
+
+    clock = 20_030_000;
+    mock().emit('backend://agent_event', {
+      requestId: 'r-1',
+      threadId,
+      event: 'finished',
+      active: 0,
+    });
+    flushSync();
+
+    const dock = state.dockFor(threadId);
+    expect(dock.subs.map((row) => [row.id, row.name, row.state])).toEqual([
+      [first, 'Kraków weather (sleep 60)', 'done'],
+      [second, 'Zakopane weather (sleep 180)', 'done'],
+    ]);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 2, error: 0 });
+    // Both rows start their countdown from the retire frame.
+    for (const row of dock.subs) {
+      expect(row.endedAt).toBe(clock);
+      expect(row.expiresAt).toBe(clock + DOCK_TTL_MS);
+    }
+    // The nested calls are closed with them: the finished one keeps its own
+    // end time, the call still running is dead-reckoned done.
+    expect(dock.subs[0].calls.map((call) => [call.id, call.state])).toEqual([['k1', 'done']]);
+    expect(dock.subs[0].calls[0].endedAt).toBe(20_001_000);
+    expect(dock.subs[1].calls[0]).toMatchObject({
+      id: 'k2',
+      state: 'done',
+      deadReckoned: true,
+      endedAt: clock,
+      expiresAt: clock + DOCK_TTL_MS,
+    });
+    // No row claims live work anymore, so the activity line stops too.
+    expect(state.workingStatus(threadId)).toBeNull();
+
+    // A late end frame for the dead-reckoned call still corrects it.
+    clock = 20_040_000;
+    mock().emit('backend://tool_event', toolEvent(threadId, 'end', 'run_command_in_terminal', {
+      toolCallId: 'k2',
+      subagentId: second,
+      ok: false,
+      resultPreview: 'exit 1',
+    }));
+    flushSync();
+    expect(dock.subs[1].calls[0]).toMatchObject({
+      state: 'error',
+      ok: false,
+      resultPreview: 'exit 1',
+      endedAt: clock,
+      expiresAt: clock + DOCK_TTL_MS,
+    });
+    expect(dock.subs[1].calls[0].deadReckoned).toBe(false);
+    // The row stays done and keeps the subagent's own activity alive: its
+    // countdown slides to the late frame instead of running out under it.
+    expect(dock.subs[1].state).toBe('done');
+    expect(dock.subs[1].endedAt).toBe(20_030_000);
+    expect(dock.subs[1].expiresAt).toBe(20_040_000 + DOCK_TTL_MS);
+  });
+
+  it('closes the remaining running rows on a named zero-active finish', async () => {
+    const state = seededState({ subagents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
+    const threadId = state.threadId;
+    let clock = 30_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa2' }));
+    flushSync();
+
+    // The last natural finish states active 0: the row it names is closed by
+    // id and the one still marked running never got its own finish.
+    clock = 30_001_000;
+    mock().emit('backend://agent_event', agentEvent(threadId, 'finished', {
+      name: 'explore',
+      id: 'sa1',
+      active: 0,
+    }));
+    flushSync();
+
+    const subs = state.dockFor(threadId).subs;
+    expect(subs.map((row) => [row.id, row.state])).toEqual([
+      ['sa1', 'done'],
+      ['sa2', 'done'],
+    ]);
+    expect(subs[0].endedAt).toBe(30_001_000);
+    expect(subs[1].endedAt).toBe(30_001_000);
+    expect(state.subagentSummary).toEqual({ running: 0, done: 2, error: 0 });
+  });
+
+  it('leaves an error row untouched when the retire frame arrives', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled && state.toolEventsEnabled).toBe(true));
+    const threadId = state.threadId;
+    let clock = 40_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'delegate_task', {
+      toolCallId: 'D1',
+      args: { provider_and_model: 'Gemini/models/gemini-3.8-flash' },
+    }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'models/gemini-3.8-flash', id: 'sa1' }));
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'models/gemini-3.8-flash', id: 'sa2' }));
+    clock = 40_000_500;
+    mock().emit('backend://tool_event', toolEvent(threadId, 'end', 'delegate_task', {
+      toolCallId: 'D1',
+      ok: false,
+      resultPreview: 'Timed out waiting for delegated task to complete!',
+    }));
+    flushSync();
+    expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 1 });
+    const failed = state.dockFor(threadId).subs.find((row) => row.state === 'error');
+    expect(failed?.error).toBe('Timed out waiting for delegated task to complete!');
+    const failedEndedAt = failed?.endedAt;
+
+    // The retire closes only the row still running: the failure keeps its
+    // state, its reason and its own countdown.
+    clock = 40_002_000;
+    mock().emit('backend://agent_event', { requestId: 'r-1', threadId, event: 'finished', active: 0 });
+    flushSync();
+    expect(state.subagentSummary).toEqual({ running: 0, done: 1, error: 1 });
+    expect(failed).toMatchObject({
+      state: 'error',
+      error: 'Timed out waiting for delegated task to complete!',
+      endedAt: failedEndedAt,
+    });
+  });
+
+  it('slides a retired row countdown while its subagent still issues calls', async () => {
+    const state = seededState({ subagents: true, toolEvents: true });
+    state.attach();
+    await vi.waitFor(() => expect(state.subagentsEnabled && state.toolEventsEnabled).toBe(true));
+    const threadId = state.threadId;
+    let clock = 50_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+
+    mock().emit('backend://agent_event', agentEvent(threadId, 'started', { name: 'explore', id: 'sa1' }));
+    clock = 50_001_000;
+    mock().emit('backend://agent_event', { requestId: 'r-1', threadId, event: 'finished', active: 0 });
+    flushSync();
+    expect(state.dockFor(threadId).subs[0]).toMatchObject({
+      state: 'done',
+      endedAt: 50_001_000,
+      expiresAt: 50_001_000 + DOCK_TTL_MS,
+    });
+
+    // The subagent is demonstrably still working: its own call lands in the
+    // retired row. The row must live on with it instead of expiring (and
+    // being re-synthesized running, with no finish ever to come).
+    clock = 50_200_000;
+    mock().emit('backend://tool_event', toolEvent(threadId, 'start', 'read_web_page', {
+      toolCallId: 'k1',
+      subagentId: 'sa1',
+      args: { url: 'https://wttr.in/Krakow?format=j1' },
+    }));
+    flushSync();
+
+    let subs = state.dockFor(threadId).subs;
+    expect(subs).toHaveLength(1);
+    expect(subs[0]).toMatchObject({
+      id: 'sa1',
+      state: 'done',
+      endedAt: 50_001_000,
+      expiresAt: 50_200_000 + DOCK_TTL_MS,
+    });
+    expect(subs[0].calls.map((call) => [call.id, call.state])).toEqual([['k1', 'running']]);
+
+    // The countdown that the retire frame started no longer removes the row.
+    state.expireDockRows(50_001_000 + DOCK_TTL_MS);
+    expect(state.dockFor(threadId).subs).toHaveLength(1);
+    // The call's own end frame closes it inside the same row.
+    clock = 50_201_000;
+    mock().emit('backend://tool_event', toolEvent(threadId, 'end', 'read_web_page', {
+      toolCallId: 'k1',
+      subagentId: 'sa1',
+      ok: true,
+      resultPreview: '{"current_condition": []}',
+    }));
+    flushSync();
+    subs = state.dockFor(threadId).subs;
+    expect(subs).toHaveLength(1);
+    expect(subs[0].calls.map((call) => [call.id, call.state])).toEqual([['k1', 'done']]);
+  });
+});

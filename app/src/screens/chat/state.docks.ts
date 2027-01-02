@@ -6,9 +6,11 @@
  * Rows are keyed and paired by wire ids (`tool_call_id` for tool calls,
  * `agent_event.id` / `tool_event.subagentId` for subagents), appended in
  * arrival order, never merged and never reordered. A row turns terminal only
- * on a real end/finished frame, a failed delegation end or the turn-outcome
- * dead reckoning, and a terminal top-level row is removed `DOCK_TTL_MS` after
- * it ended (`expire`).
+ * on a real end/finished frame, a failed delegation end, the turn-outcome
+ * dead reckoning, or the backend's authoritative zero-active `finished` (its
+ * retire signal, after which no per-row finish is coming for a subagent it
+ * stopped counting), and a terminal top-level row is removed `DOCK_TTL_MS`
+ * after it ended (`expire`).
  *
  * Stateless by design: the dock records and the bookkeeping maps live on the
  * `ChatState` host and stay reactive there.
@@ -111,6 +113,12 @@ export class DockRegistry {
     if (this.host.subagentsEnabled && subagentId !== '') {
       const sub = this.subRowFor(dock, subagentId, event, now);
       this.applyCall(sub.calls, event, now);
+      // A call landing in an already-terminal row means the subagent is still
+      // issuing calls after the backend stopped counting it (the retire
+      // signal already closed the row): the row outlives its own activity
+      // instead of expiring under it and being re-synthesized running by the
+      // next call, which would never end.
+      if (sub.state !== 'running') sub.expiresAt = now + DOCK_TTL_MS;
       return;
     }
     this.applyCall(dock.tools, event, now);
@@ -118,11 +126,18 @@ export class DockRegistry {
 
   /** Apply one `agent_event` frame to its chat's dock. */
   applyAgentFrame(event: AgentEventEvent): void {
-    // The backend's force-emitted zero-active `finished` (label omitted) is
-    // not a per-row terminal event: no row changes state on it.
-    if (event.event === 'finished' && event.name === undefined && event.active === 0) return;
-    const dock = this.dockFor(event.threadId);
     const now = Date.now();
+    // The backend's force-emitted zero-active `finished` (label omitted) is
+    // the authoritative retire signal: the thread counts no running subagent
+    // anymore (a new request reset the counters, a stop flushed them), so no
+    // per-row `finished` will follow for the rows still marked running. They
+    // are closed here instead of staying running forever.
+    if (event.event === 'finished' && event.name === undefined && event.active === 0) {
+      const dock = this.host.docks[event.threadId];
+      if (dock !== undefined) this.retireRunningSubs(dock, now);
+      return;
+    }
+    const dock = this.dockFor(event.threadId);
     const wireId = event.id ?? '';
     if (event.event === 'started') {
       const existing = wireId !== '' ? dock.subs.find((row) => row.id === wireId) : undefined;
@@ -147,15 +162,36 @@ export class DockRegistry {
     }
     if (row === undefined) {
       this.synthesizeDoneSub(dock, wireId !== '' ? wireId : localId('sub'), event, now);
-      return;
-    }
-    // A running row becomes done; a row already error keeps the error and its
-    // earlier countdown (the failed delegation end is the truer outcome); a
-    // row already done is a no-op.
-    if (row.state === 'running') {
+    } else if (row.state === 'running') {
+      // A running row becomes done; a row already error keeps the error and its
+      // earlier countdown (the failed delegation end is the truer outcome); a
+      // row already done is a no-op.
       row.state = 'done';
       row.endedAt = now;
       row.expiresAt = now + DOCK_TTL_MS;
+    }
+    // A zero-active finish states that the thread counts nothing running: any
+    // other row still marked running never got its own finish and is closed
+    // here rather than left running forever.
+    if (event.active === 0) this.retireRunningSubs(dock, now);
+  }
+
+  /**
+   * Close every still-running subagent row of one chat as done at `now`, with
+   * the standard countdown, and dead-reckon its still-running nested calls
+   * done the same way the turn outcome does (a late `end` frame corrects
+   * them). Used for the backend's authoritative zero-active finish, the only
+   * completion signal left for the subagents it stops counting.
+   */
+  private retireRunningSubs(dock: ChatDockState, now: number): void {
+    for (const row of dock.subs) {
+      if (row.state !== 'running') continue;
+      row.state = 'done';
+      row.endedAt = now;
+      row.expiresAt = now + DOCK_TTL_MS;
+      for (const call of row.calls) {
+        if (call.state === 'running') this.settleRow(call, 'done', now);
+      }
     }
   }
 

@@ -251,20 +251,26 @@ describe('Subagent panel state (agent_event only)', () => {
     expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 0 });
   });
 
-  it('leaves every dock row unchanged on the nameless zero-active finished', async () => {
+  it('retires every running row on the nameless zero-active finished', async () => {
     const state = seededState({ subagents: true });
     state.attach();
     await vi.waitFor(() => expect(state.subagentsEnabled).toBe(true));
     const threadId = state.threadId;
+    const before = Date.now();
 
     mock().emit('backend://agent_event', agentEvent(threadId, 'started', 1, { total: 1, name: 'explore' }));
-    // The backend also force-emits a nameless zero-active finished. It is not a
-    // per-row terminal event: nothing changes and no row is invented.
+    // The backend force-emits a nameless zero-active finished when a new
+    // request resets its counters (or a stop flushes them): the subagents it
+    // stopped counting never report their own finish, so every row still
+    // running is retired here instead of staying running forever.
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0));
     flushSync();
     expect(state.subagentRows).toHaveLength(1);
-    expect(state.subagentRows[0]).toMatchObject({ name: 'explore', model: 'explore', state: 'running' });
-    expect(state.subagentSummary).toEqual({ running: 1, done: 0, error: 0 });
+    expect(state.subagentRows[0]).toMatchObject({ name: 'explore', model: 'explore', state: 'done' });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 1, error: 0 });
+    const row = state.dockFor(threadId).subs[0];
+    expect(row.endedAt).toBeGreaterThanOrEqual(before);
+    expect(row.expiresAt).toBe((row.endedAt ?? 0) + DOCK_TTL_MS);
   });
 
   it('keeps terminal rows after the result frame until their 5:00 expiry runs out', async () => {
@@ -298,7 +304,7 @@ describe('Subagent panel state (agent_event only)', () => {
     expect(state.subagentSummary).toEqual({ running: 0, done: 0, error: 0 });
   });
 
-  it('keeps subagent rows across the result frame and ignores the nameless retire', async () => {
+  it('keeps subagent rows across the result frame and retires them on the nameless retire', async () => {
     const state = seededState({ subagents: true });
     state.attach();
     mock()
@@ -321,10 +327,10 @@ describe('Subagent panel state (agent_event only)', () => {
     expect(state.subagentRows).toHaveLength(2);
     expect(state.subagentRows[1]).toMatchObject({ name: 'b', model: 'b', state: 'running' });
 
-    // There is no retire signal: the nameless zero-active finished leaves the
-    // running row running.
+    // The backend's nameless zero-active finished is its retire signal: the
+    // row still running is closed as done, never left running forever.
     mock().emit('backend://agent_event', agentEvent(threadId, 'finished', 0));
-    expect(state.subagentSummary).toEqual({ running: 1, done: 1, error: 0 });
+    expect(state.subagentSummary).toEqual({ running: 0, done: 2, error: 0 });
   });
 
   it('keeps every row: there is no row cap, expiry is the only removal', async () => {
