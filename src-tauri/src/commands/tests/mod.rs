@@ -9,6 +9,8 @@ use crate::bridge::{BridgeConfig, BridgeMode, RecordingSink};
 use crate::thread_store::{ROLE_USER, StoredMessage};
 
 mod attachments;
+mod backend_info;
+mod backend_update;
 mod external;
 mod settings;
 mod threads;
@@ -29,7 +31,12 @@ async fn test_state(tag: &str) -> (Arc<AppState>, PathBuf) {
     let installs = InstallManager::new(sink);
     let settings_file = root.join("settings");
     (
-        Arc::new(AppState::new(bridge, root.clone(), settings_file, installs)),
+        Arc::new(AppState::new(
+            Arc::new(bridge),
+            root.clone(),
+            settings_file,
+            installs,
+        )),
         root,
     )
 }

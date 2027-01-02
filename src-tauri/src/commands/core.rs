@@ -133,10 +133,14 @@ pub fn get_ready_info(state: State<'_, AppState>) -> Option<ReadyInfo> {
     state.bridge.ready_info()
 }
 
-/// Effective backend binary resolution and live connection summary.
+/// Effective backend binary resolution, live connection summary, and where the
+/// resolved binary and the pipx venv come from. The origin probe behind it is
+/// time-bounded: a failure reads as "cannot tell", never as a registry
+/// install. It never rejects; `Result` is the shape Tauri requires of an async
+/// command that borrows its state.
 #[tauri::command]
-pub fn get_backend_info(state: State<'_, AppState>) -> BackendInfo {
-    state.backend_info()
+pub async fn get_backend_info(state: State<'_, AppState>) -> Result<BackendInfo, CmdError> {
+    Ok(state.backend_info().await)
 }
 
 /// App-level settings (theme, font size, font family, backend binary override,
@@ -198,12 +202,15 @@ pub async fn install_probe(state: State<'_, AppState>) -> Result<InstallPlan, Cm
 }
 
 /// Start an install attempt (`rung` = one of the ids from `install_probe`, or
-/// omitted for the recommended rung). Progress and the outcome arrive as
-/// `backend://install_progress` events.
+/// omitted for the recommended rung; `mode` = `install` (default when
+/// omitted), `upgrade` or `reinstall`). Progress and the outcome arrive as
+/// `backend://install_progress` events; a successful attempt ends with a
+/// backend reconnect so the new version shows up in `BackendInfo`.
 #[tauri::command]
 pub async fn install_start(
     state: State<'_, AppState>,
     rung: Option<String>,
+    mode: Option<String>,
 ) -> Result<String, CmdError> {
     let rung =
         match rung.as_deref() {
@@ -212,11 +219,16 @@ pub async fn install_start(
             })?),
             None => None,
         };
+    let mode = match mode.as_deref() {
+        None => chibi_client::backend_install::InstallMode::Install,
+        Some(id) => chibi_client::backend_install::InstallMode::from_id(id)
+            .ok_or_else(|| CmdError::new(codes::INVALID_VALUE, format!("unknown mode: {id}")))?,
+    };
     state
         .installs
         .lock()
         .await
-        .start(rung)
+        .start(rung, mode)
         .await
         .map_err(CmdError::from)
 }

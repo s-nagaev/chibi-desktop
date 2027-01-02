@@ -430,7 +430,12 @@ mod tests {
         let installs = InstallManager::new(sink);
         let settings_file = root.join("settings");
         (
-            Arc::new(AppState::new(bridge, root.clone(), settings_file, installs)),
+            Arc::new(AppState::new(
+                Arc::new(bridge),
+                root.clone(),
+                settings_file,
+                installs,
+            )),
             root,
         )
     }

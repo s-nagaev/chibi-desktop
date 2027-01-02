@@ -154,10 +154,10 @@ fn rung_commands_use_package_chibi_bot() {
         version: "3.12.13".to_owned(),
     };
     let venv = PathBuf::from("/data/chibi-tui/venv");
-    let pipx = rung_commands(Rung::Pipx, &py, &venv);
+    let pipx = rung_commands(Rung::Pipx, InstallMode::Install, &py, &venv);
     assert!(pipx[0].args.contains(&PACKAGE.to_owned()));
     assert_eq!(pipx[0].program, "pipx");
-    let venv_cmds = rung_commands(Rung::Venv, &py, &venv);
+    let venv_cmds = rung_commands(Rung::Venv, InstallMode::Install, &py, &venv);
     assert_eq!(
         venv_cmds.len(),
         2,
@@ -166,12 +166,311 @@ fn rung_commands_use_package_chibi_bot() {
     assert!(venv_cmds[0].args.contains(&venv.display().to_string()));
     assert!(venv_cmds[1].program.starts_with("/data/chibi-tui/venv"));
     assert!(venv_cmds[1].args.contains(&PACKAGE.to_owned()));
-    let user = rung_commands(Rung::PipUser, &py, &venv);
+    let user = rung_commands(Rung::PipUser, InstallMode::Install, &py, &venv);
     assert!(user[0].args.contains(&"--user".to_owned()));
     assert!(!user[0].args.contains(&"--break-system-packages".to_owned()));
-    let bsp = rung_commands(Rung::BreakSystemPackages, &py, &venv);
+    let bsp = rung_commands(Rung::BreakSystemPackages, InstallMode::Install, &py, &venv);
     assert!(bsp[0].args.contains(&"--break-system-packages".to_owned()));
     assert!(bsp[0].args.contains(&PACKAGE.to_owned()));
+}
+
+#[test]
+fn pipx_mode_argv_covers_install_upgrade_reinstall() {
+    let py = PythonInfo {
+        program: "/usr/local/bin/python3.12".to_owned(),
+        prefix_args: vec![],
+        version: "3.12.13".to_owned(),
+    };
+    let venv = PathBuf::from("/data/chibi-desktop/venv");
+    let upgrade = rung_commands(Rung::Pipx, InstallMode::Upgrade, &py, &venv);
+    assert_eq!(upgrade.len(), 1);
+    assert_eq!(
+        upgrade[0].args,
+        vec![
+            "upgrade".to_owned(),
+            "--python".to_owned(),
+            "/usr/local/bin/python3.12".to_owned(),
+            PACKAGE.to_owned(),
+        ]
+    );
+    let reinstall = rung_commands(Rung::Pipx, InstallMode::Reinstall, &py, &venv);
+    assert_eq!(
+        reinstall[0].args,
+        vec![
+            "install".to_owned(),
+            "--force".to_owned(),
+            "--python".to_owned(),
+            "/usr/local/bin/python3.12".to_owned(),
+            PACKAGE.to_owned(),
+        ]
+    );
+    // Non-pipx rungs ignore the mode: the manager refuses non-install modes
+    // for them before any command is built.
+    let venv_reinstall = rung_commands(Rung::Venv, InstallMode::Reinstall, &py, &venv);
+    assert_eq!(
+        venv_reinstall,
+        rung_commands(Rung::Venv, InstallMode::Install, &py, &venv)
+    );
+}
+
+#[test]
+fn install_mode_ids_round_trip() {
+    for mode in [
+        InstallMode::Install,
+        InstallMode::Upgrade,
+        InstallMode::Reinstall,
+    ] {
+        assert_eq!(InstallMode::from_id(mode.id()), Some(mode));
+    }
+    assert_eq!(InstallMode::from_id("nope"), None);
+    assert_eq!(InstallMode::default(), InstallMode::Install);
+}
+
+#[tokio::test]
+async fn pipx_editable_reads_the_saved_pip_args() {
+    let editable = mock_with(vec![(
+        "pipx",
+        vec!["list", "--json"],
+        true,
+        r#"{"pipx_spec_version":"1.6","venvs":{"chibi-bot":{"metadata":{"main_package":{"package":"chibi-bot","package_or_url":"/src/chibi","pip_args":["--force-reinstall","--editable"]}}}}}"#,
+    )]);
+    assert_eq!(
+        pipx_editable(&editable, PACKAGE).await,
+        PipxEditable::Yes,
+        "an editable local checkout is reported honestly"
+    );
+    let plain = mock_with(vec![(
+        "pipx",
+        vec!["list", "--json"],
+        true,
+        r#"{"pipx_spec_version":"1.6","venvs":{"chibi-bot":{"metadata":{"main_package":{"package":"chibi-bot","package_or_url":"chibi-bot","pip_args":[]}}}}}"#,
+    )]);
+    assert_eq!(pipx_editable(&plain, PACKAGE).await, PipxEditable::No);
+}
+
+#[tokio::test]
+async fn pipx_editable_reports_unknown_on_failure_and_garbage() {
+    let failed = mock_with(vec![("pipx", vec!["list", "--json"], false, "")]);
+    assert_eq!(pipx_editable(&failed, PACKAGE).await, PipxEditable::Unknown);
+    let garbage = mock_with(vec![("pipx", vec!["list", "--json"], true, "not json")]);
+    assert_eq!(
+        pipx_editable(&garbage, PACKAGE).await,
+        PipxEditable::Unknown
+    );
+    let missing = mock_with(vec![(
+        "pipx",
+        vec!["list", "--json"],
+        true,
+        r#"{"venvs":{}}"#,
+    )]);
+    assert_eq!(pipx_editable(&missing, PACKAGE).await, PipxEditable::No);
+}
+
+#[tokio::test]
+async fn pipx_editable_without_a_pipx_answer_is_unknown() {
+    let silent = mock_with(vec![]);
+    assert_eq!(pipx_editable(&silent, PACKAGE).await, PipxEditable::Unknown);
+}
+
+/// `pipx list --json` as the owner's machine answered it: the venv was frozen
+/// from a local checkout (`package_or_url` names the path, `pip_args` is
+/// empty, so the origin must be read from `package_or_url`).
+const REAL_PIPX_LIST: &str = include_str!("../../tests/fixtures/pipx_list_chibi_bot.json");
+
+#[test]
+fn parse_pipx_venv_reads_the_real_machine_payload() {
+    let venv = parse_pipx_venv(REAL_PIPX_LIST, PACKAGE).expect("the real listing names chibi-bot");
+    assert_eq!(
+        venv.package_or_url, "/Users/sergio/Develop/personal/chibi",
+        "the frozen venv records the local checkout it was built from"
+    );
+    assert_eq!(venv.package_version.as_deref(), Some("1.23.3"));
+    assert!(
+        venv.pip_args.is_empty(),
+        "a frozen local install carries no pip args: the spec, not the args, says where it came from"
+    );
+    assert_eq!(
+        venv.advertised_binary.as_deref(),
+        Some(Path::new(
+            "/Users/sergio/.local/pipx/venvs/chibi-bot/bin/chibi"
+        )),
+        "app_paths[0].__Path__ is the venv console script"
+    );
+}
+
+#[test]
+fn parse_pipx_venv_names_no_other_package() {
+    assert_eq!(parse_pipx_venv(REAL_PIPX_LIST, "chibi"), None);
+    assert_eq!(parse_pipx_venv("not json", PACKAGE), None);
+}
+
+#[tokio::test]
+async fn pipx_venv_reads_the_venv_through_the_probe() {
+    let exec = mock_with(vec![("pipx", vec!["list", "--json"], true, REAL_PIPX_LIST)]);
+    let venv = pipx_venv(&exec, PACKAGE).await.expect("pipx answered");
+    assert_eq!(venv.package_version.as_deref(), Some("1.23.3"));
+    let failed = mock_with(vec![("pipx", vec!["list", "--json"], false, "")]);
+    assert_eq!(
+        pipx_venv(&failed, PACKAGE).await,
+        None,
+        "a failed pipx cannot tell where the venv came from"
+    );
+    let silent = mock_with(vec![]);
+    assert_eq!(pipx_venv(&silent, PACKAGE).await, None);
+}
+
+#[test]
+fn spec_origin_reads_the_registry_name_and_local_paths_apart() {
+    assert_eq!(
+        spec_origin(Some("/Users/sergio/Develop/personal/chibi"), PACKAGE),
+        VenvSpecOrigin::LocalPath
+    );
+    assert_eq!(
+        spec_origin(Some("chibi-bot"), PACKAGE),
+        VenvSpecOrigin::PyPi
+    );
+    for registry_spec in [
+        "chibi_bot",
+        "chibi.bot",
+        "chibi-bot[voice]",
+        "chibi-bot==1.23.4",
+    ] {
+        assert_eq!(
+            spec_origin(Some(registry_spec), PACKAGE),
+            VenvSpecOrigin::PyPi,
+            "{registry_spec} names the registry package"
+        );
+    }
+    for remote_spec in [
+        "https://example.test/chibi_bot-1.0.whl",
+        "git+https://github.test/s-nagaev/chibi.git",
+        "chibi-bot @ git+https://github.test/s-nagaev/chibi.git",
+    ] {
+        assert_eq!(
+            spec_origin(Some(remote_spec), PACKAGE),
+            VenvSpecOrigin::Url,
+            "{remote_spec} is not the registry and not a local path"
+        );
+    }
+    assert_eq!(
+        spec_origin(Some("file:///Users/sergio/Develop/personal/chibi"), PACKAGE),
+        VenvSpecOrigin::LocalPath
+    );
+    assert_eq!(
+        spec_origin(Some(r"C:\src\chibi"), PACKAGE),
+        VenvSpecOrigin::LocalPath
+    );
+    assert_eq!(
+        spec_origin(Some("~/src/chibi"), PACKAGE),
+        VenvSpecOrigin::LocalPath
+    );
+    assert_eq!(spec_origin(None, PACKAGE), VenvSpecOrigin::Unknown);
+    assert_eq!(spec_origin(Some("   "), PACKAGE), VenvSpecOrigin::Unknown);
+    assert_eq!(
+        spec_origin(Some("some-other-package"), PACKAGE),
+        VenvSpecOrigin::Unknown,
+        "a spec that names neither the package nor a path is not a registry install"
+    );
+}
+
+#[test]
+fn spec_origin_ids_are_the_wire_values() {
+    assert_eq!(VenvSpecOrigin::PyPi.id(), "pypi");
+    assert_eq!(VenvSpecOrigin::LocalPath.id(), "localPath");
+    assert_eq!(VenvSpecOrigin::Url.id(), "url");
+    assert_eq!(VenvSpecOrigin::Unknown.id(), "unknown");
+}
+
+#[test]
+fn classify_backend_source_reads_the_resolved_binary_whole_path() {
+    let pipx_binary = Path::new("/Users/sergio/.local/pipx/venvs/chibi-bot/bin/chibi");
+    let app_venv_binary =
+        Path::new("/Users/sergio/Library/Application Support/chibi-desktop/venv/bin/chibi");
+    let pyenv_binary = Path::new("/Users/sergio/.pyenv/versions/3.11.9/bin/chibi");
+
+    assert_eq!(
+        classify_backend_source(Some(pipx_binary), false, Some(pipx_binary), app_venv_binary),
+        BackendSource::PipxVenv
+    );
+    assert_eq!(
+        classify_backend_source(
+            Some(app_venv_binary),
+            false,
+            Some(pipx_binary),
+            app_venv_binary
+        ),
+        BackendSource::AppVenv
+    );
+    assert_eq!(
+        classify_backend_source(
+            Some(pyenv_binary),
+            false,
+            Some(pipx_binary),
+            app_venv_binary
+        ),
+        BackendSource::System,
+        "a pyenv install is neither of the two binaries the app manages"
+    );
+    assert_eq!(
+        classify_backend_source(None, false, Some(pipx_binary), app_venv_binary),
+        BackendSource::Unknown,
+        "a bare `chibi` from PATH has no path to compare"
+    );
+    assert_eq!(
+        classify_backend_source(Some(pipx_binary), true, Some(pipx_binary), app_venv_binary),
+        BackendSource::Unknown,
+        "a CHIBI_BACKEND_BIN override outranks the persisted path: repointing changes nothing"
+    );
+}
+
+#[test]
+fn classify_backend_source_never_assumes_pyenv_when_pipx_did_not_answer() {
+    let app_venv_binary = Path::new("/data/chibi-desktop/venv/bin/chibi");
+    let pyenv_binary = Path::new("/Users/sergio/.pyenv/versions/3.11.9/bin/chibi");
+    assert_eq!(
+        classify_backend_source(Some(pyenv_binary), false, None, app_venv_binary),
+        BackendSource::Unknown,
+        "without the pipx answer an unmanaged-looking path could still be the pipx venv binary"
+    );
+    assert_eq!(
+        classify_backend_source(Some(app_venv_binary), false, None, app_venv_binary),
+        BackendSource::AppVenv,
+        "the app venv binary is a path this app knows without asking pipx"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn classify_backend_source_resolves_the_pipx_bin_dir_symlink() {
+    let root = std::env::temp_dir().join(format!("chibi-origin-{}", uuid::Uuid::new_v4()));
+    let venv_bin = root.join("venvs").join("chibi-bot").join("bin");
+    let link_dir = root.join("bin");
+    std::fs::create_dir_all(&venv_bin).unwrap();
+    std::fs::create_dir_all(&link_dir).unwrap();
+    let script = venv_bin.join("chibi");
+    std::fs::write(&script, "#!/bin/sh\n").unwrap();
+    let link = link_dir.join("chibi");
+    std::os::unix::fs::symlink(&script, &link).unwrap();
+
+    assert_eq!(
+        classify_backend_source(
+            Some(&link),
+            false,
+            Some(&script),
+            &root.join("app-venv").join("bin").join("chibi"),
+        ),
+        BackendSource::PipxVenv,
+        "pipx links its console script into the pipx bin dir, and that link is what the installer persists"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn backend_source_ids_are_the_wire_values() {
+    assert_eq!(BackendSource::PipxVenv.id(), "pipxVenv");
+    assert_eq!(BackendSource::AppVenv.id(), "appVenv");
+    assert_eq!(BackendSource::System.id(), "system");
+    assert_eq!(BackendSource::Unknown.id(), "unknown");
 }
 
 #[test]

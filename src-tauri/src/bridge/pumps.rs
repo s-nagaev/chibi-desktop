@@ -199,9 +199,12 @@ pub(crate) fn agent_pump(
 /// UUID from its table (like `status_pump`). Unknown ids cannot be routed and
 /// are skipped with a diagnostics trace. `args`/`ok`/`result_preview` travel
 /// verbatim (the backend already capped `args`/`result_preview` at 2000
-/// chars); `null` optionals are stripped by `no_nulls`, so a delegation
-/// frame's `subagentName` is absent on the wire when the backend did not
-/// label the call.
+/// chars); `toolCallId` is the stable per-call id pairing the start and end
+/// frames and `subagentId` attributes a call issued inside a subagent
+/// instance to it. `null` optionals are stripped by `no_nulls`, so a
+/// delegation frame's `subagentName`, a parent-level frame's `subagentId` and
+/// a legacy backend's absent `toolCallId` are absent on the wire rather than
+/// null.
 pub(crate) fn tool_pump(
     mut rx: broadcast::Receiver<chibi_client::request_pipeline::ToolEventUpdate>,
     sink: Arc<dyn EventSink>,
@@ -232,6 +235,8 @@ pub(crate) fn tool_pump(
                             "ok": update.ok,
                             "resultPreview": update.result_preview,
                             "subagentName": update.subagent_name,
+                            "toolCallId": update.tool_call_id,
+                            "subagentId": update.subagent_id,
                         })),
                     );
                 }

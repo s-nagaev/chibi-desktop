@@ -657,6 +657,57 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
+  it('mounts no dock when the capability gates are off', async () => {
+    seed();
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    // The gates arm asynchronously (get_ready_info settles after mount).
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    expect(document.body.querySelector('[data-testid="dock-zone"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="tool-calls-dock"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="subagents-dock"]')).toBeNull();
+
+    unmount(instance);
+  });
+
+  it('mounts only the tools dock once a tool_event arrives when only tool events are advertised', async () => {
+    seed({ toolEvents: true });
+    mock()
+      .respond('send_request', { requestId: 'r-only-tools' })
+      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
+    const instance = mount(ChatScreen, { target: target() });
+    flushSync();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    // The gate is armed but the dock has nothing to show: no dock in the DOM.
+    expect(document.body.querySelector('[data-testid="dock-zone"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="tool-calls-dock"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="subagents-dock"]')).toBeNull();
+
+    type('inspect the tree');
+    sendCurrent();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
+    });
+    const threadId = currentThreadId();
+    mock().emit('backend://tool_event', {
+      requestId: 'r-only-tools',
+      threadId,
+      phase: 'start',
+      name: 'read_file',
+      args: { file_path: '/tmp/a.txt' },
+    });
+    flushSync();
+
+    expect(document.body.querySelector('[data-testid="tool-calls-dock"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="subagents-dock"]')).toBeNull();
+
+    unmount(instance);
+  });
+
   it('renders subagent rows from agent_event traffic', async () => {
     seed({ subagents: true });
     mock()
@@ -694,28 +745,27 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     });
     flushSync();
 
-    const panel = document.body.querySelector('[data-testid="subagents-panel"]');
-    expect(panel).not.toBeNull();
-    expect(document.body.querySelectorAll('[data-testid="sub-row"]').length).toBe(2);
-    expect(document.body.querySelector('[data-testid="subagents-summary"]')?.textContent).toContain(
-      '2 running',
-    );
-    expect(document.body.querySelector('[data-testid="subagents-summary"]')?.textContent).toContain(
-      '0 done',
-    );
-    expect(document.body.querySelector('[data-testid="subagents-summary"]')?.textContent).toContain(
-      '0 error',
-    );
+    const dock = document.body.querySelector('[data-testid="subagents-dock"]');
+    expect(dock).not.toBeNull();
+    expect(document.body.querySelectorAll('[data-testid="subagent-row"]').length).toBe(2);
+    const summary = document.body.querySelector('[data-testid="subagents-summary"]');
+    expect(summary?.textContent).toContain('2 running');
+    expect(summary?.textContent).toContain('0 done');
+    expect(summary?.textContent).toContain('0 err');
 
-    // Collapse toggle hides the rows.
-    (panel?.querySelector('.subagents-toggle') as HTMLButtonElement).click();
+    // Collapse hides the body with CSS; the rows stay in the DOM.
+    (document.body.querySelector('[data-testid="subagents-head"]') as HTMLButtonElement).click();
     flushSync();
-    expect(document.body.querySelectorAll('[data-testid="sub-row"]').length).toBe(0);
+    expect(dock?.classList.contains('collapsed')).toBe(true);
+    expect(
+      document.body.querySelector('[data-testid="subagents-head"]')?.getAttribute('aria-expanded'),
+    ).toBe('false');
+    expect(document.body.querySelectorAll('[data-testid="subagent-row"]').length).toBe(2);
 
     unmount(instance);
   });
 
-  it('renders tool-call blocks and the activity line from tool_event traffic', async () => {
+  it('renders dock rows and the activity line from tool_event traffic', async () => {
     seed({ toolEvents: true });
     mock()
       .respond('send_request', { requestId: 'r-tc' })
@@ -742,14 +792,14 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     });
     flushSync();
 
-    const call = document.body.querySelector('[data-testid="tool-call"]');
+    const call = document.body.querySelector(
+      '[data-testid="tool-calls-body"] [data-testid="tool-row"]',
+    );
     expect(call).not.toBeNull();
     expect(call?.querySelector('.tool-name')?.textContent).toBe('read_file');
     expect(call?.querySelector('.tool-args')?.textContent).toBe('file_path: /tmp/a.txt');
-    // Running: the summary dot pulses and the activity line names the tool.
-    expect(
-      call?.querySelector('[data-testid="tool-dot"]')?.classList.contains('dot-run'),
-    ).toBe(true);
+    // Running: the row's dot pulses and the activity line names the tool.
+    expect(call?.querySelector('.dot')?.classList.contains('dot-run')).toBe(true);
     const line = document.body.querySelector('[data-testid="activity-line"]');
     expect(line?.textContent).toContain('Running tool:');
     expect(line?.querySelector('[data-testid="activity-tool"]')?.textContent).toBe('read_file');
@@ -763,17 +813,19 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
       resultPreview: 'permission denied',
     });
     flushSync();
-    expect(
-      call?.querySelector('[data-testid="tool-dot"]')?.classList.contains('dot-err'),
-    ).toBe(true);
-    expect(call?.querySelector('[data-testid="tool-out"]')?.textContent).toBe('permission denied');
+    expect(call?.querySelector('.dot')?.classList.contains('dot-err')).toBe(true);
+    expect(call?.querySelector('[data-role="pill"]')?.textContent?.trim()).toBe('error');
 
     mock().emit('backend://result', { requestId: 'r-tc', threadId, content: 'done' });
     await vi.waitFor(() => {
       expect(document.body.querySelector('[data-testid="activity-line"]')).toBeNull();
     });
-    // The settled tool block stays in the transcript after the turn ends.
-    expect(document.body.querySelector('[data-testid="tool-call"]')).not.toBeNull();
+    // The settled row stays in the dock with its countdown until it expires.
+    const settled = document.body.querySelector(
+      '[data-testid="tool-calls-body"] [data-testid="tool-row"]',
+    );
+    expect(settled).not.toBeNull();
+    expect(settled?.querySelector('[data-role="exp"]')?.textContent).toContain('disappears in');
 
     unmount(instance);
   });
@@ -1277,57 +1329,6 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
-  it('follows tool-call events while the reader stays at the bottom', async () => {
-    seed({ toolEvents: true });
-    mock()
-      .respond('send_request', { requestId: 'r-scroll-tool' })
-      .respond('thread_save', { id: 't', title: 'x', createdAt: 0, updatedAt: 0, messageCount: 2 });
-    const instance = mount(ChatScreen, { target: target() });
-    flushSync();
-    // The tool_event gate arms asynchronously (get_ready_info settles late).
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    flushSync();
-
-    const box = conversationBox();
-    box.setContent(1200);
-    type('run a tool');
-    sendCurrent();
-    await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-testid="generating-pill"]')).not.toBeNull();
-    });
-    const threadId = currentThreadId();
-    expect(box.top()).toBe(1200);
-
-    // A tool event starts: its block appears in the transcript and grows the
-    // conversation; the view must follow it like a streaming delta.
-    box.setContent(1500);
-    mock().emit('backend://tool_event', {
-      requestId: 'r-scroll-tool',
-      threadId,
-      phase: 'start',
-      name: 'read_file',
-      args: { file_path: '/tmp/a.txt' },
-    });
-    flushSync();
-    expect(box.top()).toBe(1500);
-
-    // The settled outcome rewrites the same block (no length change): the
-    // reassignment must still be tracked and keep the view pinned.
-    box.setContent(1800);
-    mock().emit('backend://tool_event', {
-      requestId: 'r-scroll-tool',
-      threadId,
-      phase: 'end',
-      name: 'read_file',
-      ok: true,
-      resultPreview: '42 lines',
-    });
-    flushSync();
-    expect(box.top()).toBe(1800);
-
-    unmount(instance);
-  });
-
   it('anchors an opening large history to the bottom while its media settles', async () => {
     seed({
       threadList: [
@@ -1432,7 +1433,7 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     unmount(instance);
   });
 
-  it('keeps the reading position when tool events arrive after the reader scrolled up', async () => {
+  it('never moves the transcript when tool events arrive while the reader is scrolled up', async () => {
     seed({ toolEvents: true });
     mock()
       .respond('send_request', { requestId: 'r-scroll-tool-up' })
@@ -1452,10 +1453,9 @@ describe('ChatScreen (UI-level, over MockTransport)', () => {
     });
     const threadId = currentThreadId();
 
-    // The reader scrolls up to read history; arriving tool events must not
-    // yank the view back down.
+    // The reader scrolls up to read history; arriving tool events grow the
+    // dock below, never the transcript, and must not yank the view back down.
     box.scrollTo(0);
-    box.setContent(1600);
     mock().emit('backend://tool_event', {
       requestId: 'r-scroll-tool-up',
       threadId,

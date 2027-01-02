@@ -86,6 +86,47 @@ describe('ThreadsStore serialization', () => {
     expect(store.get('t-1')?.messages.map((m) => m.content)).toEqual(['kept']);
   });
 
+  it('keeps a thread dock across a rename, a group move and an appended message', async () => {
+    const dock = {
+      tools: [
+        {
+          id: 'c1',
+          requestId: 'r1',
+          name: 'bash',
+          state: 'done' as const,
+          ok: true,
+          startedAt: 10,
+          endedAt: 20,
+          expiresAt: 300_020,
+        },
+      ],
+      subs: [],
+    };
+    const store = new Map<string, StoredThread>([
+      ['t-1', { ...stored('t-1', ['kept']), dock }],
+    ]);
+    mock()
+      .respondWith('thread_load', (args) => {
+        const id = (args as { threadId: string }).threadId;
+        const value = store.get(id);
+        if (!value) throw new Error(`no snapshot for ${id}`);
+        return JSON.parse(JSON.stringify(value)) as StoredThread;
+      })
+      .respondWith('thread_save', (args) => {
+        const thread = (args as { thread: StoredThread }).thread;
+        store.set(thread.id, JSON.parse(JSON.stringify(thread)) as StoredThread);
+        return meta(thread);
+      });
+
+    await threads.renameStored('t-1', 'Renamed');
+    expect(store.get('t-1')?.dock).toMatchObject(dock);
+    await threads.setGroup('t-1', 'Work');
+    expect(store.get('t-1')?.dock).toMatchObject(dock);
+    await threads.appendUserMessage('t-1', 'extra');
+    expect(store.get('t-1')?.dock).toMatchObject(dock);
+    expect(store.get('t-1')?.messages.map((m) => m.content)).toEqual(['kept', 'extra']);
+  });
+
   it('keeps the queue moving after a failed operation', async () => {
     const writes: string[] = [];
     let saveCount = 0;

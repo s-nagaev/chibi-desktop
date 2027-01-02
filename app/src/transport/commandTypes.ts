@@ -76,6 +76,13 @@ export interface InstallPlan {
   recommended?: string | null;
 }
 
+/** `check_backend_update` answer: the latest `chibi-bot` version on PyPI, or
+ * an honest failure (a null `latest` with a human-readable `error`). */
+export interface BackendUpdateWire {
+  latest?: string | null;
+  error?: string | null;
+}
+
 export interface SendRequestArgs {
   prompt: string;
   threadId: string;
@@ -373,9 +380,21 @@ export interface CommandMap {
   backend_settings_save: [{ request: SettingsSaveRequest }, SettingsSnapshot];
   backend_settings_check_conflict: [undefined, ConflictReport];
   install_probe: [undefined, InstallPlan];
-  install_start: [{ rung?: string | null }, string];
+  /**
+   * Start an install attempt. `mode` selects the action over an installed
+   * backend: `install` (default when omitted), `upgrade` (`pipx upgrade`) or
+   * `reinstall` (`pipx install --force`); both non-default modes are pipx-rung
+   * only, and `upgrade` is refused for an editable (local-checkout) venv.
+   */
+  install_start: [{ rung?: string | null; mode?: 'install' | 'upgrade' | 'reinstall' | null }, string];
   install_status: [undefined, string | null];
   install_cancel: [undefined, boolean];
+  /**
+   * Latest `chibi-bot` version published on PyPI, answered from a short-lived
+   * per-process cache. A failed (or unanswered) check comes back as a null
+   * `latest` with an `error` detail, never as a thrown command error.
+   */
+  check_backend_update: [undefined, BackendUpdateWire];
   thread_list: [undefined, ThreadMeta[]];
   thread_load: [{ threadId: string }, StoredThread];
   thread_save: [{ thread: StoredThread }, ThreadMeta];

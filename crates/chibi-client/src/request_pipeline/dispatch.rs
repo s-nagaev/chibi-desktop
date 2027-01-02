@@ -133,6 +133,8 @@ pub(super) async fn dispatch_frame(
             ok,
             result_preview,
             subagent_name,
+            tool_call_id,
+            subagent_id,
         } => {
             let _ = tool_tx.send(ToolEventUpdate {
                 request_id,
@@ -142,6 +144,8 @@ pub(super) async fn dispatch_frame(
                 ok,
                 result_preview,
                 subagent_name,
+                tool_call_id,
+                subagent_id,
             });
         }
         // Out-of-band continuation answer: fan out to the background-message

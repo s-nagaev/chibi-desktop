@@ -18,13 +18,14 @@
   let appVersion = $state('');
   let backendInfo = $state<BackendInfo | null>(null);
 
-  const versionLabel = $derived(appVersion || '—');
-  const protocolLabel = $derived(
-    `v${backendInfo?.protocolVersion ?? connection.ready?.protocolVersion ?? 1}`,
+  const desktopLabel = $derived(appVersion ? `Chibi Desktop ${appVersion}` : '—');
+  const protocolVersion = $derived(
+    backendInfo?.protocolVersion ?? connection.ready?.protocolVersion ?? 1,
   );
+  const protocolLabel = $derived(`v${protocolVersion}`);
   const backendLabel = $derived(
     backendInfo?.serverVersion
-      ? `chibi-bot ${backendInfo.serverVersion}`
+      ? `chibi-bot ${backendInfo.serverVersion} (protocol v${protocolVersion})`
       : (backendInfo?.resolvedProgram ?? '—'),
   );
 
@@ -106,7 +107,7 @@
     <dl class="rows">
       <div class="row">
         <dt>Version</dt>
-        <dd data-testid="about-version">{versionLabel}</dd>
+        <dd data-testid="about-version">{desktopLabel}</dd>
       </div>
       <div class="row">
         <dt>Protocol</dt>

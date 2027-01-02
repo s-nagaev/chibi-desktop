@@ -25,16 +25,20 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 mod ladder;
+mod origin;
 mod probe;
 mod run;
 
 pub use ladder::{
     applicable_rungs, first_applicable_rung, next_applicable_rung, resolve_installed_binary,
-    rung_commands, venv_dir_for, verify_binary,
+    rung_commands, venv_binary, venv_dir_for, verify_binary,
+};
+pub use origin::{
+    BackendSource, PipxEditable, PipxVenv, VenvSpecOrigin, classify_backend_source,
+    parse_pipx_venv, pipx_editable, pipx_venv, spec_origin,
 };
 pub use probe::{discover, probe_python, python_candidates, python_names, search_dirs, version_ok};
 pub use run::spawn_install;
-
 /// Boxed owned future returned by [`ProbeExec::run`]. The std-built
 /// equivalent of `futures_util::future::BoxFuture` (design-doc section 2.2
 /// keeps futures-util out of this crate).
@@ -89,6 +93,42 @@ impl Rung {
 /// Package installed by every rung of the ladder. `chibi` on PyPI is an
 /// unrelated package; only `chibi-bot` provides the console script.
 pub const PACKAGE: &str = "chibi-bot";
+
+/// What to do to the package at the chosen rung. Only the pipx rung supports
+/// the non-default modes (the Settings actions over an installed backend);
+/// the remaining rungs always install.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallMode {
+    /// `install` (default): the current fresh-install behaviour.
+    #[default]
+    Install,
+    /// `upgrade`: `pipx upgrade chibi-bot` over the already-installed venv.
+    Upgrade,
+    /// `reinstall`: `pipx install --force chibi-bot` over the existing venv.
+    Reinstall,
+}
+
+impl InstallMode {
+    /// Stable wire id: the `mode` field of `install_start` and of every
+    /// progress event.
+    pub fn id(self) -> &'static str {
+        match self {
+            InstallMode::Install => "install",
+            InstallMode::Upgrade => "upgrade",
+            InstallMode::Reinstall => "reinstall",
+        }
+    }
+
+    /// Parse a mode id coming back from the frontend.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "install" => Some(InstallMode::Install),
+            "upgrade" => Some(InstallMode::Upgrade),
+            "reinstall" => Some(InstallMode::Reinstall),
+            _ => None,
+        }
+    }
+}
 
 /// Minimum required minor version of Python 3 (backend `requires_python`).
 pub const MIN_PYTHON_MINOR: u32 = 11;

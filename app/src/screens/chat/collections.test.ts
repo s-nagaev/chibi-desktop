@@ -184,6 +184,38 @@ describe('collections in the sidebar and the read-only view', () => {
     unmount(instance);
   });
 
+  it('a collection entry ignores a stored message error', async () => {
+    seedCollections();
+    // A snapshot written with a marker must render as a plain entry: the
+    // marker describes a turn outcome of the origin thread, not the entry.
+    mock().respond('collection_load', {
+      ...STORED,
+      messages: [
+        {
+          ...STORED.messages[0],
+          message: {
+            ...STORED.messages[0].message,
+            error: { code: 'upstream_timeout', message: 'upstream 500' },
+          },
+        },
+      ],
+    });
+    const instance = await mountChat();
+
+    (document.body.querySelector('[data-testid="collection-item"]') as HTMLButtonElement).click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="collection-entry"]')).not.toBeNull();
+    });
+
+    expect(document.body.querySelector('[data-testid="msg-error"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="collection-entry"]')?.textContent).toContain(
+      'Forwarded answer',
+    );
+
+    unmount(instance);
+  });
+
   it('does not render thoughts under a file-forward entry, even for legacy data', async () => {
     seedCollections();
     // An entry stored before the payload stopped copying the source

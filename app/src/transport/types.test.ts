@@ -135,6 +135,48 @@ describe('tool_event payload', () => {
     expect(end.ok).toBe(true);
     expect(end.resultPreview).toBe('# Notes');
   });
+
+  it('carries the stable toolCallId on both frames and the subagentId of a nested call', () => {
+    // Compile-time check: the pairing ids ride the same event-map entry.
+    const start: EventPayloadMap[typeof EVENT_TOOL_EVENT] = {
+      requestId: 'r1',
+      threadId: 'thread-1',
+      phase: 'start',
+      name: 'grep',
+      args: { pattern: 'dock' },
+      toolCallId: 'call-1',
+      subagentId: 'sa-1',
+    };
+    const end: EventPayloadMap[typeof EVENT_TOOL_EVENT] = {
+      requestId: 'r1',
+      threadId: 'thread-1',
+      phase: 'end',
+      name: 'grep',
+      ok: true,
+      resultPreview: '2 matches',
+      toolCallId: 'call-1',
+      subagentId: 'sa-1',
+    };
+
+    // Both frames of one call name the same id, which is what pairs them.
+    expect(start.toolCallId).toBe('call-1');
+    expect(end.toolCallId).toBe(start.toolCallId);
+    expect(start.subagentId).toBe('sa-1');
+    expect(end.subagentId).toBe('sa-1');
+
+    // A parent-level call omits the subagent id; the bridge may also send a
+    // null, which the dock store reads as parent-level too.
+    const parent: ToolEventEvent = {
+      requestId: 'r2',
+      threadId: 'thread-1',
+      phase: 'start',
+      name: 'read_file',
+      toolCallId: 'call-2',
+    };
+    expect(parent.subagentId).toBeUndefined();
+    const parentWithNull: EventPayloadMap[typeof EVENT_TOOL_EVENT] = { ...parent, subagentId: null };
+    expect(parentWithNull.subagentId).toBeNull();
+  });
 });
 
 describe('ready and agent_event opt-ins', () => {

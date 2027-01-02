@@ -14,7 +14,6 @@
   import type { ChatMessage } from './state.svelte';
   import { handleCodeCopyClick, renderMarkdown, renderUserMarkdown } from './markdown';
   import { renderMermaidPlaceholders } from './mermaid-render';
-  import { formatToolArgs } from './toolArgs';
   import AttachmentMedia from './AttachmentMedia.svelte';
 
   let {
@@ -38,48 +37,6 @@
       (message.attachments?.length ?? 0) > 1 &&
       (message.attachments ?? []).every((v) => v.kind === 'image'),
   );
-
-  /**
-   * Grouped tool-call bubble: one visually-transparent container holding
-   * every tool call of the message, capped at ~5 visible rows (194px, styles
-   * in `styles.css`). Extra rows scroll inside the container, never the chat
-   * layout. The internal sticky-bottom follow mirrors the chat semantics:
-   * the newest row is followed by default, scrolling up inside the bubble
-   * pauses the follow, scrolling back to the bottom resumes it.
-   */
-  let toolScroll: HTMLDivElement | null = $state(null);
-  /** True while the view follows the newest row; false once the user scrolls up inside. */
-  let toolPinned = $state(true);
-
-  /** Distance from the bubble's bottom (px) that still counts as "following". */
-  const TOOL_NEAR_BOTTOM = 8;
-
-  // The reader's position inside the bubble decides whether arriving rows are
-  // allowed to move it. No initial probe: a fresh group starts pinned, and
-  // the follow effect's first scroll lands it on the newest row.
-  $effect(() => {
-    const el = toolScroll;
-    if (!el) return;
-    const onScroll = (): void => {
-      toolPinned = el.scrollHeight - el.scrollTop - el.clientHeight <= TOOL_NEAR_BOTTOM;
-    };
-    el.addEventListener('scroll', onScroll, { passive: true });
-    return () => el.removeEventListener('scroll', onScroll);
-  });
-
-  // Follow the newest row while pinned. A `tool_event` start appends a row and
-  // an `end` fills its outcome; both grow (or restyle) the group exactly like
-  // a streaming delta grows the answer, so track them all here.
-  $effect(() => {
-    const calls = message.toolCalls;
-    const last = calls?.[calls.length - 1];
-    void calls?.length;
-    void last?.running;
-    void last?.resultPreview;
-    const el = toolScroll;
-    if (!el || !toolPinned) return;
-    el.scrollTop = el.scrollHeight;
-  });
 
   function writeClipboard(text: string): void {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
@@ -131,10 +88,10 @@
     {/if}
   </div>
 
-  <!-- Thoughts and tool-call blocks sit outside the sanitised markdown island
-       (and outside `.md`, whose `details` rule would restyle them): model
-       reasoning first, then the turn's tool calls in arrival order, then the
-       answer text. -->
+  <!-- The thoughts block sits outside the sanitised markdown island (and
+       outside `.md`, whose `details` rule would restyle it): model reasoning
+       first, then the answer text. Tool calls never render in a bubble: they
+       live in the bottom dock. -->
   {#if message.role === 'assistant' && message.thoughts}
     <details class="thoughts" data-testid="msg-thoughts">
       <summary>
@@ -144,31 +101,6 @@
       </summary>
       <div class="thoughts-body">{message.thoughts}</div>
     </details>
-  {/if}
-
-  {#if message.role === 'assistant' && (message.toolCalls?.length ?? 0) > 0}
-    <div class="tool-group" data-testid="tool-group">
-      <div class="tool-group-scroll" data-testid="tool-group-scroll" bind:this={toolScroll}>
-        {#each message.toolCalls ?? [] as call (call.id)}
-          <details class="tool-call" data-testid="tool-call">
-            <summary>
-              <span class="chev" aria-hidden="true"><svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M2.5 1.5l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-              <span class="tool-name">{call.name}</span>
-              <span class="tool-args">{formatToolArgs(call.args)}</span>
-              <span
-                class="dot {call.running ? 'dot-run' : call.ok === false ? 'dot-err' : 'dot-ok'}"
-                style="margin-left:auto"
-                title={call.running ? 'running' : call.ok === false ? 'failed' : 'ok'}
-                data-testid="tool-dot"
-              ></span>
-            </summary>
-            {#if call.resultPreview}
-              <div class="tool-out" data-testid="tool-out">{call.resultPreview}</div>
-            {/if}
-          </details>
-        {/each}
-      </div>
-    </div>
   {/if}
 
   <div class="bubble md" bind:this={bubble}>

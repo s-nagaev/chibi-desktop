@@ -17,6 +17,7 @@
 //! owns them, and their results reach the frontend as `backend://*` events.
 
 mod attachments;
+mod backend_update;
 mod core;
 mod external;
 mod poster;
@@ -33,6 +34,7 @@ pub use attachments::{
     attachment_asset_uri, backend_attachment_root, download_attachment, get_attachments,
     pick_save_path, pick_upload_files, resolve_attachment_filename,
 };
+pub use backend_update::check_backend_update;
 pub use core::{
     backend_settings_check_conflict, backend_settings_read, backend_settings_reload,
     backend_settings_save, cancel_request, get_app_settings, get_backend_info,
@@ -59,8 +61,9 @@ pub use voice::{
     voice_transcribe,
 };
 pub use wire::{
-    BackendInfo, ConflictReport, DownloadedAttachment, FileMetaWire, ForkThreadAck, KeyValueWire,
-    SendRequestAck, SettingsEdit, SettingsSaveRequest, SettingsSnapshot, ViewFileRead,
+    BackendInfo, BackendUpdateWire, ConflictReport, DownloadedAttachment, FileMetaWire,
+    ForkThreadAck, KeyValueWire, SendRequestAck, SettingsEdit, SettingsSaveRequest,
+    SettingsSnapshot, ViewFileRead,
 };
 
 // The `#[tauri::command]` macro emits a pair of helper items (`__cmd__*` and
@@ -68,6 +71,7 @@ pub use wire::{
 // `lib.rs` names them as `commands::__cmd__*`, so every submodule's helpers are
 // re-exported here as well.
 pub(crate) use attachments::*;
+pub(crate) use backend_update::*;
 pub(crate) use core::*;
 pub(crate) use external::*;
 pub(crate) use poster::*;
@@ -78,7 +82,13 @@ pub(crate) use voice::*;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use chibi_client::backend_install::{
+    PACKAGE, PipxVenv, ProbeExec, SysProbe, classify_backend_source, pipx_venv, spec_origin,
+    venv_binary, venv_dir_for,
+};
 use chibi_client::backend_settings::{
     self, FileMeta, SettingsDoc, SettingsError, ValueState, registry_get, validate_value,
 };
@@ -103,8 +113,9 @@ use view::{allow_view_path, canonical_allowed_path, read_canonical_view_file};
 /// command by Tauri.
 pub struct AppState {
     /// The connection bridge (design-doc section 3): the only layer that
-    /// touches the backend process.
-    pub bridge: Bridge,
+    /// touches the backend process. Shared with the installer manager, whose
+    /// successful installs end in a backend reconnect.
+    pub bridge: Arc<Bridge>,
     /// Desktop data root: app settings, thread snapshots and the persisted
     /// backend path all live under it (`CHIBI_DESKTOP_HOME` override honored).
     pub data_dir: PathBuf,
@@ -256,9 +267,47 @@ const DESKTOP_GENERATION_DEFAULTS: [(&str, &str); 3] = [
 const PINNED_KEY: &str = "MAX_CONVERSATION_AGE_MINUTES";
 const PINNED_VALUE: &str = "99999";
 
+/// Budget of the origin probe behind `backend_info`: the settings screen waits
+/// on this answer, so a slow or hanging `pipx` degrades to "cannot tell"
+/// instead of holding the call.
+const ORIGIN_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Wire projection of one origin answer (pure, so the four source states are
+/// pinned without touching the host's pipx or its `backend.json`).
+struct OriginFields {
+    spec: Option<String>,
+    spec_origin: String,
+    spec_version: Option<String>,
+    backend_source: String,
+}
+
+/// Project the origin probe onto the wire fields of [`BackendInfo`]:
+/// `venv_spec`, `venv_spec_origin`, `venv_spec_version` and `backend_source`.
+fn origin_fields(
+    resolved_program: Option<&Path>,
+    env_override: bool,
+    app_venv_binary: &Path,
+    venv: Option<&PipxVenv>,
+) -> OriginFields {
+    let spec = venv.map(|v| v.package_or_url.as_str());
+    OriginFields {
+        spec: spec.map(str::to_owned),
+        spec_origin: spec_origin(spec, PACKAGE).id().to_owned(),
+        spec_version: venv.and_then(|v| v.package_version.clone()),
+        backend_source: classify_backend_source(
+            resolved_program,
+            env_override,
+            venv.and_then(|v| v.advertised_binary.as_deref()),
+            app_venv_binary,
+        )
+        .id()
+        .to_owned(),
+    }
+}
+
 impl AppState {
     pub fn new(
-        bridge: Bridge,
+        bridge: Arc<Bridge>,
         data_dir: PathBuf,
         settings_file: PathBuf,
         installs: InstallManager,
@@ -306,8 +355,27 @@ impl AppState {
         Ok(stored)
     }
 
-    /// Effective backend binary resolution, for the settings status row.
-    pub fn backend_info(&self) -> BackendInfo {
+    /// Effective backend binary resolution plus where the running binary and
+    /// the pipx venv come from, for the settings status row.
+    ///
+    /// The origin probe (`pipx list --json`) is time-bounded: a failure or a
+    /// timeout leaves the origin `unknown` ("cannot tell"), never a guess that
+    /// the venv is a registry install.
+    pub async fn backend_info(&self) -> BackendInfo {
+        self.backend_info_within(
+            &SysProbe {
+                timeout: ORIGIN_PROBE_TIMEOUT,
+            },
+            ORIGIN_PROBE_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`AppState::backend_info`] with an injected probe executor and an
+    /// explicit budget (test seams: the origin lands on the wire without
+    /// shelling out to the host's pipx, and a probe that never answers cannot
+    /// hang the call).
+    pub async fn backend_info_within(&self, exec: &dyn ProbeExec, budget: Duration) -> BackendInfo {
         let env_override = std::env::var("CHIBI_BACKEND_BIN")
             .ok()
             .map(|v| v.trim().to_owned())
@@ -318,14 +386,36 @@ impl AppState {
             .map(PathBuf::from)
             .or_else(|| persisted.clone());
         let ready = self.bridge.ready_info();
+        // One pipx read under the budget: no answer at all (failure, timeout,
+        // no `chibi-bot` venv) leaves the origin unknown.
+        let venv = tokio::time::timeout(budget, pipx_venv(exec, PACKAGE))
+            .await
+            .ok()
+            .flatten();
+        let fields = origin_fields(
+            resolved.as_deref(),
+            env_override.is_some(),
+            &self.app_venv_binary(),
+            venv.as_ref(),
+        );
         BackendInfo {
             env_override,
             persisted_path: persisted.map(|p| p.display().to_string()),
             resolved_program: resolved.map(|p| p.display().to_string()),
+            venv_spec: fields.spec,
+            venv_spec_origin: fields.spec_origin,
+            venv_spec_version: fields.spec_version,
+            backend_source: fields.backend_source,
             mock: self.bridge.is_mock(),
             protocol_version: ready.as_ref().map(|r| r.protocol_version),
             server_version: ready.and_then(|r| r.server_version),
         }
+    }
+
+    /// Console script of the app-owned venv rung:
+    /// `<data_root>/venv/bin/chibi`.
+    fn app_venv_binary(&self) -> PathBuf {
+        venv_binary(&venv_dir_for(&self.data_dir))
     }
 
     // -- backend dotenv settings (section 6.2) ------------------------------

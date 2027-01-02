@@ -10,14 +10,19 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::{
-    Facts, InstallHandle, InstallOutcome, LogTail, PythonInfo, Rung, SysProbe,
+    Facts, InstallHandle, InstallMode, InstallOutcome, LogTail, Rung, SysProbe,
     resolve_installed_binary, rung_commands, verify_binary,
 };
 
-/// Spawn the installer for a rung as a detached task that streams output
-/// into the shared log tail and reports one final outcome. Children are
-/// always piped, never inheriting the app's stdio.
-pub fn spawn_install(facts: &Facts, rung: Rung, venv_dir: PathBuf) -> InstallHandle {
+/// Spawn the installer for a rung in the given mode as a detached task that
+/// streams output into the shared log tail and reports one final outcome.
+/// Children are always piped, never inheriting the app's stdio.
+pub fn spawn_install(
+    facts: &Facts,
+    rung: Rung,
+    mode: InstallMode,
+    venv_dir: PathBuf,
+) -> InstallHandle {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let log = Arc::new(Mutex::new(LogTail::new(400)));
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -42,7 +47,7 @@ pub fn spawn_install(facts: &Facts, rung: Rung, venv_dir: PathBuf) -> InstallHan
         let outcome = run_rung(
             &exec,
             rung,
-            owned_facts.python.as_ref().expect("python present"),
+            mode,
             &venv_dir,
             &owned_facts,
             log_task,
@@ -62,13 +67,24 @@ pub fn spawn_install(facts: &Facts, rung: Rung, venv_dir: PathBuf) -> InstallHan
 async fn run_rung(
     exec: &SysProbe,
     rung: Rung,
-    python: &PythonInfo,
+    mode: InstallMode,
     venv_dir: &Path,
     facts: &Facts,
     log: Arc<Mutex<LogTail>>,
     cancel: Arc<AtomicBool>,
 ) -> InstallOutcome {
-    let commands = rung_commands(rung, python, venv_dir);
+    if mode != InstallMode::Install && rung != Rung::Pipx {
+        return InstallOutcome::Failed {
+            rung,
+            reason: format!("mode '{}' is only supported for the pipx rung", mode.id()),
+            code: None,
+        };
+    }
+    let python = facts
+        .python
+        .as_ref()
+        .expect("spawn_install requires a probed python");
+    let commands = rung_commands(rung, mode, python, venv_dir);
     for cmd in &commands {
         if cancel.load(Ordering::SeqCst) {
             return InstallOutcome::Cancelled;

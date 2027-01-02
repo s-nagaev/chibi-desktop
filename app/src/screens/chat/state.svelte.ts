@@ -1,17 +1,16 @@
 /**
- * Chat state machine (lane 6): turns, streaming, terminal states, subagent
- * panel data, lost-request marking and thread persistence, all driven by the
- * transport event stream (design-doc §3.1/§9.2, §8.1). No process or Tauri
- * API access here; everything arrives as `backend://*` events and leaves as
- * commands over the `ChibiTransport` interface.
+ * Chat state machine (lane 6): turns, streaming, terminal states, dock data,
+ * lost-request marking and thread persistence, all driven by the transport
+ * event stream (design-doc §3.1/§9.2, §8.1). No process or Tauri API access
+ * here; everything arrives as `backend://*` events and leaves as commands over
+ * the `ChibiTransport` interface.
  *
  * This class is the coordinator: it owns the whole state graph (every `$state`
  * field and every correlation map), the pane ownership protocol and the
  * transport wiring. The bookkeeping work lives in five stateless
  * collaborators that reach the state through the `ChatStateHost` reference:
- * `TurnRegistry`, `SubagentRegistry`, `AttachmentRegistry`, `ChatEventRouter`
- * and `ChatApi`. Every public method name stays on this class as a thin
- * delegator.
+ * `TurnRegistry`, `DockRegistry`, `AttachmentRegistry`, `ChatEventRouter` and
+ * `ChatApi`. Every public method name stays on this class as a thin delegator.
  */
 import { transport } from '../../transport';
 import { threads } from '../../stores/threads.svelte';
@@ -37,11 +36,13 @@ import type {
   ReadyInfo,
   RequestAttachmentSpec,
   StoredAttachment,
+  StoredDock,
   StoredMessage,
   ToolEventEvent,
   UsageWire,
 } from '../../transport/types';
 import { attachmentViewFromStored, type AttachmentView } from './media';
+import { fromStoredError } from './messageError';
 import {
   clearHiddenMessageIds,
   hideMessageId,
@@ -51,24 +52,37 @@ import {
 import { claimThread, isOwnedByOther, releaseOwner } from './paneOwnership';
 import { AttachmentRegistry } from './state.attachments';
 import { ChatApi } from './state.api';
+import { fromStoredDock, toStoredDock } from './state.dockPersist';
+import { DockRegistry } from './state.docks';
 import { ChatEventRouter } from './state.events';
 import type { ChatStateHost } from './state.host';
 import { newId } from './state.ids';
 import { mergeStash } from './state.stash';
-import { SubagentRegistry } from './state.subagents';
 import { TurnRegistry } from './state.turns';
-import { freshSubagentPanel } from './state.types';
+import { EMPTY_DOCK } from './state.types';
 import type {
+  ChatDockState,
   ChatMessage,
+  DockOutcome,
   LiveTurn,
+  ParkedDelegation,
   PendingEntry,
-  SubagentPanelState,
   SubagentRow,
   SubagentSummary,
 } from './state.types';
 
-export type { ChatMessage, SubagentRow, SubagentSummary, ToolCall } from './state.types';
+export type {
+  ChatDockState,
+  ChatMessage,
+  DockRowState,
+  DockSubRow,
+  DockToolRow,
+  SubagentRow,
+  SubagentSummary,
+  ToolCall,
+} from './state.types';
 export { mergeStash } from './state.stash';
+export { DOCK_TTL_MS } from './state.docks';
 
 export class ChatState implements ChatStateHost {
   threadId = $state('');
@@ -126,16 +140,27 @@ export class ChatState implements ChatStateHost {
 
   // Subagent panel (§8.1: only honest agent_event states). The panel is
   // gated on `capabilities.subagents` (the bridge's opt-in, surfaced through
-  // the ready info): when the gate is off the listener is never attached and
-  // the rows stay empty, so the feature is fully inert.
+  // the ready info): when the gate is off the listener is never attached, so
+  // the feature is fully inert.
   subagentsEnabled = $state(false);
+
   /**
-   * The open thread's panel record (see `SubagentPanelState`). Turn-scoped:
-   * a switch away stashes it in `liveSubagentPanels` while the activity is
-   * still live, and `adoptThread` restores the stash on the way back, so
-   * in-flight rows survive chat switches exactly like the retained live turn.
+   * The per-chat dock store: one record per thread id holding the main-agent
+   * tool rows and the subagent rows with their nested calls (see
+   * `DockRegistry`). Keyed by the local thread uuid and created on demand for
+   * any thread, open or not, so background frames land in the chat they belong
+   * to and a thread switch never touches a record. A plain object rather than
+   * a `Map`: the rows inside have to stay deeply reactive.
    */
-  subagentPanel = $state<SubagentPanelState>(freshSubagentPanel());
+  docks = $state<Record<string, ChatDockState>>({});
+  /** Parked `delegate_task` starts per thread id, keyed by the call id. */
+  parkedDelegations = new Map<string, Map<string, ParkedDelegation>>();
+  /**
+   * Outcome of every request whose terminal frame was processed, so a `start`
+   * reordered behind it cannot stay running forever (D5). Requests are uuid
+   * strings, so no thread key is needed; bounded FIFO, oldest dropped.
+   */
+  turnOutcomes = new Map<string, DockOutcome>();
 
   // Tool-call visibility (§8.2): gated on `capabilities.toolEvents` exactly
   // like the subagent panel, so a backend that never emits `tool_event` keeps
@@ -149,8 +174,6 @@ export class ChatState implements ChatStateHost {
    * frames it would reject and never reaches the UI through one.
    */
   mediaEnabled = $state(false);
-  /** Monotonic key source for tool-call list entries. */
-  toolCallSeq = 0;
 
   // Lost requests (§9.2): marked on `disconnected`, re-submit as offer only.
   lostCount = $state(0);
@@ -191,17 +214,6 @@ export class ChatState implements ChatStateHost {
    * sidebar reads is `backgroundStreaming`.
    */
   liveTurns = new Map<string, LiveTurn>();
-  /**
-   * Subagent panel records stashed by `retainLiveTurn`, keyed by thread id:
-   * a background thread's rows keep receiving `agent_event` and delegation
-   * frames (routed through `resolveSubagentPanel`) and are restored by
-   * `adoptThread` when the thread reopens. `maybeDropBackgroundPanel`
-   * retires a stash once nothing about it is live anymore; finished rows of
-   * a settled turn come from the thread history instead. Reactive: the
-   * sidebar's `workingStatus` reads the stashes to keep a "working" ring on
-   * a thread whose only activity is still-running background subagents.
-   */
-  liveSubagentPanels = $state(new Map<string, SubagentPanelState>());
   /**
    * Reactive projection of `liveTurns` for the sidebar's working ring: the
    * ids of background threads whose retained turn still streams. An array
@@ -251,12 +263,12 @@ export class ChatState implements ChatStateHost {
   onThreadChange: ((threadId: string) => void) | null = null;
 
   /**
-   * The three bookkeeping collaborators. They hold no state of their own:
-   * they reach this instance's `$state` fields through the `ChatStateHost`
+   * The five bookkeeping collaborators. They hold no state of their own: they
+   * reach this instance's `$state` fields through the `ChatStateHost`
    * contract, so reactivity is the coordinator's, unchanged.
    */
   readonly turns: TurnRegistry;
-  readonly subagents: SubagentRegistry;
+  readonly dockRegistry: DockRegistry;
   readonly attachments: AttachmentRegistry;
   readonly events: ChatEventRouter;
   readonly api: ChatApi;
@@ -264,7 +276,7 @@ export class ChatState implements ChatStateHost {
   constructor(private readonly client: ChibiTransport = transport, ownerId: string | null = null) {
     this.ownerId = ownerId;
     this.turns = new TurnRegistry(this, client);
-    this.subagents = new SubagentRegistry(this);
+    this.dockRegistry = new DockRegistry(this);
     this.attachments = new AttachmentRegistry(this, client);
     this.events = new ChatEventRouter(this);
     this.api = new ChatApi(this, client);
@@ -394,38 +406,73 @@ export class ChatState implements ChatStateHost {
     return this.orphanDeltas.size;
   }
 
-  /** The open thread's panel rows (read-only view for components and tests). */
-  get subagentRows(): SubagentRow[] {
-    return this.subagentPanel.rows;
-  }
-
-  get subagentSummary(): SubagentSummary {
-    const running = this.subagentPanel.rows.filter((r) => r.state === 'running').length;
-    return {
-      running,
-      // Counters, not row filters: the bounded list may evict finished rows,
-      // and the counts must still be honest afterwards.
-      done: this.subagentPanel.done,
-      error: this.subagentPanel.error,
-    };
+  /** The open thread's dock record (the read surface of the dock UI). */
+  get dock(): ChatDockState {
+    return this.docks[this.threadId] ?? EMPTY_DOCK;
   }
 
   /**
-   * The tool call currently running in the newest in-flight turn, for the
-   * activity line: the latest still-open entry of the last streaming
-   * assistant message, or null when no tool is open (the line then falls back
-   * to the honest status/subagent text). Honest by construction: it only
-   * reports `tool_event` data, never an invented name.
+   * The dock record of any thread id, created on demand (sidebar and tests).
+   * A thread without frames gets an empty record, so every reader can treat
+   * the record as always present.
+   */
+  dockFor(threadId: string): ChatDockState {
+    return this.dockRegistry.dockFor(threadId);
+  }
+
+  /**
+   * Projection of the open thread's dock subagent rows for the tests that
+   * predate the docks (the dock rows in `chat.dock.subs` are the source of
+   * truth; the dock components read the store directly).
+   */
+  get subagentRows(): SubagentRow[] {
+    // A stale row is skipped: this projection has no stale rendering (its
+    // spinner and live timer would lie about a restored, dead row).
+    const rows: SubagentRow[] = [];
+    for (const row of this.dock.subs) {
+      if (row.state === 'stale') continue;
+      rows.push({
+        id: row.id,
+        name: row.name,
+        model: row.model,
+        state: row.state,
+        error: row.error,
+        startedAt: row.startedAt,
+      });
+    }
+    return rows;
+  }
+
+  /**
+   * Derived counts of the open thread's dock subagent rows, read by the
+   * activity line. A stale row is counted in none of them: this projection has
+   * no stale state and would otherwise report it as an error.
+   */
+  get subagentSummary(): SubagentSummary {
+    const rows = this.dock.subs;
+    let running = 0;
+    let done = 0;
+    let error = 0;
+    for (const row of rows) {
+      if (row.state === 'running') running += 1;
+      else if (row.state === 'done') done += 1;
+      else if (row.state === 'error') error += 1;
+    }
+    return { running, done, error };
+  }
+
+  /**
+   * The tool call currently running in the open thread's dock (the newest
+   * running main-level row), for the activity line. Subagent-internal calls
+   * live in their subagent row and never become the activity tool; no tool
+   * running means null (the line then falls back to the honest status or
+   * subagent text).
    */
   get activeTool(): { name: string; args?: unknown } | null {
-    for (let i = this.messages.length - 1; i >= 0; i--) {
-      const message = this.messages[i];
-      if (!message.streaming) continue;
-      const calls = message.toolCalls ?? [];
-      for (let j = calls.length - 1; j >= 0; j--) {
-        if (calls[j].running) return { name: calls[j].name, args: calls[j].args };
-      }
-      return null;
+    const rows = this.docks[this.threadId]?.tools;
+    if (rows === undefined) return null;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].state === 'running') return { name: rows[i].name, args: rows[i].args };
     }
     return null;
   }
@@ -530,6 +577,7 @@ export class ChatState implements ChatStateHost {
       streaming: false,
       lost: false,
       thoughts: m.thoughts ?? undefined,
+      error: fromStoredError(m.error),
       attachments: m.attachments?.length
         ? m.attachments.map(attachmentViewFromStored)
         : undefined,
@@ -594,6 +642,31 @@ export class ChatState implements ChatStateHost {
           contextWindow: storedUsage.contextWindow ?? undefined,
         }
       : null;
+    // The chat's tool-call and subagent rows survive a restart as the `dock`
+    // field of the stored thread. Hydrate only a thread this pane has no
+    // record for: a record this session made is the fresher copy of the same
+    // rows, and reading the snapshot into it would turn a live turn's rows
+    // stale on a switch-back and could duplicate rows already in memory.
+    if (this.docks[stored.id] === undefined) {
+      const liveRequestIds = new Set(
+        [...this.pending.values()]
+          .filter((entry) => entry.threadId === stored.id)
+          .map((entry) => entry.requestId),
+      );
+      // `updatedAt` is the moment the snapshot was written, i.e. the last
+      // moment a persisted running row was known to be running; without it
+      // the row gets a full countdown from now. Known imprecision: a
+      // background `appendUserMessage` bumps `updatedAt` without rewriting
+      // the dock, so a stale row of that thread can gain up to one countdown
+      // of remaining life.
+      const snapshotAt =
+        typeof stored.updatedAt === 'number' && stored.updatedAt > 0 ? stored.updatedAt : null;
+      const hydrated = fromStoredDock(stored.dock, { now: Date.now(), snapshotAt, liveRequestIds });
+      // A row still marked running whose request is not live comes back
+      // stale (D4); `message.toolCalls` is left exactly as stored, because
+      // the request-to-message correlation is session state.
+      if (hydrated !== null) this.docks[stored.id] = hydrated;
+    }
     this.turns.adoptThread();
     this.syncOwnershipClaim();
     // A restored background message may have completed after the last
@@ -690,6 +763,10 @@ export class ChatState implements ChatStateHost {
           ...stored,
           messages: mergeStash(snapshot, finishedStored),
           updatedAt: Date.now(),
+          // The spread keeps the old stored dock, so the in-memory record of
+          // this thread is overlaid: a background turn's rows reach the
+          // snapshot instead of staying only in memory.
+          dock: this.dockSnapshotFor(threadId, stored.dock),
         });
         // A re-switch replaced the stash with a fresh record: leave that one.
         // A still-pending request of the thread keeps the stash too: its
@@ -815,6 +892,29 @@ export class ChatState implements ChatStateHost {
   /** Apply one `tool_event` to a message (host service). */
   applyToolEvent(message: ChatMessage, event: ToolEventEvent): void {
     this.events.applyToolEvent(message, event);
+  }
+
+  /**
+   * Remove every terminal dock row whose countdown ran out (`expiresAt <=
+   * now`) from every chat record; a removed subagent row takes its nested
+   * calls with it. Deterministic in `now` so the dock UI's tick owns the
+   * clock, and no row array is rebuilt when nothing is due.
+   */
+  expireDockRows(now: number = Date.now()): void {
+    this.dockRegistry.expire(now);
+  }
+
+  /**
+   * The dock snapshot to write for one thread id: the in-memory record when
+   * this pane has one (it is the truth for that chat, including rows that
+   * expired since the last save), otherwise `fallback` unchanged (a thread
+   * this pane never touched, for example one owned by another pane, keeps
+   * whatever the snapshot already holds).
+   */
+  dockSnapshotFor(threadId: string, fallback?: StoredDock | null): StoredDock | null {
+    const record = this.docks[threadId];
+    if (record === undefined) return fallback ?? null;
+    return toStoredDock(record);
   }
 
 }

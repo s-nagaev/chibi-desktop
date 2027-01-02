@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chibi_client::backend_install::{
-    Facts, InstallOutcome, ProbeExec, Rung, SysProbe, TargetOs, applicable_rungs, discover,
-    first_applicable_rung, spawn_install,
+    Facts, InstallMode, InstallOutcome, PipxEditable, ProbeExec, Rung, SysProbe, TargetOs,
+    applicable_rungs, discover, first_applicable_rung, pipx_editable, spawn_install,
 };
 use serde::Serialize;
 use tokio::task::JoinHandle;
@@ -51,6 +51,14 @@ pub mod status {
     /// The user cancelled.
     pub const CANCELLED: &str = "cancelled";
 }
+
+/// Refusal raised by `install_start` with mode `upgrade` when the existing
+/// pipx venv of `chibi-bot` is an editable install (a local checkout linked
+/// via a `.pth` file). `pipx upgrade` would rebuild that venv from the
+/// recorded local path without `--editable`, silently replacing the live
+/// checkout with a frozen build of it, so the desktop refuses and points at
+/// the explicit `reinstall` mode instead.
+pub const EDITABLE_UPGRADE_MESSAGE: &str = "chibi-bot is an editable pipx install (a local checkout linked into the venv); `pipx upgrade` would replace it with a frozen build of that path. Use reinstall (pipx install --force chibi-bot) instead.";
 
 /// How often the running installer's log window is polled for changes.
 const LOG_POLL: Duration = Duration::from_millis(250);
@@ -143,10 +151,26 @@ pub fn plan_from_facts(facts: &Facts) -> InstallPlan {
     }
 }
 
-/// One install attempt in flight.
+/// Wire payload of the `starting` phase (pure, so the mode field is pinned by
+/// tests without spawning an installer).
+fn starting_payload(rung: Rung, mode: InstallMode) -> serde_json::Value {
+    serde_json::json!({
+        "phase": phase::STARTING,
+        "rung": rung_id(rung),
+        "mode": mode.id(),
+        "label": rung.label(),
+    })
+}
+
+/// One install attempt in flight. The mode of the attempt travels inside the
+/// watcher task (it shapes the progress events); only the rung is queried
+/// while the attempt runs.
 struct Running {
     rung: Rung,
     cancel: Arc<AtomicBool>,
+    /// The task that streams the attempt and owns its terminal event. Once it
+    /// returned (`JoinHandle::is_finished`), the attempt is over and the record
+    /// no longer holds the manager.
     watcher: JoinHandle<()>,
 }
 
@@ -159,6 +183,11 @@ pub struct InstallManager {
     /// a row.
     facts: Option<Facts>,
     running: Option<Running>,
+    /// The bridge, when the manager should restart the backend after a
+    /// successful install (reconnect path: graceful teardown, fresh spawn of
+    /// the re-resolved binary, new handshake). `None` keeps the installer
+    /// standalone (tests, non-shell embedders).
+    restart: Option<Arc<crate::bridge::Bridge>>,
 }
 
 impl InstallManager {
@@ -167,6 +196,20 @@ impl InstallManager {
             sink,
             facts: None,
             running: None,
+            restart: None,
+        }
+    }
+
+    /// Like [`InstallManager::new`], plus a backend restart after a successful
+    /// install: the freshly persisted binary is picked up by a reconnect
+    /// (teardown + fresh spawn + handshake), so the next `BackendInfo` and
+    /// `ready` frame report the new version.
+    pub fn with_bridge(sink: Arc<dyn EventSink>, bridge: Arc<crate::bridge::Bridge>) -> Self {
+        Self {
+            sink,
+            facts: None,
+            running: None,
+            restart: Some(bridge),
         }
     }
 
@@ -192,19 +235,45 @@ impl InstallManager {
         plan
     }
 
-    /// Current install attempt log window, when one is running: lets a
-    /// late-loading settings screen paint without waiting for the next tick.
+    /// Whether an install attempt is in flight: lets a late-loading settings
+    /// screen paint without waiting for the next tick. An attempt whose watcher
+    /// already emitted its terminal event no longer counts as running.
     pub fn is_running(&self) -> bool {
-        self.running.is_some()
+        self.attempt_in_flight().is_some()
     }
 
-    /// Start an install attempt. `rung` defaults to the recommended rung of the
-    /// last probe (or of a fresh probe when none ran yet). Returns the chosen
-    /// rung id; the outcome arrives as `backend://install_progress` events.
-    pub async fn start(&mut self, rung: Option<Rung>) -> Result<String, String> {
-        if self.running.is_some() {
+    /// The attempt in flight, when any: the record of an attempt whose watcher
+    /// returned is spent and never reported.
+    fn attempt_in_flight(&self) -> Option<&Running> {
+        self.running
+            .as_ref()
+            .filter(|running| !running.watcher.is_finished())
+    }
+
+    /// Start an install attempt in the given mode. `rung` defaults to the
+    /// recommended rung of the last probe (or of a fresh probe when none ran
+    /// yet). Returns the chosen rung id; the outcome arrives as
+    /// `backend://install_progress` events. Non-install modes are restricted
+    /// to the pipx rung, and `upgrade` refuses an editable pipx venv.
+    pub async fn start(&mut self, rung: Option<Rung>, mode: InstallMode) -> Result<String, String> {
+        self.start_with(&SysProbe::default(), rung, mode).await
+    }
+
+    /// [`InstallManager::start`] with an injected probe executor (test seam:
+    /// the editable-venv check runs without touching the host's real pipx).
+    pub async fn start_with(
+        &mut self,
+        exec: &dyn ProbeExec,
+        rung: Option<Rung>,
+        mode: InstallMode,
+    ) -> Result<String, String> {
+        if self.attempt_in_flight().is_some() {
             return Err("an install is already running".to_owned());
         }
+        // The record left by an attempt whose watcher already emitted its
+        // terminal event is spent: drop it so it never blocks the next start
+        // (the settings screen starts a new attempt without calling cancel).
+        self.running = None;
         let rung = match rung {
             Some(rung) => rung,
             None => {
@@ -218,6 +287,19 @@ impl InstallManager {
                 })?
             }
         };
+        if mode != InstallMode::Install && rung != Rung::Pipx {
+            return Err(format!(
+                "mode '{}' is only supported for the pipx rung",
+                mode.id()
+            ));
+        }
+        if mode == InstallMode::Upgrade
+            && rung == Rung::Pipx
+            && pipx_editable(exec, chibi_client::backend_install::PACKAGE).await
+                == PipxEditable::Yes
+        {
+            return Err(EDITABLE_UPGRADE_MESSAGE.to_owned());
+        }
         if rung == Rung::BreakSystemPackages {
             // The last-resort rung rewrites system packages: it is only ever
             // reached by an explicit user choice in the wizard, never by the
@@ -234,21 +316,17 @@ impl InstallManager {
         }
 
         let id = rung_id(rung).to_owned();
-        self.sink.emit(
-            EVENT_INSTALL_PROGRESS,
-            serde_json::json!({
-                "phase": phase::STARTING,
-                "rung": id,
-                "label": rung.label(),
-            }),
-        );
+        self.sink
+            .emit(EVENT_INSTALL_PROGRESS, starting_payload(rung, mode));
 
         let venv_dir = chibi_client::backend_install::venv_dir_for(&install_root());
-        let mut handle = spawn_install(&facts, rung, venv_dir);
+        let mut handle = spawn_install(&facts, rung, mode, venv_dir);
         let cancel = Arc::clone(&handle.cancel_flag);
         let log = Arc::clone(&handle.log);
         let sink = Arc::clone(&self.sink);
         let watcher_rung = id.clone();
+        let watcher_mode = mode.id();
+        let restart = self.restart.clone();
         let watcher = tokio::spawn(async move {
             let mut last_window: Vec<String> = Vec::new();
             let mut ticker = tokio::time::interval(LOG_POLL);
@@ -263,6 +341,7 @@ impl InstallManager {
                                 serde_json::json!({
                                     "phase": phase::RUNNING,
                                     "rung": watcher_rung,
+                                    "mode": watcher_mode,
                                     "tail": window,
                                 }),
                             );
@@ -275,11 +354,31 @@ impl InstallManager {
                                 // Persist the verified binary (section 5.4): the
                                 // next launch resolves it without the wizard.
                                 chibi_client::backend_store::save_backend_path(&binary);
+                                // Restart the backend so the freshly (re)installed
+                                // binary is spawned and the next handshake reports
+                                // the new version. Best effort: a failed restart
+                                // surfaces through `backend://connection`, never
+                                // as a failed install.
+                                let restarted = match &restart {
+                                    Some(bridge) if !bridge.is_mock() => {
+                                        match bridge.reconnect().await {
+                                            Ok(()) => true,
+                                            Err(e) => {
+                                                chibi_client::diag::append_client_event(
+                                                    format!("install: backend restart failed: {e}"),
+                                                );
+                                                false
+                                            }
+                                        }
+                                    }
+                                    _ => false,
+                                };
                                 (
                                     status::INSTALLED,
                                     serde_json::json!({
                                         "binary": binary.display().to_string(),
                                         "binDir": bin_dir.display().to_string(),
+                                        "restarted": restarted,
                                     }),
                                 )
                             }
@@ -302,6 +401,7 @@ impl InstallManager {
                             crate::bridge::no_nulls(serde_json::json!({
                                 "phase": phase::FINISHED,
                                 "rung": watcher_rung,
+                                "mode": watcher_mode,
                                 "status": status,
                                 "tail": tail,
                                 "detail": extra,
@@ -340,7 +440,7 @@ impl InstallManager {
 
     /// The rung of the attempt in flight, when any.
     pub fn running_rung(&self) -> Option<Rung> {
-        self.running.as_ref().map(|r| r.rung)
+        self.attempt_in_flight().map(|r| r.rung)
     }
 
     /// Stop the watcher of a finished attempt (called from the finished event's
@@ -377,6 +477,8 @@ mod tests {
         pipx_ok: bool,
         pipx_bin_dir: Option<String>,
         externally_managed: bool,
+        /// Whether the answered `pipx list --json` marks chibi-bot editable.
+        editable: bool,
     }
 
     impl RuleProbe {
@@ -385,6 +487,30 @@ mod tests {
                 python_version: "3.12.1".to_owned(),
                 pipx_ok: true,
                 pipx_bin_dir: Some("/home/dev/.local/bin".to_owned()),
+                externally_managed: false,
+                editable: false,
+            }
+        }
+
+        /// Like [`RuleProbe::found`], with pipx reporting an editable
+        /// chibi-bot venv (a local checkout linked via `--editable`).
+        fn editable() -> Self {
+            Self {
+                editable: true,
+                ..Self::found()
+            }
+        }
+
+        /// Facts shaped like the ones [`RuleProbe::found`] discovers.
+        fn found_facts() -> Facts {
+            Facts {
+                python: Some(chibi_client::backend_install::PythonInfo {
+                    program: "/usr/bin/python3".to_owned(),
+                    prefix_args: Vec::new(),
+                    version: "3.12.1".to_owned(),
+                }),
+                pipx_ok: true,
+                pipx_bin_dir: Some(PathBuf::from("/home/dev/.local/bin")),
                 externally_managed: false,
             }
         }
@@ -418,6 +544,18 @@ mod tests {
                 self.pipx_bin_dir.as_ref().map(|dir| ProbeOutput {
                     success: true,
                     stdout: format!("{dir}\n"),
+                })
+            } else if name == "pipx" && args == ["list", "--json"] {
+                Some(ProbeOutput {
+                    success: true,
+                    stdout: format!(
+                        r#"{{"pipx_spec_version":"1.6","venvs":{{"chibi-bot":{{"metadata":{{"main_package":{{"package":"chibi-bot","pip_args":{}}}}}}}}}}}"#,
+                        if self.editable {
+                            r#"["--force-reinstall","--editable"]"#
+                        } else {
+                            "[]"
+                        }
+                    ),
                 })
             } else {
                 None
@@ -522,7 +660,10 @@ mod tests {
         let sink = crate::bridge::RecordingSink::new();
         let mut manager = InstallManager::new(Arc::new(sink));
         manager.facts = Some(Facts::default());
-        let err = manager.start(Some(Rung::Pipx)).await.unwrap_err();
+        let err = manager
+            .start(Some(Rung::Pipx), InstallMode::Install)
+            .await
+            .unwrap_err();
         assert!(err.contains("no probed python"), "got: {err}");
         assert!(!manager.is_running());
     }
@@ -532,17 +673,52 @@ mod tests {
         let sink = crate::bridge::RecordingSink::new();
         let mut manager = InstallManager::new(Arc::new(sink));
         // A fake "running" marker: no child is spawned, only the guard is
-        // exercised.
+        // exercised. Its watcher never returns, so the attempt stays in flight.
         manager.running = Some(Running {
             rung: Rung::Pipx,
             cancel: Arc::new(AtomicBool::new(false)),
-            watcher: tokio::spawn(async {}),
+            watcher: tokio::spawn(std::future::pending()),
         });
-        let err = manager.start(Some(Rung::Venv)).await.unwrap_err();
+        let err = manager
+            .start(Some(Rung::Venv), InstallMode::Install)
+            .await
+            .unwrap_err();
         assert!(err.contains("already running"), "got: {err}");
         assert_eq!(manager.running_rung(), Some(Rung::Pipx));
         manager.shutdown();
         assert!(!manager.is_running());
+    }
+
+    #[tokio::test]
+    async fn a_finished_attempt_releases_the_guard_for_the_next_start() {
+        let sink = crate::bridge::RecordingSink::new();
+        let mut manager = InstallManager::new(Arc::new(sink));
+        // Facts without a python interpreter: a start that passes the guard
+        // stops at the python precondition, so the guard verdict is readable
+        // from the error and no installer is spawned.
+        manager.facts = Some(Facts::default());
+        // A watcher that already returned: it emitted its terminal event, so
+        // the attempt is spent.
+        let mut watcher = tokio::spawn(async {});
+        let _ = (&mut watcher).await;
+        manager.running = Some(Running {
+            rung: Rung::Pipx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            watcher,
+        });
+        assert!(
+            !manager.is_running(),
+            "an attempt that emitted its terminal event is over"
+        );
+        assert_eq!(manager.running_rung(), None, "no rung reads as in flight");
+        let err = manager
+            .start(Some(Rung::Pipx), InstallMode::Install)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("no probed python"),
+            "the guard did not survive the finished attempt: {err}"
+        );
     }
 
     #[tokio::test]
@@ -554,11 +730,87 @@ mod tests {
         manager.running = Some(Running {
             rung: Rung::Venv,
             cancel: Arc::clone(&flag),
-            watcher: tokio::spawn(async {}),
+            watcher: tokio::spawn(std::future::pending()),
         });
         assert!(manager.cancel(), "a running attempt is cancellable");
         assert!(flag.load(Ordering::SeqCst), "the runner saw the flag");
         manager.shutdown();
+    }
+
+    #[tokio::test]
+    async fn upgrade_mode_is_restricted_to_the_pipx_rung() {
+        let sink = crate::bridge::RecordingSink::new();
+        let mut manager = InstallManager::new(Arc::new(sink));
+        manager.facts = Some(RuleProbe::found_facts());
+        for (rung, mode) in [
+            (Rung::Venv, InstallMode::Upgrade),
+            (Rung::PipUser, InstallMode::Reinstall),
+            (Rung::BreakSystemPackages, InstallMode::Upgrade),
+        ] {
+            let err = manager
+                .start_with(&RuleProbe::found(), Some(rung), mode)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("only supported for the pipx rung"),
+                "{rung:?}: {err}"
+            );
+        }
+        assert!(!manager.is_running(), "nothing was spawned");
+    }
+
+    #[tokio::test]
+    async fn upgrade_mode_refuses_an_editable_pipx_venv() {
+        let sink = crate::bridge::RecordingSink::new();
+        let mut manager = InstallManager::new(Arc::new(sink));
+        manager.facts = Some(RuleProbe::found_facts());
+        let err = manager
+            .start_with(
+                &RuleProbe::editable(),
+                Some(Rung::Pipx),
+                InstallMode::Upgrade,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("editable pipx install"),
+            "the refusal must say why: {err}"
+        );
+        assert!(
+            err.contains("reinstall"),
+            "the refusal must point ahead: {err}"
+        );
+        assert!(!manager.is_running(), "no pipx upgrade was spawned");
+    }
+
+    #[tokio::test]
+    async fn reinstall_mode_passes_the_editable_check() {
+        // Facts without a python interpreter: every guard for `reinstall`
+        // passes (the editable check does NOT refuse it) and the flow stops
+        // at the python precondition, before any real pipx command spawns.
+        let sink = crate::bridge::RecordingSink::new();
+        let mut manager = InstallManager::new(Arc::new(sink));
+        manager.facts = Some(Facts::default());
+        let err = manager
+            .start_with(
+                &RuleProbe::editable(),
+                Some(Rung::Pipx),
+                InstallMode::Reinstall,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("no probed python"), "got: {err}");
+        assert!(!manager.is_running());
+    }
+
+    #[test]
+    fn starting_event_carries_the_mode() {
+        let payload = starting_payload(Rung::Pipx, InstallMode::Upgrade);
+        assert_eq!(payload["phase"], serde_json::json!(phase::STARTING));
+        assert_eq!(payload["rung"], serde_json::json!("pipx"));
+        assert_eq!(payload["mode"], serde_json::json!("upgrade"));
+        let payload = starting_payload(Rung::Venv, InstallMode::Install);
+        assert_eq!(payload["mode"], serde_json::json!("install"));
     }
 
     #[test]

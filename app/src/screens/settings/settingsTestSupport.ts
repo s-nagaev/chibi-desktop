@@ -61,6 +61,7 @@ export function seedBase(): void {
     .respond('get_app_settings', APP_SETTINGS)
     .respond('app_version', '0.1.0')
     .respond('get_backend_info', { mock: true, resolvedProgram: '/usr/bin/chibi-bot', protocolVersion: 1, serverVersion: '0.9.2' })
+    .respond('check_backend_update', { latest: '0.9.2', error: null })
     .respond('backend_settings_check_conflict', { changed: false, meta: { mtimeMs: 1000, len: 42 } })
     .respond('backend_settings_reload', snapshot([['TEMPERATURE', kv('active', '0.7')]]))
     .respond('reconnect', undefined)

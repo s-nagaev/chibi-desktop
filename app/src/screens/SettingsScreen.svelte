@@ -18,6 +18,7 @@
   import { transport } from '../transport';
   import {
     EVENT_INSTALL_PROGRESS,
+    asCmdError,
     type BackendInfo,
     type InstallProgressEvent,
   } from '../transport/types';
@@ -35,6 +36,7 @@
   import SettingsVoiceBlock from './settings/SettingsVoiceBlock.svelte';
   import { validateCompatInstances } from './settings/compat-ui';
   import { sectionVisible } from './settings/settingsActions';
+  import { resolveBackendUpdateState } from './settings/version';
 
   const model = new SettingsModel();
   let compatRef: ReturnType<typeof CompatProviders> | null = $state(null);
@@ -62,6 +64,9 @@
   let installNote = $state('');
   let installPct = $state(0);
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
+  // -- backend update check (`check_backend_update`, cached ~7 min on the Rust side)
+  let pypiLatest = $state<string | null>(null);
+  let updateError = $state('');
 
   const appDirty = $derived.by(() => {
     const s = appSettings.settings;
@@ -71,6 +76,32 @@
   const dirtyCount = $derived(model.changedCount + (appDirty ? 1 : 0));
   const isDirty = $derived(dirtyCount > 0);
   const backendState = $derived(connection.connection.state);
+  const protocolVersion = $derived(
+    backendInfo?.protocolVersion ?? connection.ready?.protocolVersion ?? 1,
+  );
+  const desktopVersionLabel = $derived(appVersion ? `Chibi Desktop ${appVersion}` : '—');
+  const backendVersionLabel = $derived(
+    backendInfo?.serverVersion
+      ? `chibi-bot ${backendInfo.serverVersion} (protocol v${protocolVersion})`
+      : (backendInfo?.resolvedProgram ?? '—'),
+  );
+  const updateState = $derived(
+    resolveBackendUpdateState(backendInfo?.serverVersion, pypiLatest),
+  );
+  const updateStatusLabel = $derived.by(() => {
+    if (updateState === 'update-available') {
+      return `Update available: ${backendInfo?.serverVersion} -> ${pypiLatest}`;
+    }
+    if (updateState === 'up-to-date') return 'Up to date';
+    // A local build ahead of PyPI gets no update offer, just its own version.
+    if (updateState === 'local-newer') return `Local build ${backendInfo?.serverVersion} is ahead of PyPI`;
+    return '';
+  });
+  const installLabel = $derived.by(() => {
+    if (updateState === 'update-available') return 'Update chibi-bot';
+    if (backendInfo?.serverVersion) return 'Reinstall';
+    return installDone ? 'Reinstall / Update' : 'Install chibi-bot';
+  });
 
   onMount(() => {
     window.addEventListener('focus', recheckConflict);
@@ -84,6 +115,13 @@
       if (flashTimer) clearTimeout(flashTimer);
       if (themeFlashTimer) clearTimeout(themeFlashTimer);
     };
+  });
+
+  // Update checks fire on mount (when already connected) and again on every
+  // transition back to `connected`, i.e. after each reconnect event. The
+  // command caches on the Rust side, so repeated calls stay cheap.
+  $effect(() => {
+    if (backendState === 'connected') void checkBackendUpdate();
   });
 
   /** Status-bar deep-links (`#/settings/theme`): scroll to + flash the theme section. */
@@ -115,11 +153,7 @@
     } catch {
       // Version display is cosmetic; ignore a missing script.
     }
-    try {
-      backendInfo = await transport.invoke('get_backend_info');
-    } catch {
-      // Same.
-    }
+    await refreshBackendInfo();
     try {
       await model.load();
     } catch (err) {
@@ -137,7 +171,24 @@
     }
   }
 
-  function onInstallProgress(event: InstallProgressEvent): void {
+  /** Effective backend resolution + live version, for the status/update rows. */
+  async function refreshBackendInfo(): Promise<void> {
+    try {
+      backendInfo = await transport.invoke('get_backend_info');
+    } catch {
+      // Version display is cosmetic; ignore a missing command.
+    }
+  }
+
+  /** Readable text for a rejected command: it rejects with a `CmdError
+   * `{ code, message }` (a plain object, not an `Error`) whose `message` the
+   * backend already spelled out, so `String` on it would render `[object
+   * Object]`. */
+  function cmdErrorText(err: unknown): string {
+    return asCmdError(err)?.message ?? (err instanceof Error ? err.message : String(err));
+  }
+
+  async function onInstallProgress(event: InstallProgressEvent): Promise<void> {
     if (event.phase === 'probe') {
       installNote = `probing environment (${event.plan.rungs.filter((r) => r.applicable).length} applicable rungs)`;
     } else if (event.phase === 'starting') {
@@ -156,22 +207,40 @@
         event.status === 'installed'
           ? `installed: ${event.detail?.binary ?? 'chibi-bot'} → ${event.detail?.binDir ?? '~/.local/bin'}`
           : event.status === 'failed'
-            ? `install failed: ${event.detail?.reason ?? 'unknown reason'}`
+            ? `install failed: ${cmdErrorText(event.detail?.reason ?? 'unknown reason')}`
             : 'install cancelled';
+      // The desktop restarted the backend after a successful install; the
+      // version row and the update offer must reflect the new handshake.
+      if (event.status === 'installed') void refreshBackendInfo();
     }
+  }
+
+  /** The install mode matching the current backend state: update offer →
+   * upgrade, installed backend → reinstall, nothing installed → default
+   * (fresh install). */
+  function installMode(): 'upgrade' | 'reinstall' | null {
+    if (updateState === 'update-available') return 'upgrade';
+    if (backendInfo?.serverVersion) return 'reinstall';
+    return null;
   }
 
   async function startInstall(): Promise<void> {
     if (installRunning) return;
     installRunning = true;
     installPct = 5;
-    installNote = '$ pipx install chibi-bot — resolving…';
+    const mode = installMode();
+    installNote =
+      mode === 'upgrade'
+        ? '$ pipx upgrade chibi-bot — resolving…'
+        : mode === 'reinstall'
+          ? '$ pipx install --force chibi-bot — resolving…'
+          : '$ pipx install chibi-bot — resolving…';
     try {
-      await transport.invoke('install_start', { rung: null });
+      await transport.invoke('install_start', { rung: null, mode });
     } catch (err) {
       installRunning = false;
       installPct = 0;
-      installNote = `install failed: ${err instanceof Error ? err.message : String(err)}`;
+      installNote = `install failed: ${cmdErrorText(err)}`;
     }
   }
 
@@ -188,6 +257,19 @@
   }
 
   // -- backend runtime ----------------------------------------------------------
+
+  async function checkBackendUpdate(): Promise<void> {
+    try {
+      const result = await transport.invoke('check_backend_update');
+      pypiLatest = result.latest ?? null;
+      updateError = result.error ?? '';
+    } catch (err) {
+      // Unreachable PyPI or a missing command: a small note, the section
+      // (Restart/Stop included) keeps working.
+      pypiLatest = null;
+      updateError = cmdErrorText(err);
+    }
+  }
 
   async function restartBackend(): Promise<void> {
     try {
@@ -364,7 +446,7 @@
             <div class="control">
               <span class="status-line" data-testid="backend-status">
                 <span class="dot {backendState === 'connected' ? 'dot-ok' : 'dot-err'}"></span>
-                <span>{backendState}{backendInfo?.mock ? ' · mock' : ''}{backendInfo?.protocolVersion ? ` · protocol v${backendInfo.protocolVersion}` : ''}</span>
+                <span>{backendState}{backendInfo?.serverVersion ? ` · chibi-bot ${backendInfo.serverVersion}` : ''}{backendInfo?.mock ? ' · mock' : ''}{backendInfo?.protocolVersion ? ` · protocol v${backendInfo.protocolVersion}` : ''}</span>
               </span>
               <button type="button" class="btn" data-testid="backend-restart" onclick={restartBackend}>Restart</button>
               <button type="button" class="btn btn-danger" data-testid="backend-stop" onclick={stopBackend}>Stop</button>
@@ -374,12 +456,28 @@
           <div class="row">
             <div class="label">
               <h3>Install</h3>
-              <p>Installs the backend agent into an isolated environment with pipx. Equivalent to running <code>pipx install chibi-bot</code>.</p>
+              <p>Installs the backend agent into an isolated environment with pipx. With a backend installed, the button becomes Reinstall (<code>pipx install --force chibi-bot</code>) or Update (<code>pipx upgrade chibi-bot</code>) when a newer release is on PyPI.</p>
             </div>
             <div class="control">
-              <button type="button" class="btn btn-primary" data-testid="install-btn" disabled={installRunning} onclick={startInstall}>{installDone ? 'Reinstall / Update' : 'Install chibi-bot'}</button>
+              <button type="button" class="btn btn-primary" data-testid="install-btn" disabled={installRunning} onclick={startInstall}>{installLabel}</button>
             </div>
           </div>
+
+          {#if backendInfo?.serverVersion}
+            <div class="row">
+              <div class="label">
+                <h3>Updates</h3>
+                <p>Latest <code>chibi-bot</code> release on PyPI, checked against the running backend.</p>
+              </div>
+              <div class="control">
+                <span class="status-line" data-testid="backend-update-status">{updateStatusLabel || '—'}</span>
+                {#if updateError}
+                  <span class="update-error" data-testid="backend-update-error">update check failed: {updateError}</span>
+                {/if}
+              </div>
+            </div>
+          {/if}
+
           {#if installNote}
             <div class="install-state" data-testid="install-state">
               <div class="progress" class:indeterminate={installRunning && installPct === 0}>
@@ -437,15 +535,15 @@
         <div class="card app-card about-rows">
           <div class="row">
             <div class="label"><h3>Version</h3></div>
-            <div class="control"><span class="status-line" data-testid="about-version">{appVersion || '—'}</span></div>
+            <div class="control"><span class="status-line" data-testid="about-version">{desktopVersionLabel}</span></div>
           </div>
           <div class="row">
             <div class="label"><h3>Protocol</h3></div>
-            <div class="control"><span class="status-line">v{backendInfo?.protocolVersion ?? connection.ready?.protocolVersion ?? 1}</span></div>
+            <div class="control"><span class="status-line">v{protocolVersion}</span></div>
           </div>
           <div class="row">
             <div class="label"><h3>Backend</h3></div>
-            <div class="control"><span class="status-line" data-testid="about-backend">{backendInfo?.serverVersion ? `chibi-bot ${backendInfo.serverVersion}` : (backendInfo?.resolvedProgram ?? '—')}</span></div>
+            <div class="control"><span class="status-line" data-testid="about-backend">{backendVersionLabel}</span></div>
           </div>
           <div class="row">
             <div class="label">
@@ -763,6 +861,13 @@
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
     color: var(--text-secondary);
+  }
+
+  .update-error {
+    display: block;
+    margin-top: var(--sp-1);
+    font-size: var(--fs-xs);
+    color: var(--warning);
   }
 
   .bin-input {
