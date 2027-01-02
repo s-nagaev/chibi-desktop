@@ -6,8 +6,9 @@ import { transport } from '../../transport';
 import type { MockTransport } from '../../transport/mock';
 import type { AttachmentView } from './media';
 import type { FrameResult } from './videoFrame';
-import { clearPosterFrameCache } from './attachmentMediaCaches';
+import { clearPosterCaptureCache, clearPosterFrameCache } from './attachmentMediaCaches';
 import { lightbox } from './lightbox.svelte';
+import { playback } from '../../stores/playback.svelte';
 
 // jsdom decodes no media: the capture helper is mocked, so the tests drive
 // the FrameResult directly instead of relying on real video decoding.
@@ -90,11 +91,13 @@ afterEach(() => {
   instance = null;
   document.body.innerHTML = '';
   lightbox.close();
+  playback.stop();
   vi.clearAllMocks();
 });
 
 beforeEach(() => {
   clearPosterFrameCache();
+  clearPosterCaptureCache();
   lightbox.close();
   mock().reset();
   mock().invocations.length = 0;
@@ -376,6 +379,87 @@ describe('lightbox open cancels the poster capture and releases the poster', () 
   });
 });
 
+describe('playback start cancels the poster capture and releases the poster', () => {
+  const SRC = 'asset://localhost/clip';
+
+  /** Mounts with a never-resolving capture, fires the metadata event. */
+  async function mountWithPendingCapture(): Promise<{
+    video: HTMLVideoElement;
+    options: { signal: AbortSignal };
+    finish: (result: FrameResult) => void;
+    removeSpy: ReturnType<typeof vi.spyOn>;
+  }> {
+    let finish: (result: FrameResult) => void = () => {};
+    videoFrame.captureVideoFrame.mockReturnValue(
+      new Promise<FrameResult>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await mountVideo();
+    const video = posterVideo();
+    video.dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+    const options = videoFrame.captureVideoFrame.mock.calls[0][2] as { signal: AbortSignal };
+    expect(options.signal.aborted).toBe(false);
+    const removeSpy = vi.spyOn(video, 'removeAttribute');
+    return { video, options, finish, removeSpy };
+  }
+
+  it('cancels an in-flight capture when the inline channel starts playing', async () => {
+    const { video, options, finish, removeSpy } = await mountWithPendingCapture();
+
+    playback.play(SRC, { kind: 'video', label: 'crash-clip.mov', ownerChatId: 'chat-1' });
+    flushSync();
+
+    // The playback start cancelled the capture and released the poster: no
+    // second heavy media session competes with the player for decode.
+    expect(options.signal.aborted).toBe(true);
+    expect(document.body.querySelector('[data-testid="att-video-poster"]')).toBeNull();
+    expect(removeSpy).not.toHaveBeenCalled();
+    await flushDeferred();
+    expect(removeSpy).toHaveBeenCalledWith('src');
+    expect(video.hasAttribute('src')).toBe(false);
+
+    // The cancelled capture owns nothing: its late resolution changes nothing.
+    finish({ ok: true, dataUrl: FRAME_URL });
+    await settle();
+    expect(posterFrame()).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
+  });
+
+  it('cancels an in-flight capture when a pane video starts (noteVideoStart)', async () => {
+    const { options, finish, removeSpy } = await mountWithPendingCapture();
+
+    playback.noteVideoStart();
+    flushSync();
+
+    expect(options.signal.aborted).toBe(true);
+    expect(document.body.querySelector('[data-testid="att-video-poster"]')).toBeNull();
+    await flushDeferred();
+    expect(removeSpy).toHaveBeenCalledWith('src');
+
+    finish({ ok: false, aborted: true, error: null });
+    await settle();
+    expect(posterPlaceholder()).not.toBeNull();
+  });
+
+  it('never starts a capture for a playback that began before the metadata arrived', async () => {
+    await mountVideo();
+    expect(posterVideo()).not.toBeNull();
+
+    // The player takes the file's bytes while the poster element is still
+    // waiting for its metadata: the element is released, so the later
+    // `loadedmetadata` has no capture to start.
+    playback.play(SRC, { kind: 'video', label: 'crash-clip.mov', ownerChatId: 'chat-1' });
+    flushSync();
+    await flushDeferred();
+    expect(document.body.querySelector('video')).toBeNull();
+
+    expect(videoFrame.captureVideoFrame).not.toHaveBeenCalled();
+    expect(posterPlaceholder()).not.toBeNull();
+  });
+});
+
 describe('chat video poster URI and capture failure logging', () => {
   it('loads the poster video through the approved viewfile:// URL', async () => {
     mock().respond('approve_view_file', '/data/media/viewfile-clip.mov');
@@ -430,6 +514,68 @@ describe('chat video poster URI and capture failure logging', () => {
 
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+describe('tiered poster capture (heavy files)', () => {
+  it('shows the shell frame for a heavy file and never mounts the poster video', async () => {
+    const heavyUrl = 'data:image/jpeg;base64,HEAVY';
+    mock().respond('capture_video_poster', heavyUrl);
+    await mountVideo();
+
+    // The shell's ffmpeg frame IS the poster: no WebKit media session is
+    // ever mounted for a heavy file, no WebKit capture runs.
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(posterFrame()?.getAttribute('src')).toBe(heavyUrl);
+    expect(videoFrame.captureVideoFrame).not.toHaveBeenCalled();
+    expect(mock().invocations).toContainEqual({
+      cmd: 'capture_video_poster',
+      args: { path: '/data/media/crash-clip.mov' },
+    });
+  });
+
+  it('proceeds to the WebKit poster path for a light file', async () => {
+    // A payload no other test touched: the module-level poster-URI cache is
+    // shared, and a reused payload would answer from it without a fresh
+    // approval round trip.
+    const payload = '/data/media/light-clip.mov';
+    mock().respond('capture_video_poster', null);
+    await mountVideo(payload);
+
+    // `null` means light: the block falls back to the existing WebKit
+    // seek+capture path, the viewfile:// approval included.
+    expect(posterVideo()).not.toBeNull();
+    expect(mock().invocations).toContainEqual({
+      cmd: 'approve_view_file',
+      args: { path: payload },
+    });
+  });
+
+  it('keeps the placeholder and shows the install hint when ffmpeg is missing', async () => {
+    mock().respondWith('capture_video_poster', () => {
+      throw { code: 'ffmpeg_missing', message: 'ffmpeg is not installed' };
+    });
+    await mountVideo();
+
+    // A heavy file without ffmpeg keeps the silent placeholder plus the soft
+    // hint; it never falls back to the WebKit session the tiering exists to
+    // avoid.
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
+    expect(document.body.textContent).toContain('для превью 4K установите ffmpeg');
+    expect(videoFrame.captureVideoFrame).not.toHaveBeenCalled();
+  });
+
+  it('keeps the placeholder without the hint when the capture fails otherwise', async () => {
+    mock().respondWith('capture_video_poster', () => {
+      throw { code: 'failed', message: 'ffmpeg produced no frame' };
+    });
+    await mountVideo();
+
+    expect(document.body.querySelector('video')).toBeNull();
+    expect(posterPlaceholder()).not.toBeNull();
+    expect(document.body.textContent).not.toContain('установите ffmpeg');
+    expect(videoFrame.captureVideoFrame).not.toHaveBeenCalled();
   });
 });
 
