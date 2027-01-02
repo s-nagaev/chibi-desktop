@@ -18,6 +18,7 @@
   import { transport } from '../transport';
   import {
     EVENT_INSTALL_PROGRESS,
+    asCmdError,
     type BackendInfo,
     type InstallProgressEvent,
   } from '../transport/types';
@@ -179,6 +180,14 @@
     }
   }
 
+  /** Readable text for a rejected command: it rejects with a `CmdError
+   * `{ code, message }` (a plain object, not an `Error`) whose `message` the
+   * backend already spelled out, so `String` on it would render `[object
+   * Object]`. */
+  function cmdErrorText(err: unknown): string {
+    return asCmdError(err)?.message ?? (err instanceof Error ? err.message : String(err));
+  }
+
   async function onInstallProgress(event: InstallProgressEvent): Promise<void> {
     if (event.phase === 'probe') {
       installNote = `probing environment (${event.plan.rungs.filter((r) => r.applicable).length} applicable rungs)`;
@@ -198,7 +207,7 @@
         event.status === 'installed'
           ? `installed: ${event.detail?.binary ?? 'chibi-bot'} → ${event.detail?.binDir ?? '~/.local/bin'}`
           : event.status === 'failed'
-            ? `install failed: ${event.detail?.reason ?? 'unknown reason'}`
+            ? `install failed: ${cmdErrorText(event.detail?.reason ?? 'unknown reason')}`
             : 'install cancelled';
       // The desktop restarted the backend after a successful install; the
       // version row and the update offer must reflect the new handshake.
@@ -231,7 +240,7 @@
     } catch (err) {
       installRunning = false;
       installPct = 0;
-      installNote = `install failed: ${err instanceof Error ? err.message : String(err)}`;
+      installNote = `install failed: ${cmdErrorText(err)}`;
     }
   }
 
@@ -258,7 +267,7 @@
       // Unreachable PyPI or a missing command: a small note, the section
       // (Restart/Stop included) keeps working.
       pypiLatest = null;
-      updateError = err instanceof Error ? err.message : String(err);
+      updateError = cmdErrorText(err);
     }
   }
 
