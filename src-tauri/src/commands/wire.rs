@@ -175,3 +175,16 @@ pub enum ViewFileRead {
     #[serde(rename_all = "camelCase")]
     Binary {},
 }
+
+/// The `check_backend_update` answer: the latest `chibi-bot` version PyPI
+/// publishes, or an honest failure (the UI decides what to show). A failure
+/// is never a command error: the Settings row must stay non-blocking.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendUpdateWire {
+    /// Latest published version, `None` when the check failed (or carried no
+    /// version at all).
+    pub latest: Option<String>,
+    /// Human-readable failure detail, `None` on success.
+    pub error: Option<String>,
+}

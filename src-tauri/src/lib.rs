@@ -171,6 +171,7 @@ pub fn run() {
             commands::install_start,
             commands::install_status,
             commands::install_cancel,
+            commands::check_backend_update,
             commands::thread_list,
             commands::thread_load,
             commands::thread_save,

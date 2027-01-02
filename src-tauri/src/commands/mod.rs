@@ -17,6 +17,7 @@
 //! owns them, and their results reach the frontend as `backend://*` events.
 
 mod attachments;
+mod backend_update;
 mod core;
 mod external;
 mod poster;
@@ -33,6 +34,7 @@ pub use attachments::{
     attachment_asset_uri, backend_attachment_root, download_attachment, get_attachments,
     pick_save_path, pick_upload_files, resolve_attachment_filename,
 };
+pub use backend_update::check_backend_update;
 pub use core::{
     backend_settings_check_conflict, backend_settings_read, backend_settings_reload,
     backend_settings_save, cancel_request, get_app_settings, get_backend_info,
@@ -59,8 +61,9 @@ pub use voice::{
     voice_transcribe,
 };
 pub use wire::{
-    BackendInfo, ConflictReport, DownloadedAttachment, FileMetaWire, ForkThreadAck, KeyValueWire,
-    SendRequestAck, SettingsEdit, SettingsSaveRequest, SettingsSnapshot, ViewFileRead,
+    BackendInfo, BackendUpdateWire, ConflictReport, DownloadedAttachment, FileMetaWire,
+    ForkThreadAck, KeyValueWire, SendRequestAck, SettingsEdit, SettingsSaveRequest,
+    SettingsSnapshot, ViewFileRead,
 };
 
 // The `#[tauri::command]` macro emits a pair of helper items (`__cmd__*` and
@@ -68,6 +71,7 @@ pub use wire::{
 // `lib.rs` names them as `commands::__cmd__*`, so every submodule's helpers are
 // re-exported here as well.
 pub(crate) use attachments::*;
+pub(crate) use backend_update::*;
 pub(crate) use core::*;
 pub(crate) use external::*;
 pub(crate) use poster::*;
