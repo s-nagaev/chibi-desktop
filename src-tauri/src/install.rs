@@ -168,6 +168,9 @@ fn starting_payload(rung: Rung, mode: InstallMode) -> serde_json::Value {
 struct Running {
     rung: Rung,
     cancel: Arc<AtomicBool>,
+    /// The task that streams the attempt and owns its terminal event. Once it
+    /// returned (`JoinHandle::is_finished`), the attempt is over and the record
+    /// no longer holds the manager.
     watcher: JoinHandle<()>,
 }
 
@@ -232,10 +235,19 @@ impl InstallManager {
         plan
     }
 
-    /// Current install attempt log window, when one is running: lets a
-    /// late-loading settings screen paint without waiting for the next tick.
+    /// Whether an install attempt is in flight: lets a late-loading settings
+    /// screen paint without waiting for the next tick. An attempt whose watcher
+    /// already emitted its terminal event no longer counts as running.
     pub fn is_running(&self) -> bool {
-        self.running.is_some()
+        self.attempt_in_flight().is_some()
+    }
+
+    /// The attempt in flight, when any: the record of an attempt whose watcher
+    /// returned is spent and never reported.
+    fn attempt_in_flight(&self) -> Option<&Running> {
+        self.running
+            .as_ref()
+            .filter(|running| !running.watcher.is_finished())
     }
 
     /// Start an install attempt in the given mode. `rung` defaults to the
@@ -255,9 +267,13 @@ impl InstallManager {
         rung: Option<Rung>,
         mode: InstallMode,
     ) -> Result<String, String> {
-        if self.running.is_some() {
+        if self.attempt_in_flight().is_some() {
             return Err("an install is already running".to_owned());
         }
+        // The record left by an attempt whose watcher already emitted its
+        // terminal event is spent: drop it so it never blocks the next start
+        // (the settings screen starts a new attempt without calling cancel).
+        self.running = None;
         let rung = match rung {
             Some(rung) => rung,
             None => {
@@ -424,7 +440,7 @@ impl InstallManager {
 
     /// The rung of the attempt in flight, when any.
     pub fn running_rung(&self) -> Option<Rung> {
-        self.running.as_ref().map(|r| r.rung)
+        self.attempt_in_flight().map(|r| r.rung)
     }
 
     /// Stop the watcher of a finished attempt (called from the finished event's
@@ -657,11 +673,11 @@ mod tests {
         let sink = crate::bridge::RecordingSink::new();
         let mut manager = InstallManager::new(Arc::new(sink));
         // A fake "running" marker: no child is spawned, only the guard is
-        // exercised.
+        // exercised. Its watcher never returns, so the attempt stays in flight.
         manager.running = Some(Running {
             rung: Rung::Pipx,
             cancel: Arc::new(AtomicBool::new(false)),
-            watcher: tokio::spawn(async {}),
+            watcher: tokio::spawn(std::future::pending()),
         });
         let err = manager
             .start(Some(Rung::Venv), InstallMode::Install)
@@ -674,6 +690,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_finished_attempt_releases_the_guard_for_the_next_start() {
+        let sink = crate::bridge::RecordingSink::new();
+        let mut manager = InstallManager::new(Arc::new(sink));
+        // Facts without a python interpreter: a start that passes the guard
+        // stops at the python precondition, so the guard verdict is readable
+        // from the error and no installer is spawned.
+        manager.facts = Some(Facts::default());
+        // A watcher that already returned: it emitted its terminal event, so
+        // the attempt is spent.
+        let mut watcher = tokio::spawn(async {});
+        let _ = (&mut watcher).await;
+        manager.running = Some(Running {
+            rung: Rung::Pipx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            watcher,
+        });
+        assert!(
+            !manager.is_running(),
+            "an attempt that emitted its terminal event is over"
+        );
+        assert_eq!(manager.running_rung(), None, "no rung reads as in flight");
+        let err = manager
+            .start(Some(Rung::Pipx), InstallMode::Install)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("no probed python"),
+            "the guard did not survive the finished attempt: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn cancel_reports_whether_an_attempt_was_running() {
         let sink = crate::bridge::RecordingSink::new();
         let mut manager = InstallManager::new(Arc::new(sink));
@@ -682,7 +730,7 @@ mod tests {
         manager.running = Some(Running {
             rung: Rung::Venv,
             cancel: Arc::clone(&flag),
-            watcher: tokio::spawn(async {}),
+            watcher: tokio::spawn(std::future::pending()),
         });
         assert!(manager.cancel(), "a running attempt is cancellable");
         assert!(flag.load(Ordering::SeqCst), "the runner saw the flag");
