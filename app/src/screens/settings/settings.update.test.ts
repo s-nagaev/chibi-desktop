@@ -9,7 +9,7 @@ import { unmount } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { connection } from '../../stores/connection.svelte';
-import { EVENT_CONNECTION } from '../../transport/types';
+import { EVENT_CONNECTION, EVENT_INSTALL_PROGRESS } from '../../transport/types';
 import { mock, mountScreen, q, seedSnapshot, settle } from './settingsTestSupport';
 
 /** Reseed the update check after the base mount seed already ran. */
@@ -158,6 +158,116 @@ describe('SettingsScreen backend update states', () => {
       expect(mock().invocations.filter((c) => c.cmd === 'check_backend_update').length).toBe(
         checksBefore + 1,
       );
+    });
+    unmount(instance);
+  });
+});
+
+describe('SettingsScreen install mode wiring', () => {
+  it('invokes upgrade when the update offer is up and reinstall when up to date', async () => {
+    seedUpdate({ latest: '1.0.0', error: null });
+    seedSnapshot([]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="backend-update-status"]')?.textContent).toContain(
+        'Update available',
+      );
+    });
+    mock().respond('install_start', 'pipx');
+    (q(el, '[data-testid="install-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(mock().invocations.some((c) => c.cmd === 'install_start')).toBe(true);
+    });
+    expect(mock().invocations.find((c) => c.cmd === 'install_start')?.args).toEqual({
+      rung: null,
+      mode: 'upgrade',
+    });
+    unmount(instance);
+  });
+
+  it('invokes reinstall for an installed, up-to-date backend', async () => {
+    seedSnapshot([]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="backend-update-status"]')?.textContent).toBe('Up to date');
+    });
+    mock().respond('install_start', 'pipx');
+    (q(el, '[data-testid="install-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(mock().invocations.some((c) => c.cmd === 'install_start')).toBe(true);
+    });
+    expect(mock().invocations.find((c) => c.cmd === 'install_start')?.args).toEqual({
+      rung: null,
+      mode: 'reinstall',
+    });
+    unmount(instance);
+  });
+
+  it('keeps the not-installed flow on the default (fresh install) mode', async () => {
+    mock().respond('get_backend_info', {
+      mock: true,
+      resolvedProgram: null,
+      protocolVersion: null,
+      serverVersion: null,
+    });
+    seedSnapshot([]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    expect((q(el, '[data-testid="install-btn"]') as HTMLButtonElement).textContent).toBe(
+      'Install chibi-bot',
+    );
+    mock().respond('install_start', 'pipx');
+    (q(el, '[data-testid="install-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(mock().invocations.some((c) => c.cmd === 'install_start')).toBe(true);
+    });
+    expect(mock().invocations.find((c) => c.cmd === 'install_start')?.args).toEqual({
+      rung: null,
+      mode: null,
+    });
+    unmount(instance);
+  });
+
+  it('refreshes the backend info after an installed finish event', async () => {
+    seedSnapshot([]);
+    const { instance } = mountScreen();
+    await settle();
+
+    mock().emit(EVENT_INSTALL_PROGRESS, {
+      phase: 'finished',
+      rung: 'pipx',
+      mode: 'upgrade',
+      status: 'installed',
+      tail: [],
+      detail: { binary: '/Users/tester/.local/bin/chibi', binDir: '/Users/tester/.local/bin', restarted: true },
+    });
+    await vi.waitFor(() => {
+      expect(
+        mock().invocations.filter((c) => c.cmd === 'get_backend_info').length,
+      ).toBeGreaterThanOrEqual(2);
+    });
+    unmount(instance);
+  });
+
+  it('surfaces the editable-venv refusal as an install note', async () => {
+    seedSnapshot([]);
+    const { instance, el } = mountScreen();
+    await settle();
+
+    mock().respond(
+      'install_start',
+      new Error(
+        'chibi-bot is an editable pipx install (a local checkout linked into the venv); `pipx upgrade` would replace it with a frozen build of that path. Use reinstall (pipx install --force chibi-bot) instead.',
+      ),
+    );
+    (q(el, '[data-testid="install-btn"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(q(el, '[data-testid="install-state"]')?.textContent).toContain('editable pipx install');
     });
     unmount(instance);
   });

@@ -34,7 +34,6 @@ pub use ladder::{
 };
 pub use probe::{discover, probe_python, python_candidates, python_names, search_dirs, version_ok};
 pub use run::spawn_install;
-
 /// Boxed owned future returned by [`ProbeExec::run`]. The std-built
 /// equivalent of `futures_util::future::BoxFuture` (design-doc section 2.2
 /// keeps futures-util out of this crate).
@@ -91,6 +90,93 @@ impl Rung {
 pub const PACKAGE: &str = "chibi-bot";
 
 /// Minimum required minor version of Python 3 (backend `requires_python`).
+/// What to do to the package at the chosen rung. Only the pipx rung supports
+/// the non-default modes (the Settings actions over an installed backend);
+/// the remaining rungs always install.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallMode {
+    /// `install` (default): the current fresh-install behaviour.
+    #[default]
+    Install,
+    /// `upgrade`: `pipx upgrade chibi-bot` over the already-installed venv.
+    Upgrade,
+    /// `reinstall`: `pipx install --force chibi-bot` over the existing venv.
+    Reinstall,
+}
+
+impl InstallMode {
+    /// Stable wire id: the `mode` field of `install_start` and of every
+    /// progress event.
+    pub fn id(self) -> &'static str {
+        match self {
+            InstallMode::Install => "install",
+            InstallMode::Upgrade => "upgrade",
+            InstallMode::Reinstall => "reinstall",
+        }
+    }
+
+    /// Parse a mode id coming back from the frontend.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "install" => Some(InstallMode::Install),
+            "upgrade" => Some(InstallMode::Upgrade),
+            "reinstall" => Some(InstallMode::Reinstall),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the pipx venv of a package is an editable install (a local
+/// checkout linked into the venv via a `.pth` file). `pipx upgrade` would
+/// rebuild that venv from the recorded local path *without* `--editable`,
+/// silently replacing the live checkout link with a frozen build of it, and
+/// `pipx upgrade --all` skips editable venvs for exactly that reason. The
+/// desktop therefore refuses the `upgrade` mode for editable venvs and points
+/// at the `reinstall` mode (`pipx install --force`) instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipxEditable {
+    /// The venv's saved `pip_args` carry `--editable`.
+    Yes,
+    /// The venv exists and is not editable (a missing venv entry counts as
+    /// not editable too: nothing is installed, and a later `pipx upgrade`
+    /// surfaces pipx's own "not installed" error).
+    No,
+    /// `pipx list --json` failed or its output could not be parsed; the
+    /// editable state cannot be determined.
+    Unknown,
+}
+
+/// Ask pipx itself about the editable state of `package`'s venv (saved
+/// `pipx_metadata.json`), time-limited like every probe.
+pub async fn pipx_editable(exec: &dyn ProbeExec, package: &str) -> PipxEditable {
+    let Some(out) = exec
+        .run("pipx", &["list".to_owned(), "--json".to_owned()])
+        .await
+    else {
+        return PipxEditable::Unknown;
+    };
+    if !out.success {
+        return PipxEditable::Unknown;
+    }
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(out.stdout.trim()) else {
+        return PipxEditable::Unknown;
+    };
+    let pip_args = doc
+        .get("venvs")
+        .and_then(|v| v.get(package))
+        .and_then(|v| v.get("metadata"))
+        .and_then(|m| m.get("main_package"))
+        .and_then(|mp| mp.get("pip_args"))
+        .and_then(|args| args.as_array());
+    match pip_args {
+        Some(args) if args.iter().any(|v| v.as_str() == Some("--editable")) => PipxEditable::Yes,
+        Some(_) => PipxEditable::No,
+        // The package is absent from the listing: not editable (see the
+        // variant's docs).
+        None => PipxEditable::No,
+    }
+}
+
 pub const MIN_PYTHON_MINOR: u32 = 11;
 
 /// Default timeout for a single probe command.

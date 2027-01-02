@@ -152,11 +152,7 @@
     } catch {
       // Version display is cosmetic; ignore a missing script.
     }
-    try {
-      backendInfo = await transport.invoke('get_backend_info');
-    } catch {
-      // Same.
-    }
+    await refreshBackendInfo();
     try {
       await model.load();
     } catch (err) {
@@ -174,7 +170,16 @@
     }
   }
 
-  function onInstallProgress(event: InstallProgressEvent): void {
+  /** Effective backend resolution + live version, for the status/update rows. */
+  async function refreshBackendInfo(): Promise<void> {
+    try {
+      backendInfo = await transport.invoke('get_backend_info');
+    } catch {
+      // Version display is cosmetic; ignore a missing command.
+    }
+  }
+
+  async function onInstallProgress(event: InstallProgressEvent): Promise<void> {
     if (event.phase === 'probe') {
       installNote = `probing environment (${event.plan.rungs.filter((r) => r.applicable).length} applicable rungs)`;
     } else if (event.phase === 'starting') {
@@ -195,16 +200,34 @@
           : event.status === 'failed'
             ? `install failed: ${event.detail?.reason ?? 'unknown reason'}`
             : 'install cancelled';
+      // The desktop restarted the backend after a successful install; the
+      // version row and the update offer must reflect the new handshake.
+      if (event.status === 'installed') void refreshBackendInfo();
     }
+  }
+
+  /** The install mode matching the current backend state: update offer →
+   * upgrade, installed backend → reinstall, nothing installed → default
+   * (fresh install). */
+  function installMode(): 'upgrade' | 'reinstall' | null {
+    if (updateState === 'update-available') return 'upgrade';
+    if (backendInfo?.serverVersion) return 'reinstall';
+    return null;
   }
 
   async function startInstall(): Promise<void> {
     if (installRunning) return;
     installRunning = true;
     installPct = 5;
-    installNote = '$ pipx install chibi-bot — resolving…';
+    const mode = installMode();
+    installNote =
+      mode === 'upgrade'
+        ? '$ pipx upgrade chibi-bot — resolving…'
+        : mode === 'reinstall'
+          ? '$ pipx install --force chibi-bot — resolving…'
+          : '$ pipx install chibi-bot — resolving…';
     try {
-      await transport.invoke('install_start', { rung: null });
+      await transport.invoke('install_start', { rung: null, mode });
     } catch (err) {
       installRunning = false;
       installPct = 0;
@@ -424,7 +447,7 @@
           <div class="row">
             <div class="label">
               <h3>Install</h3>
-              <p>Installs the backend agent into an isolated environment with pipx. Equivalent to running <code>pipx install chibi-bot</code>.</p>
+              <p>Installs the backend agent into an isolated environment with pipx. With a backend installed, the button becomes Reinstall (<code>pipx install --force chibi-bot</code>) or Update (<code>pipx upgrade chibi-bot</code>) when a newer release is on PyPI.</p>
             </div>
             <div class="control">
               <button type="button" class="btn btn-primary" data-testid="install-btn" disabled={installRunning} onclick={startInstall}>{installLabel}</button>

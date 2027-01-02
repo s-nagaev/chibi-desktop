@@ -211,7 +211,7 @@ pub(crate) async fn wait_for_connection_state(
 pub(crate) fn state_around(bridge: &Bridge, root: &Path) -> AppState {
     let sink = RecordingSink::new();
     AppState::new(
-        bridge.clone(),
+        Arc::new(bridge.clone()),
         root.to_path_buf(),
         root.join("settings"),
         InstallManager::new(Arc::new(sink)),
@@ -232,7 +232,7 @@ pub(crate) async fn test_state(tag: &str) -> (Arc<AppState>, PathBuf) {
         Arc::new(sink.clone()),
     );
     let state = AppState::new(
-        bridge,
+        Arc::new(bridge),
         root.clone(),
         root.join("settings"),
         InstallManager::new(Arc::new(sink)),

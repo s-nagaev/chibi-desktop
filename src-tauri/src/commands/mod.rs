@@ -82,6 +82,7 @@ pub(crate) use voice::*;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chibi_client::backend_settings::{
     self, FileMeta, SettingsDoc, SettingsError, ValueState, registry_get, validate_value,
@@ -107,8 +108,9 @@ use view::{allow_view_path, canonical_allowed_path, read_canonical_view_file};
 /// command by Tauri.
 pub struct AppState {
     /// The connection bridge (design-doc section 3): the only layer that
-    /// touches the backend process.
-    pub bridge: Bridge,
+    /// touches the backend process. Shared with the installer manager, whose
+    /// successful installs end in a backend reconnect.
+    pub bridge: Arc<Bridge>,
     /// Desktop data root: app settings, thread snapshots and the persisted
     /// backend path all live under it (`CHIBI_DESKTOP_HOME` override honored).
     pub data_dir: PathBuf,
@@ -262,7 +264,7 @@ const PINNED_VALUE: &str = "99999";
 
 impl AppState {
     pub fn new(
-        bridge: Bridge,
+        bridge: Arc<Bridge>,
         data_dir: PathBuf,
         settings_file: PathBuf,
         installs: InstallManager,

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{CommandSpec, Facts, PACKAGE, ProbeExec, PythonInfo, Rung};
+use super::{CommandSpec, Facts, InstallMode, PACKAGE, ProbeExec, PythonInfo, Rung};
 
 /// Installer ladder, authoritative order. Applicability per rung:
 /// 1. pipx, requires a working pipx probe
@@ -51,17 +51,43 @@ fn venv_python(venv_dir: &Path) -> PathBuf {
     }
 }
 
-/// Build the commands for a rung. Package name is always `chibi-bot`.
-pub fn rung_commands(rung: Rung, python: &PythonInfo, venv_dir: &Path) -> Vec<CommandSpec> {
+/// Build the commands for a rung in the given mode. Package name is always
+/// `chibi-bot`. Only the pipx rung distinguishes the modes: `install`,
+/// `pipx upgrade`, `pipx install --force`; every other rung installs. The
+/// manager refuses non-install modes for those rungs before reaching here.
+pub fn rung_commands(
+    rung: Rung,
+    mode: InstallMode,
+    python: &PythonInfo,
+    venv_dir: &Path,
+) -> Vec<CommandSpec> {
     match rung {
         Rung::Pipx => vec![CommandSpec {
             program: "pipx".to_owned(),
-            args: vec![
-                "install".to_owned(),
-                "--python".to_owned(),
-                python.program.clone(),
-                PACKAGE.to_owned(),
-            ],
+            args: match mode {
+                InstallMode::Install => vec![
+                    "install".to_owned(),
+                    "--python".to_owned(),
+                    python.program.clone(),
+                    PACKAGE.to_owned(),
+                ],
+                // `pipx upgrade` accepts `--python` (ignored without
+                // `--install`); it is kept so every pipx command pins the
+                // probed interpreter exactly like the install rung.
+                InstallMode::Upgrade => vec![
+                    "upgrade".to_owned(),
+                    "--python".to_owned(),
+                    python.program.clone(),
+                    PACKAGE.to_owned(),
+                ],
+                InstallMode::Reinstall => vec![
+                    "install".to_owned(),
+                    "--force".to_owned(),
+                    "--python".to_owned(),
+                    python.program.clone(),
+                    PACKAGE.to_owned(),
+                ],
+            },
         }],
         Rung::Venv => vec![
             CommandSpec {

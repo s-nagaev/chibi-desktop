@@ -380,7 +380,13 @@ export interface CommandMap {
   backend_settings_save: [{ request: SettingsSaveRequest }, SettingsSnapshot];
   backend_settings_check_conflict: [undefined, ConflictReport];
   install_probe: [undefined, InstallPlan];
-  install_start: [{ rung?: string | null }, string];
+  /**
+   * Start an install attempt. `mode` selects the action over an installed
+   * backend: `install` (default when omitted), `upgrade` (`pipx upgrade`) or
+   * `reinstall` (`pipx install --force`); both non-default modes are pipx-rung
+   * only, and `upgrade` is refused for an editable (local-checkout) venv.
+   */
+  install_start: [{ rung?: string | null; mode?: 'install' | 'upgrade' | 'reinstall' | null }, string];
   install_status: [undefined, string | null];
   install_cancel: [undefined, boolean];
   /**

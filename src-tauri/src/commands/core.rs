@@ -198,12 +198,15 @@ pub async fn install_probe(state: State<'_, AppState>) -> Result<InstallPlan, Cm
 }
 
 /// Start an install attempt (`rung` = one of the ids from `install_probe`, or
-/// omitted for the recommended rung). Progress and the outcome arrive as
-/// `backend://install_progress` events.
+/// omitted for the recommended rung; `mode` = `install` (default when
+/// omitted), `upgrade` or `reinstall`). Progress and the outcome arrive as
+/// `backend://install_progress` events; a successful attempt ends with a
+/// backend reconnect so the new version shows up in `BackendInfo`.
 #[tauri::command]
 pub async fn install_start(
     state: State<'_, AppState>,
     rung: Option<String>,
+    mode: Option<String>,
 ) -> Result<String, CmdError> {
     let rung =
         match rung.as_deref() {
@@ -212,11 +215,16 @@ pub async fn install_start(
             })?),
             None => None,
         };
+    let mode = match mode.as_deref() {
+        None => chibi_client::backend_install::InstallMode::Install,
+        Some(id) => chibi_client::backend_install::InstallMode::from_id(id)
+            .ok_or_else(|| CmdError::new(codes::INVALID_VALUE, format!("unknown mode: {id}")))?,
+    };
     state
         .installs
         .lock()
         .await
-        .start(rung)
+        .start(rung, mode)
         .await
         .map_err(CmdError::from)
 }

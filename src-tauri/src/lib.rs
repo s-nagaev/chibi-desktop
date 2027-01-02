@@ -126,16 +126,17 @@ pub fn run() {
                 let sink = Arc::clone(&sink);
                 tauri::async_runtime::block_on(async move { Bridge::launch(config, sink) })
             };
+            let bridge = Arc::new(bridge);
             chibi_client::diag::append_client_event(format!(
                 "chibi-desktop {} starting in {} mode",
                 env!("CARGO_PKG_VERSION"),
                 if options.mock { "mock" } else { "live" }
             ));
             app.manage(AppState::new(
-                bridge,
+                Arc::clone(&bridge),
                 data_dir,
                 settings_file,
-                InstallManager::new(sink),
+                InstallManager::with_bridge(sink, bridge),
             ));
             Ok(())
         })

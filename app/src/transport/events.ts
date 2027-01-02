@@ -293,6 +293,8 @@ export interface ModelsCatalog {
   default?: DefaultModel | null;
 }
 
+export type InstallModeId = 'install' | 'upgrade' | 'reinstall';
+
 export type InstallProgressEvent = {
   phase: 'probe';
   plan: InstallPlan;
@@ -300,23 +302,29 @@ export type InstallProgressEvent = {
   phase: 'starting';
   rung: string;
   label: string;
+  /** The requested action (absent in events from older backends). */
+  mode?: InstallModeId;
 } | {
   phase: 'running';
   rung: string;
   tail: string[];
+  mode?: InstallModeId;
 } | {
   phase: 'finished';
   rung: string;
   status: 'installed' | 'failed' | 'cancelled';
   tail: string[];
+  mode?: InstallModeId;
   /**
    * Outcome extras, nested under `detail` on the wire (install.rs `finished`
-   * emitter, stripped when null by `no_nulls`): `{binary, binDir}` when
-   * installed, `{reason, code}` when failed, absent when cancelled.
+   * emitter, stripped when null by `no_nulls`): `{binary, binDir, restarted}`
+   * when installed, `{reason, code}` when failed, absent when cancelled.
    */
   detail?: {
     binary?: string;
     binDir?: string;
+    /** Whether the desktop restarted the backend after the install. */
+    restarted?: boolean;
     reason?: string;
     code?: string;
   };

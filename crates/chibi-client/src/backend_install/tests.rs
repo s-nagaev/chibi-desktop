@@ -154,10 +154,10 @@ fn rung_commands_use_package_chibi_bot() {
         version: "3.12.13".to_owned(),
     };
     let venv = PathBuf::from("/data/chibi-tui/venv");
-    let pipx = rung_commands(Rung::Pipx, &py, &venv);
+    let pipx = rung_commands(Rung::Pipx, InstallMode::Install, &py, &venv);
     assert!(pipx[0].args.contains(&PACKAGE.to_owned()));
     assert_eq!(pipx[0].program, "pipx");
-    let venv_cmds = rung_commands(Rung::Venv, &py, &venv);
+    let venv_cmds = rung_commands(Rung::Venv, InstallMode::Install, &py, &venv);
     assert_eq!(
         venv_cmds.len(),
         2,
@@ -166,12 +166,110 @@ fn rung_commands_use_package_chibi_bot() {
     assert!(venv_cmds[0].args.contains(&venv.display().to_string()));
     assert!(venv_cmds[1].program.starts_with("/data/chibi-tui/venv"));
     assert!(venv_cmds[1].args.contains(&PACKAGE.to_owned()));
-    let user = rung_commands(Rung::PipUser, &py, &venv);
+    let user = rung_commands(Rung::PipUser, InstallMode::Install, &py, &venv);
     assert!(user[0].args.contains(&"--user".to_owned()));
     assert!(!user[0].args.contains(&"--break-system-packages".to_owned()));
-    let bsp = rung_commands(Rung::BreakSystemPackages, &py, &venv);
+    let bsp = rung_commands(Rung::BreakSystemPackages, InstallMode::Install, &py, &venv);
     assert!(bsp[0].args.contains(&"--break-system-packages".to_owned()));
     assert!(bsp[0].args.contains(&PACKAGE.to_owned()));
+}
+
+#[test]
+fn pipx_mode_argv_covers_install_upgrade_reinstall() {
+    let py = PythonInfo {
+        program: "/usr/local/bin/python3.12".to_owned(),
+        prefix_args: vec![],
+        version: "3.12.13".to_owned(),
+    };
+    let venv = PathBuf::from("/data/chibi-desktop/venv");
+    let upgrade = rung_commands(Rung::Pipx, InstallMode::Upgrade, &py, &venv);
+    assert_eq!(upgrade.len(), 1);
+    assert_eq!(
+        upgrade[0].args,
+        vec![
+            "upgrade".to_owned(),
+            "--python".to_owned(),
+            "/usr/local/bin/python3.12".to_owned(),
+            PACKAGE.to_owned(),
+        ]
+    );
+    let reinstall = rung_commands(Rung::Pipx, InstallMode::Reinstall, &py, &venv);
+    assert_eq!(
+        reinstall[0].args,
+        vec![
+            "install".to_owned(),
+            "--force".to_owned(),
+            "--python".to_owned(),
+            "/usr/local/bin/python3.12".to_owned(),
+            PACKAGE.to_owned(),
+        ]
+    );
+    // Non-pipx rungs ignore the mode: the manager refuses non-install modes
+    // for them before any command is built.
+    let venv_reinstall = rung_commands(Rung::Venv, InstallMode::Reinstall, &py, &venv);
+    assert_eq!(
+        venv_reinstall,
+        rung_commands(Rung::Venv, InstallMode::Install, &py, &venv)
+    );
+}
+
+#[test]
+fn install_mode_ids_round_trip() {
+    for mode in [
+        InstallMode::Install,
+        InstallMode::Upgrade,
+        InstallMode::Reinstall,
+    ] {
+        assert_eq!(InstallMode::from_id(mode.id()), Some(mode));
+    }
+    assert_eq!(InstallMode::from_id("nope"), None);
+    assert_eq!(InstallMode::default(), InstallMode::Install);
+}
+
+#[tokio::test]
+async fn pipx_editable_reads_the_saved_pip_args() {
+    let editable = mock_with(vec![(
+        "pipx",
+        vec!["list", "--json"],
+        true,
+        r#"{"pipx_spec_version":"1.6","venvs":{"chibi-bot":{"metadata":{"main_package":{"package":"chibi-bot","package_or_url":"/src/chibi","pip_args":["--force-reinstall","--editable"]}}}}}"#,
+    )]);
+    assert_eq!(
+        pipx_editable(&editable, PACKAGE).await,
+        PipxEditable::Yes,
+        "an editable local checkout is reported honestly"
+    );
+    let plain = mock_with(vec![(
+        "pipx",
+        vec!["list", "--json"],
+        true,
+        r#"{"pipx_spec_version":"1.6","venvs":{"chibi-bot":{"metadata":{"main_package":{"package":"chibi-bot","package_or_url":"chibi-bot","pip_args":[]}}}}}"#,
+    )]);
+    assert_eq!(pipx_editable(&plain, PACKAGE).await, PipxEditable::No);
+}
+
+#[tokio::test]
+async fn pipx_editable_reports_unknown_on_failure_and_garbage() {
+    let failed = mock_with(vec![("pipx", vec!["list", "--json"], false, "")]);
+    assert_eq!(pipx_editable(&failed, PACKAGE).await, PipxEditable::Unknown);
+    let garbage = mock_with(vec![("pipx", vec!["list", "--json"], true, "not json")]);
+    assert_eq!(
+        pipx_editable(&garbage, PACKAGE).await,
+        PipxEditable::Unknown
+    );
+    let missing = mock_with(vec![(
+        "pipx",
+        vec!["list", "--json"],
+        true,
+        r#"{"venvs":{}}"#,
+    )]);
+    assert_eq!(pipx_editable(&missing, PACKAGE).await, PipxEditable::No);
+}
+
+#[tokio::test]
+async fn pipx_editable_without_a_pipx_answer_is_unknown() {
+    let silent = mock_with(vec![]);
+    assert_eq!(pipx_editable(&silent, PACKAGE).await, PipxEditable::Unknown);
 }
 
 #[test]
