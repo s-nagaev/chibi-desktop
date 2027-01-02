@@ -181,7 +181,7 @@ async fn app_settings_round_trip_through_the_state() {
 #[tokio::test]
 async fn backend_info_reports_the_resolution_inputs() {
     let (state, root) = test_state("backend-info").await;
-    let info = state.backend_info();
+    let info = state.backend_info().await;
     assert!(info.mock, "the test state runs the mock bridge");
     assert!(info.protocol_version.is_none() || info.protocol_version == Some(1));
     std::fs::remove_dir_all(&root).unwrap();

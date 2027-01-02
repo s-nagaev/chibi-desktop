@@ -25,12 +25,17 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 mod ladder;
+mod origin;
 mod probe;
 mod run;
 
 pub use ladder::{
     applicable_rungs, first_applicable_rung, next_applicable_rung, resolve_installed_binary,
-    rung_commands, venv_dir_for, verify_binary,
+    rung_commands, venv_binary, venv_dir_for, verify_binary,
+};
+pub use origin::{
+    BackendSource, PipxEditable, PipxVenv, VenvSpecOrigin, classify_backend_source,
+    parse_pipx_venv, pipx_editable, pipx_venv, spec_origin,
 };
 pub use probe::{discover, probe_python, python_candidates, python_names, search_dirs, version_ok};
 pub use run::spawn_install;
@@ -122,57 +127,6 @@ impl InstallMode {
             "reinstall" => Some(InstallMode::Reinstall),
             _ => None,
         }
-    }
-}
-
-/// Whether the pipx venv of a package is an editable install (a local
-/// checkout linked into the venv via a `.pth` file). `pipx upgrade` would
-/// rebuild that venv from the recorded local path *without* `--editable`,
-/// silently replacing the live checkout link with a frozen build of it, and
-/// `pipx upgrade --all` skips editable venvs for exactly that reason. The
-/// desktop therefore refuses the `upgrade` mode for editable venvs and points
-/// at the `reinstall` mode (`pipx install --force`) instead.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PipxEditable {
-    /// The venv's saved `pip_args` carry `--editable`.
-    Yes,
-    /// The venv exists and is not editable (a missing venv entry counts as
-    /// not editable too: nothing is installed, and a later `pipx upgrade`
-    /// surfaces pipx's own "not installed" error).
-    No,
-    /// `pipx list --json` failed or its output could not be parsed; the
-    /// editable state cannot be determined.
-    Unknown,
-}
-
-/// Ask pipx itself about the editable state of `package`'s venv (saved
-/// `pipx_metadata.json`), time-limited like every probe.
-pub async fn pipx_editable(exec: &dyn ProbeExec, package: &str) -> PipxEditable {
-    let Some(out) = exec
-        .run("pipx", &["list".to_owned(), "--json".to_owned()])
-        .await
-    else {
-        return PipxEditable::Unknown;
-    };
-    if !out.success {
-        return PipxEditable::Unknown;
-    }
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(out.stdout.trim()) else {
-        return PipxEditable::Unknown;
-    };
-    let pip_args = doc
-        .get("venvs")
-        .and_then(|v| v.get(package))
-        .and_then(|v| v.get("metadata"))
-        .and_then(|m| m.get("main_package"))
-        .and_then(|mp| mp.get("pip_args"))
-        .and_then(|args| args.as_array());
-    match pip_args {
-        Some(args) if args.iter().any(|v| v.as_str() == Some("--editable")) => PipxEditable::Yes,
-        Some(_) => PipxEditable::No,
-        // The package is absent from the listing: not editable (see the
-        // variant's docs).
-        None => PipxEditable::No,
     }
 }
 

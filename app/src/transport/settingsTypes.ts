@@ -68,6 +68,14 @@ export interface BackendInfo {
   envOverride?: string | null;
   persistedPath?: string | null;
   resolvedProgram?: string | null;
+  /** `package_or_url` of the pipx venv, when pipx answered. */
+  venvSpec?: string | null;
+  /** `pypi`, `localPath`, `url` or `unknown` (no pipx answer). */
+  venvSpecOrigin?: string | null;
+  /** Version installed in the pipx venv (`package_version`). */
+  venvSpecVersion?: string | null;
+  /** `pipxVenv`, `appVenv`, `system` or `unknown`. */
+  backendSource?: string | null;
   mock: boolean;
   protocolVersion?: number | null;
   serverVersion?: string | null;

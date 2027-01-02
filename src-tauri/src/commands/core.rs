@@ -133,10 +133,14 @@ pub fn get_ready_info(state: State<'_, AppState>) -> Option<ReadyInfo> {
     state.bridge.ready_info()
 }
 
-/// Effective backend binary resolution and live connection summary.
+/// Effective backend binary resolution, live connection summary, and where the
+/// resolved binary and the pipx venv come from. The origin probe behind it is
+/// time-bounded: a failure reads as "cannot tell", never as a registry
+/// install. It never rejects; `Result` is the shape Tauri requires of an async
+/// command that borrows its state.
 #[tauri::command]
-pub fn get_backend_info(state: State<'_, AppState>) -> BackendInfo {
-    state.backend_info()
+pub async fn get_backend_info(state: State<'_, AppState>) -> Result<BackendInfo, CmdError> {
+    Ok(state.backend_info().await)
 }
 
 /// App-level settings (theme, font size, font family, backend binary override,

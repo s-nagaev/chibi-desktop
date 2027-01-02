@@ -9,6 +9,7 @@ use crate::bridge::{BridgeConfig, BridgeMode, RecordingSink};
 use crate::thread_store::{ROLE_USER, StoredMessage};
 
 mod attachments;
+mod backend_info;
 mod backend_update;
 mod external;
 mod settings;

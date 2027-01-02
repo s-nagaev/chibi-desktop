@@ -132,8 +132,8 @@ pub struct ForkThreadAck {
     pub thread_id: String,
 }
 
-/// Effective backend binary resolution (settings screen status row): the
-/// section 5.2 order, reported rather than inferred by the UI.
+/// Effective backend binary resolution and origin (settings screen status
+/// row): the section 5.2 order, reported rather than inferred by the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendInfo {
@@ -144,6 +144,22 @@ pub struct BackendInfo {
     /// What the next spawn will actually use (`None` = plain `chibi` from
     /// `PATH`).
     pub resolved_program: Option<String>,
+    /// `package_or_url` of the pipx venv, when pipx answered: a bare package
+    /// name for a registry install, or the local path the venv was built from.
+    pub venv_spec: Option<String>,
+    /// Where that spec points: `pypi`, `localPath`, `url` or `unknown` (no
+    /// pipx answer, so the origin cannot be told). A `localPath` venv cannot
+    /// be upgraded to a registry release: pipx would rebuild it from the path.
+    pub venv_spec_origin: String,
+    /// Version installed in the pipx venv (`package_version`), the version an
+    /// update has to beat; `None` when pipx gave no answer.
+    pub venv_spec_version: Option<String>,
+    /// Where the resolved binary comes from, by whole-path comparison against
+    /// the pipx venv's advertised binary and the app venv rung binary:
+    /// `pipxVenv`, `appVenv`, `system` or `unknown`. `unknown` also covers a
+    /// `CHIBI_BACKEND_BIN` override, which outranks the persisted path, so
+    /// repointing `backend.json` would change nothing.
+    pub backend_source: String,
     /// The bridge drives `MockBackend` (`--mock`).
     pub mock: bool,
     /// Protocol version of the live handshake, when connected.
