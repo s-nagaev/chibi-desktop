@@ -35,6 +35,7 @@
   import SettingsVoiceBlock from './settings/SettingsVoiceBlock.svelte';
   import { validateCompatInstances } from './settings/compat-ui';
   import { sectionVisible } from './settings/settingsActions';
+  import { resolveBackendUpdateState } from './settings/version';
 
   const model = new SettingsModel();
   let compatRef: ReturnType<typeof CompatProviders> | null = $state(null);
@@ -62,6 +63,9 @@
   let installNote = $state('');
   let installPct = $state(0);
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
+  // -- backend update check (`check_backend_update`, cached ~7 min on the Rust side)
+  let pypiLatest = $state<string | null>(null);
+  let updateError = $state('');
 
   const appDirty = $derived.by(() => {
     const s = appSettings.settings;
@@ -80,6 +84,23 @@
       ? `chibi-bot ${backendInfo.serverVersion} (protocol v${protocolVersion})`
       : (backendInfo?.resolvedProgram ?? '—'),
   );
+  const updateState = $derived(
+    resolveBackendUpdateState(backendInfo?.serverVersion, pypiLatest),
+  );
+  const updateStatusLabel = $derived.by(() => {
+    if (updateState === 'update-available') {
+      return `Update available: ${backendInfo?.serverVersion} -> ${pypiLatest}`;
+    }
+    if (updateState === 'up-to-date') return 'Up to date';
+    // A local build ahead of PyPI gets no update offer, just its own version.
+    if (updateState === 'local-newer') return `Local build ${backendInfo?.serverVersion} is ahead of PyPI`;
+    return '';
+  });
+  const installLabel = $derived.by(() => {
+    if (updateState === 'update-available') return 'Update chibi-bot';
+    if (backendInfo?.serverVersion) return 'Reinstall';
+    return installDone ? 'Reinstall / Update' : 'Install chibi-bot';
+  });
 
   onMount(() => {
     window.addEventListener('focus', recheckConflict);
@@ -93,6 +114,13 @@
       if (flashTimer) clearTimeout(flashTimer);
       if (themeFlashTimer) clearTimeout(themeFlashTimer);
     };
+  });
+
+  // Update checks fire on mount (when already connected) and again on every
+  // transition back to `connected`, i.e. after each reconnect event. The
+  // command caches on the Rust side, so repeated calls stay cheap.
+  $effect(() => {
+    if (backendState === 'connected') void checkBackendUpdate();
   });
 
   /** Status-bar deep-links (`#/settings/theme`): scroll to + flash the theme section. */
@@ -197,6 +225,19 @@
   }
 
   // -- backend runtime ----------------------------------------------------------
+
+  async function checkBackendUpdate(): Promise<void> {
+    try {
+      const result = await transport.invoke('check_backend_update');
+      pypiLatest = result.latest ?? null;
+      updateError = result.error ?? '';
+    } catch (err) {
+      // Unreachable PyPI or a missing command: a small note, the section
+      // (Restart/Stop included) keeps working.
+      pypiLatest = null;
+      updateError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   async function restartBackend(): Promise<void> {
     try {
@@ -373,7 +414,7 @@
             <div class="control">
               <span class="status-line" data-testid="backend-status">
                 <span class="dot {backendState === 'connected' ? 'dot-ok' : 'dot-err'}"></span>
-                <span>{backendState}{backendInfo?.mock ? ' · mock' : ''}{backendInfo?.protocolVersion ? ` · protocol v${backendInfo.protocolVersion}` : ''}</span>
+                <span>{backendState}{backendInfo?.serverVersion ? ` · chibi-bot ${backendInfo.serverVersion}` : ''}{backendInfo?.mock ? ' · mock' : ''}{backendInfo?.protocolVersion ? ` · protocol v${backendInfo.protocolVersion}` : ''}</span>
               </span>
               <button type="button" class="btn" data-testid="backend-restart" onclick={restartBackend}>Restart</button>
               <button type="button" class="btn btn-danger" data-testid="backend-stop" onclick={stopBackend}>Stop</button>
@@ -386,9 +427,25 @@
               <p>Installs the backend agent into an isolated environment with pipx. Equivalent to running <code>pipx install chibi-bot</code>.</p>
             </div>
             <div class="control">
-              <button type="button" class="btn btn-primary" data-testid="install-btn" disabled={installRunning} onclick={startInstall}>{installDone ? 'Reinstall / Update' : 'Install chibi-bot'}</button>
+              <button type="button" class="btn btn-primary" data-testid="install-btn" disabled={installRunning} onclick={startInstall}>{installLabel}</button>
             </div>
           </div>
+
+          {#if backendInfo?.serverVersion}
+            <div class="row">
+              <div class="label">
+                <h3>Updates</h3>
+                <p>Latest <code>chibi-bot</code> release on PyPI, checked against the running backend.</p>
+              </div>
+              <div class="control">
+                <span class="status-line" data-testid="backend-update-status">{updateStatusLabel || '—'}</span>
+                {#if updateError}
+                  <span class="update-error" data-testid="backend-update-error">update check failed: {updateError}</span>
+                {/if}
+              </div>
+            </div>
+          {/if}
+
           {#if installNote}
             <div class="install-state" data-testid="install-state">
               <div class="progress" class:indeterminate={installRunning && installPct === 0}>
@@ -772,6 +829,13 @@
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
     color: var(--text-secondary);
+  }
+
+  .update-error {
+    display: block;
+    margin-top: var(--sp-1);
+    font-size: var(--fs-xs);
+    color: var(--warning);
   }
 
   .bin-input {
